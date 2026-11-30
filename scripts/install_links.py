@@ -2,7 +2,8 @@
 """Generate every one-step install surface from one set of facts.
 
 Writes the MCP Registry entry (server.json), the Claude Desktop bundle source
-(mcpb/manifest.json, mcpb/pyproject.toml), and the install section of both
+(mcpb/manifest.json, mcpb/pyproject.toml), the PyPI summary (the description in
+mcp-server/pyproject.toml), and the install section of both
 READMEs (the repository README and the PyPI page, mcp-server/README.md), with
 the Cursor and VS Code install links encoded from the same launch command.
 Hand edits to those parts drift; edit the facts here and rerun.
@@ -38,7 +39,7 @@ WEBSITE_URL = "https://musicarena.io/mcp"
 # The listing on Glama; awesome-mcp-servers lists only servers whose README links their Glama page.
 GLAMA_URL = "https://glama.ai/mcp/servers/origami-research/fl-studio-agent"
 TITLE = "FL Studio Agent"
-DESCRIPTION = "Drive FL Studio from an AI agent with one Python tool: write notes, mix, render and listen."
+DESCRIPTION = "FL Studio MCP server: Claude, Cursor or VS Code makes music in your own copy of FL Studio."
 # The MCP Registry rejects a description over 100 characters (HTTP 422 "expected length <= 100");
 # v0.1.7's 113-character description failed its registry publish after PyPI and the tag were out.
 REGISTRY_DESCRIPTION_MAX = 100
@@ -295,6 +296,15 @@ def replace_section(text: str, section: str) -> str:
     return pattern.sub(lambda _m: section, text, count=1)
 
 
+def package_pyproject() -> str:
+    """mcp-server/pyproject.toml with its description (PyPI's summary line) set to DESCRIPTION."""
+    text = (ROOT / "mcp-server" / "pyproject.toml").read_text(encoding="utf-8")
+    line = re.compile(r'^description = ".*"$', re.MULTILINE)
+    if len(line.findall(text)) != 1:
+        raise SystemExit("mcp-server/pyproject.toml needs exactly one top-level description line")
+    return line.sub(lambda _m: f"description = {json.dumps(DESCRIPTION)}", text, count=1)
+
+
 def outputs() -> dict[Path, str]:
     ver = version()
     section = install_section()
@@ -302,6 +312,7 @@ def outputs() -> dict[Path, str]:
         ROOT / "server.json": json.dumps(server_json(ver), indent=2) + "\n",
         ROOT / "mcpb" / "manifest.json": json.dumps(bundle_manifest(ver), indent=2) + "\n",
         ROOT / "mcpb" / "pyproject.toml": bundle_pyproject(ver),
+        ROOT / "mcp-server" / "pyproject.toml": package_pyproject(),
         ROOT / "README.md": replace_section((ROOT / "README.md").read_text(encoding="utf-8"), section),
         ROOT / "mcp-server" / "README.md": replace_section(
             (ROOT / "mcp-server" / "README.md").read_text(encoding="utf-8"), section
