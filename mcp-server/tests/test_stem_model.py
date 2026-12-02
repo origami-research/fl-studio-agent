@@ -122,20 +122,27 @@ def test_a_split_that_would_outlast_the_run_stops_between_windows_and_leaves_no_
     assert list(tmp_path.iterdir()) == []
 
 
-def test_the_first_window_loading_the_model_does_not_refuse_a_split_that_fits():
+def test_the_first_window_loading_the_model_does_not_refuse_a_split_that_fits(monkeypatch):
     """On a process's first split the first network call also loads the model (39 s from a
     freshly restored disk, against about 3 s a window after it), so the estimate must not
     extrapolate the rest from that window: a 4.5 min file was refused as needing 736 s
-    with 573 s left, and split in 77 s once the model was loaded (2026-11-27)."""
+    with 573 s left, and split in 77 s once the model was loaded (2026-11-27).
+
+    The clock moves only inside the network call, so the machine's speed cannot decide the
+    outcome: on the wall clock this failed three times on 2026-12-02 under load, once in
+    the 0.1.24 publish."""
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     calls = []
 
     def loads_then_fast(magnitude):
         calls.append(1)
-        time.sleep(1.0 if len(calls) == 1 else 0.01)
+        now[0] += 1.0 if len(calls) == 1 else 0.01
         return _random(magnitude)
 
     six_windows = 5 * stem_model.STEP + CHUNK
-    enough = budget.RunBudget(60.0, time.monotonic() + 4.0)
+    # 3 s left after the load: estimating from the load's window (4 more at 1 s) refuses.
+    enough = budget.RunBudget(60.0, 4.0)
     with budget.serving(enough):
         stems = _joined(_noise(six_windows), loads_then_fast)
 
