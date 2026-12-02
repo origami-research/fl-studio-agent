@@ -56,7 +56,7 @@ jobs:
       # ships no 3.14 wheel there, so its sdist fails to build without ALSA headers.
       - run: uv sync --locked --python 3.12
       - run: uv pip install --python .venv/bin/python -e .. ruff
-      # Lint gate: the code-taste rules in AGENTS.md / docs/19 are enforced here,
+      # Lint gate: the ruff rules in pyproject.toml ([tool.ruff]) are enforced here,
       # so a regression fails the PR instead of accumulating. Lint the whole tree
       # (src + tests) - test files are code too, and gating only src let lint rot
       # accumulate there unseen. Once, in the first shard.

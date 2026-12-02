@@ -113,6 +113,10 @@ ignore = ["TRY003", "PLC0415", "E501"]  # E402 retired: fl/ quarantine fixed the
 # BLE001/TRY004: FL's callback boundaries cannot let host exceptions escape.
 # PTH112: FL's embedded stdlib subset is unverified, so this file adds no pathlib import.
 "src/fl_mcp/fl_scripts/device_FLMCP.py" = ["BLE001", "E402", "PTH112", "TRY004"]
+
 [tool.pytest.ini_options]
+# `src` makes `fl_mcp` importable and `tests` holds test-only compatibility
+# helpers. The private live-test harness is intentionally not on this path.
+pythonpath = ["src", "tests"]
 testpaths = ["tests"]
-markers = ["e2e: requires a deliberate live FL Studio session"]
+markers = ["e2e: live-FL end-to-end tests; require a real FL Studio and FL_E2E=1 (see tests/e2e)"]
