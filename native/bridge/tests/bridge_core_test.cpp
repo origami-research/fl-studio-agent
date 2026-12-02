@@ -243,6 +243,23 @@ int main() {
   std::vector<std::string> isolated = bridge_core::SpoolRoots(home.c_str(), "/tmp/flmcp-session-a");
   CHECK(isolated.size() == 1);
   CHECK(isolated[0] == "/tmp/flmcp-session-a");
+  // FL's user data folder comes from reg.xml "Shared data"; the default when the file or value is missing.
+  {
+    const std::string other = TempDir("bridge_core_test_userdata");
+    CHECK(bridge_core::UserDataDir(other.c_str()) == other + "/Documents/Image-Line");
+    CHECK(MakeDirs(other + "/Library/Preferences/Image-Line"));
+    const std::string reg = other + "/Library/Preferences/Image-Line/reg.xml";
+    FILE *f = fopen(reg.c_str(), "wb");
+    CHECK(f != nullptr);
+    fputs("<Key Name=\"Paths\"><Value Name=\"Other\" Type=\"2\">/x/</Value></Key>", f);
+    fclose(f);
+    CHECK(bridge_core::UserDataDir(other.c_str()) == other + "/Documents/Image-Line");
+    f = fopen(reg.c_str(), "wb");
+    fputs("<Value Name=\"Shared data\" Type=\"2\">/Users/x/Documents/Music/Image-Line/</Value>", f);
+    fclose(f);
+    CHECK(bridge_core::UserDataDir(other.c_str()) == "/Users/x/Documents/Music/Image-Line");
+    CHECK(Contains(bridge_core::SpoolRoots(other.c_str())[0], "/Users/x/Documents/Music/Image-Line/FL Studio/Settings/"));
+  }
   const std::string preferred = roots[0];
   CHECK(MakeDirs(preferred + "/commands"));
   CHECK(MakeDirs(preferred + "/responses"));

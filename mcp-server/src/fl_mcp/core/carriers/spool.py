@@ -36,7 +36,7 @@ from typing import Any
 
 from fl_mcp import errors
 from fl_mcp.contract import ENV_SPOOL_ROOT
-from fl_mcp.fl.paths import SPOOL_SUBDIRS, fl_settings_dirs
+from fl_mcp.fl.paths import SPOOL_SUBDIRS, fl_settings_dirs, fl_user_data_dir
 from fl_mcp.schemas import SCHEMA_VERSION, SpoolCommand, SpoolResponse
 
 from . import CarrierUnavailable
@@ -84,7 +84,7 @@ class SpoolCarrier:
         if not self._roots:
             raise SpoolUnavailable(
                 "Could not find FL Studio's settings folder "
-                "(~/Documents/Image-Line/FL Studio/Settings). Is FL Studio installed?"
+                f"({fl_user_data_dir() / 'FL Studio' / 'Settings'}). Is FL Studio installed?"
             )
         payload = cmd.model_dump(mode="json")
         written: list[Path] = []

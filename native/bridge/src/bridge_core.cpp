@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -204,6 +205,23 @@ std::string FormatHeartbeat(const HeartbeatState &s) {
   return out;
 }
 
+std::string UserDataDir(const char *home) {
+  const std::string fallback = std::string(home) + "/Documents/Image-Line";
+  std::string xml;
+  if (!ReadFile(std::string(home) + "/Library/Preferences/Image-Line/reg.xml", &xml)) return fallback;
+  const std::string open = "<Value Name=\"Shared data\"";
+  size_t at = xml.find(open);
+  if (at == std::string::npos) return fallback;
+  size_t start = xml.find('>', at);
+  size_t end = start == std::string::npos ? start : xml.find('<', start);
+  if (end == std::string::npos) return fallback;
+  std::string value = xml.substr(start + 1, end - start - 1);
+  while (!value.empty() && (value.back() == '/' || value.back() == '\\' || isspace(static_cast<unsigned char>(value.back())))) value.pop_back();
+  size_t lead = value.find_first_not_of(" \t\r\n");
+  if (lead == std::string::npos) return fallback;
+  return value.substr(lead);
+}
+
 std::vector<std::string> SpoolRoots(const char *home, const char *spool_root) {
   std::vector<std::string> roots;
   if (spool_root != nullptr && spool_root[0] != '\0') {
@@ -211,9 +229,10 @@ std::vector<std::string> SpoolRoots(const char *home, const char *spool_root) {
     return roots;
   }
   if (home == nullptr || home[0] == '\0') return roots;
+  const std::string user_data = UserDataDir(home);
   const char *subdirs[] = {"Piano roll scripts/FLMCP", "Piano roll scripts"};
   for (const char *sub : subdirs) {
-    roots.push_back(std::string(home) + "/Documents/Image-Line/FL Studio/Settings/" + sub);
+    roots.push_back(user_data + "/FL Studio/Settings/" + sub);
   }
   return roots;
 }

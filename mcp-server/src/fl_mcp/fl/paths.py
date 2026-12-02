@@ -29,6 +29,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from xml.sax.saxutils import unescape
 
 
 def fl_app() -> Path:
@@ -101,8 +102,45 @@ def bridge_binary_name() -> str:
 SPOOL_SUBDIRS = ("Piano roll scripts/FLMCP", "Piano roll scripts")
 
 
+def reg_xml_path() -> Path:
+    """FL's macOS preferences file (its emulated registry). A function, not an
+    import-time constant: binding Path.home() at import captured ambient config
+    before a test (or an unusual HOME) could redirect it. FL for Windows has no
+    reg.xml; it uses the real registry (see install.configure_midi_registry).
+    """
+    return Path.home() / "Library" / "Preferences" / "Image-Line" / "reg.xml"
+
+
+_SHARED_DATA = re.compile(r'<Value Name="Shared data"[^>]*>([^<]*)</Value>')
+
+
+def _registered_user_data_dir() -> Path | None:
+    """The folder FL records as its user data folder (Options > File settings),
+    or None when reg.xml or the value is missing."""
+    try:
+        text = reg_xml_path().read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = _SHARED_DATA.search(text)
+    value = unescape(match.group(1)).strip() if match else ""
+    return Path(value) if value else None
+
+
+def fl_user_data_dir() -> Path:
+    """FL's user data folder: what FL's reg.xml records (the user can move it),
+    else the default ~/Documents/Image-Line. Windows keeps it in the registry
+    and is not read here, so it takes the default or the candidates below."""
+    return _registered_user_data_dir() or Path.home() / "Documents" / "Image-Line"
+
+
 def fl_settings_dirs() -> list[Path]:
-    """Candidate 'Image-Line/FL Studio/Settings' directories, most likely first."""
+    """Candidate 'Image-Line/FL Studio/Settings' directories, most likely first.
+    A folder FL records for itself is the only candidate: an old default left
+    behind after a move is stale, not a second spool."""
+    registered = _registered_user_data_dir()
+    if registered:
+        settings = registered / "FL Studio" / "Settings"
+        return [settings] if settings.is_dir() else []
     home = Path.home()
     roots = [home / "Documents" / "Image-Line"]
     if sys.platform == "win32":

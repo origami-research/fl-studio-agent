@@ -24,7 +24,7 @@ def destination() -> Path:
     if settings is None:
         raise FileNotFoundError(
             "FL Studio settings folder not found "
-            "(~/Documents/Image-Line/FL Studio/Settings)"
+            f"({flpaths.fl_user_data_dir() / 'FL Studio' / 'Settings'})"
         )
     projects = settings.parent / "Projects"
     projects.mkdir(parents=True, exist_ok=True)

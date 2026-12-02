@@ -47,7 +47,7 @@ from typing import Protocol
 from fl_mcp.controller_version import controller_script_bytes
 
 from . import bridge, sound_packs, sound_search
-from .paths import bridge_binary_name, fl_settings_dirs, piano_roll_scripts_dir
+from .paths import bridge_binary_name, fl_settings_dirs, piano_roll_scripts_dir, reg_xml_path
 from .process import fl_process_running
 from .steps import InstallStep
 
@@ -58,14 +58,6 @@ SCRIPT_FILENAME = "MCP Write Notes.pyscript"
 CONTROLLER_FILENAME = "device_FLMCP.py"
 CONTROLLER_SUBDIR = "FLMCP"  # under Settings/Hardware/
 
-
-def reg_xml_path() -> Path:
-    """FL's MIDI-assignment registry on macOS (FL's emulated registry file). A
-    function, not an import-time constant: binding Path.home() at import
-    captured ambient config before a test (or an unusual HOME) could redirect it.
-    FL for Windows has no reg.xml; it uses the real registry (configure_midi_registry).
-    """
-    return Path.home() / "Library" / "Preferences" / "Image-Line" / "reg.xml"
 
 # The controller assignment FL's registry expects. ScriptFolder must match the
 # controller script's `# name=` header (FL keys the device by that name).

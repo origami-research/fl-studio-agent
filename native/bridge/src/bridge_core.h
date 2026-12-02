@@ -81,6 +81,12 @@ class CaptureControl {
   virtual int stream_sample_rate() const = 0;
 };
 
+// FL's user data folder: the "Shared data" value in
+// <home>/Library/Preferences/Image-Line/reg.xml (Options > File settings), else
+// <home>/Documents/Image-Line. Mirrors fl_mcp/fl/paths.py fl_user_data_dir.
+// `home` must be non-null.
+std::string UserDataDir(const char *home);
+
 // The spool roots the Bridge reads/writes, most-preferred first. Mirrors
 // mcp-server/src/fl_mcp/flpaths.py SPOOL_SUBDIRS: FL grants writes under
 // "Piano roll scripts" recursively but not elsewhere in Settings.

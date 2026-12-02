@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from fl_mcp import errors, flp
 from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION, controller_protocol_matches
 from fl_mcp.core.carriers.spool import spool_roots
-from fl_mcp.fl.paths import piano_roll_scripts_dir
+from fl_mcp.fl.paths import fl_user_data_dir, piano_roll_scripts_dir
 from fl_mcp.fl.process import bridge_pid, fl_process_running, pid_alive
 from fl_mcp.profile import installed_bridge_build, profile_gate
 from fl_mcp.schemas import (
@@ -322,7 +322,7 @@ def _note_plane_status(*, bridge_installed: bool, clock: Callable[[], float] = t
         return PlaneStatus(
             connected=False,
             detail="FL Studio's settings folder was not found, so there is no spool",
-            fix="Install FL Studio (or run it once) so ~/Documents/Image-Line/FL Studio/Settings exists.",
+            fix=f"Install FL Studio (or run it once) so {fl_user_data_dir() / 'FL Studio' / 'Settings'} exists.",
         )
     if not script_installed:
         return PlaneStatus(
