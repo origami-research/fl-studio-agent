@@ -1,17 +1,12 @@
-# Contributing (draft)
+# Contributing
 
-This is a launch draft for a future public repository. The repository is not
-open for external contributions or redistribution yet.
+The code is MIT licensed ([LICENSE](LICENSE)), but this repository does not accept outside contributions yet.
+Supported platforms, a code of conduct, security reporting and a compatibility policy will be published before it does.
 
-After launch, contributors should:
+A change here:
 
-1. Read `AGENTS.md`, `taste.md`, and the relevant design document before editing.
-2. Keep a change narrow and remove superseded behavior in the same pull request.
-3. Add or update tests and documentation when behavior or an invariant changes.
-4. Run the smallest relevant verification and report both its command and result.
-5. Never add FL Studio SDK files, credentials, local projects, generated artifacts,
-   or private product material.
-
-Maintainers will publish supported platforms, a code of conduct, security
-reporting instructions, and a compatibility policy before accepting outside
-contributions.
+1. Starts from the relevant design document ([docs/README.md](docs/README.md) is the map).
+2. Stays narrow and removes the behavior it supersedes in the same pull request.
+3. Updates tests and documentation when behavior or an invariant changes.
+4. Reports the smallest relevant verification: its command and its result.
+5. Never adds FL Studio SDK files, credentials, local projects, generated artifacts or private product material.

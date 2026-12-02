@@ -35,14 +35,8 @@ Confirmed shape:
 | P2 | Mixer routing and effect-chain evidence | Codec or discovery, chosen by docs/33 | checked-in baseline/changed pair or safe host-call verdict |
 | P3 | Instruments, presets, samples, lifecycle operations | Codec or discovery, chosen by docs/33 | no public writer until evidence reaches the docs/23 ladder |
 
-CI restoration remains an owner lever. Until CI is healthy, local `ruff`, unit tests, and relevant e2e/live gates are the merge bar.
+The merge bar is CI plus the relevant live gates ([gate.md](gate.md), [RUNBOOK_E2E](../RUNBOOK_E2E.md)).
 
 ## Canonical doc set
 
-- [docs/23](23-flp-reverse-engineering-playbook.md): file-format evidence ladder.
-- [docs/24](24-coverage-map.md): living coverage/gap table and priority order.
-- [docs/26](26-master-plan.md): this current execution queue.
-- [docs/27](27-shared-surfaces.md): stable contracts still cited by code/tests.
-- [docs/29](29-generic-pipelines.md): generic pipeline architecture.
-- [docs/30](30-surfaces-and-readability.md) and [docs/READING_GUIDE](READING_GUIDE.md): readability contract and navigation.
-- [docs/33](33-capability-acquisition-model.md): acquisition/routing doctrine.
+The doc map, with each page's status, is [docs/README](README.md).

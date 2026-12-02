@@ -178,13 +178,8 @@ Details: [docs/38](docs/38-python-kernel.md).
 
 ## Development
 
-For a disposable live smoke session, run `fl-mcp-dev-session`. For the local merge gate, run:
-
-```bash
-scripts/gate.sh
-```
-
-The gate is the authoritative test count and verification contract; see [docs/gate.md](docs/gate.md) for its current stages.
+For a disposable live smoke session, run `fl-mcp-dev-session`.
+CI runs on every pull request, and `scripts/gate.sh <PR>` gates one from a clean clone with the native build included ([docs/gate.md](docs/gate.md)).
 
 ## Documentation
 

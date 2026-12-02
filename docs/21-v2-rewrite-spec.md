@@ -8,7 +8,7 @@ This document is the delegation contract: the lanes, what each implements, what 
 
 - **The contracts are frozen.** `mcp-server/src/fl_mcp/v2/` holds the skeleton files - full signatures, docstrings, and types.
   A lane implements bodies; changing a signature requires the manager's sign-off because other lanes code against it.
-- **AGENTS.md is law.** Trust types, inject dependencies, boundaries verify (read back, never echo the request), one canonical function per rule, ship the tested path, no module-level mutable state, no `sys.path` surgery, ruff clean (`ruff check src tests`).
+- **The code rules (then in AGENTS.md).** Trust types, inject dependencies, boundaries verify (read back, never echo the request), one canonical function per rule, ship the tested path, no module-level mutable state, no `sys.path` surgery, ruff clean (`ruff check src tests`).
 - **Verified facts are load-bearing.** Everything in the "live-verified facts" section below was paid for with real FL boots; contradicting one requires re-verification, not argument.
 - **Each lane lands as small green commits** on its own branch off `feat/v2-rewrite`; the fast suite (`pytest`, currently 257 passing / skips only for FL-dependent) must stay green at every commit.
 - **v1 keeps working until the cutover.** v2 is built in the `fl_mcp/v2/` namespace; nothing in v1 is deleted until migration step 5 (the purge), which the manager runs after all gates pass.

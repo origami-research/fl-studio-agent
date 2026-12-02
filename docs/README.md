@@ -12,7 +12,8 @@ Status tags: **current** describes the shipped system, **research** records evid
 | Add or verify a capability | [33-capability-acquisition-model.md](33-capability-acquisition-model.md), [23-flp-reverse-engineering-playbook.md](23-flp-reverse-engineering-playbook.md) |
 | Integrate the MCP engine | [`../contracts/fl-mcp.json`](../contracts/fl-mcp.json) |
 | Run the local merge gate | [gate.md](gate.md) |
-| Understand code-quality doctrine | `AGENTS.md`, [19-code-quality-proposal.md](19-code-quality-proposal.md) |
+| Write text a model reads | [model-text-standard.md](model-text-standard.md) |
+| Understand the lint gate | [19-code-quality-proposal.md](19-code-quality-proposal.md) |
 
 ## Operational docs
 
@@ -41,10 +42,11 @@ Status tags: **current** describes the shipped system, **research** records evid
 - [17-unified-architecture.md](17-unified-architecture.md) - **superseded** routing model.
 - [18-capability-coverage.md](18-capability-coverage.md) - **superseded** coverage snapshot.
 - [19-code-quality-proposal.md](19-code-quality-proposal.md) - **current** engineering quality plan.
-- [21-v2-rewrite-spec.md](21-v2-rewrite-spec.md) - **current** shared-lane specification.
+- [21-v2-rewrite-spec.md](21-v2-rewrite-spec.md) - **current** for its live-verified facts and addenda, which the code cites; its lane plan is done.
 - [22-bridge-udp-design.md](22-bridge-udp-design.md) - **current** Bridge transport design.
 - [23-flp-reverse-engineering-playbook.md](23-flp-reverse-engineering-playbook.md) - **current** file-lane evidence loop.
 - [24-coverage-map.md](24-coverage-map.md) - **current** capability coverage map.
+- [25-fl-capability-catalog.md](25-fl-capability-catalog.md) - **current** evidence catalog of what FL exposes, by surface.
 - [26-master-plan.md](26-master-plan.md) - **current** dependency-ordered plan.
 - [27-shared-surfaces.md](27-shared-surfaces.md) - **current** shared contracts.
 - [29-generic-pipelines.md](29-generic-pipelines.md) - **current** reusable pipeline contract.
@@ -54,10 +56,10 @@ Status tags: **current** describes the shipped system, **research** records evid
 - [35-platform-seams.md](35-platform-seams.md) - Platform seam design and Windows port plan.
 - [oss-history-rewrite-plan.md](oss-history-rewrite-plan.md) - reviewable history-rewrite plan for a future public mirror (research).
 - [37-oss-launch-decision.md](37-oss-launch-decision.md) - owner decision 2026-09-05: Bridge open, MIT, existing open-core boundary; what is still unauthorized
-- [36-engine-contract.md](36-engine-contract.md) - generated MCP tool, error, and environment contract.
+- [36-engine-contract.md](36-engine-contract.md) - **current** the generated MCP contract (`contracts/fl-mcp.json`) and the model's manual, explained.
 - [38-python-kernel.md](38-python-kernel.md) - **current** the `run` kernel, its OS boundary (AppContainer on Windows, Seatbelt on macOS), and the Windows box contract.
 - [39-workspace-tools.md](39-workspace-tools.md) - **removed** 2026-11-03: the shell and file tools, replaced by Python in `run`; `--workspace-only` now serves `run` with no FL session.
-- [26-master-plan.md](26-master-plan.md) - **superseded** pointer to the current canon.
+- [model-text-standard.md](model-text-standard.md) - **current** rules for every text a model reads.
 - [sdk-reference.md](sdk-reference.md) - **current** SDK reference, generated from the SDK's docstrings ([36](36-engine-contract.md#the-models-manual)).
 - [releases/](releases/) - release notes, one file per tag (the release workflow publishes them).
 - [READING_GUIDE.md](READING_GUIDE.md) - **current** capability navigation.

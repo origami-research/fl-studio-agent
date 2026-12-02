@@ -1,10 +1,10 @@
 # Setup
 
-The [README quick start](README.md#quick-start) installs the released package with uv in three steps: install uv (and loopMIDI on Windows), run `fl-mcp-install` once, and add the server to your MCP client.
+The [README quick start](README.md#quick-start) installs the released package with uv: install uv (and loopMIDI on Windows), run `fl-mcp-install` once, open `FLMCP Agent.flp` in FL, and add the server to your MCP client.
 This page covers what that does on each OS, the Bridge plugin the server requires, and working from a source checkout.
 
 **Requirements:** FL Studio 2026 on macOS or Windows, and [uv](https://docs.astral.sh/uv/).
-The file-based features (compose, arrange, analyze `.flp` files) need no FL running; the live features need FL open.
+The server works on the live session, so FL must be open with the agent project.
 
 ## What `fl-mcp-install` does
 
@@ -106,13 +106,8 @@ claude mcp add fl-studio -- "$(pwd)/.venv/bin/python" -m fl_mcp
 The registration needs the absolute path; restart the client session afterwards.
 `native/scripts/install_bridge.sh` installs a Bridge built in `native/build` the same way.
 
-## What you can ask for
-
-Compose (notes into any pattern), shape the sound (live synth parameters), read and understand the project (key, arrangement, automation), set tempo, check which channels sound, and render to WAV.
-Full list: [docs/24-coverage-map.md](docs/24-coverage-map.md).
-
 ## Honest notes
 
-- It drives **your** FL on **your** machine; live operations take over screen focus and restart FL around file writes.
+- It drives **your** FL on **your** machine, live in the open agent project; an edit FL could take only by reopening the song is refused instead.
 - It runs local code that opens FL: a local setup, not a hosted product.
 - The code the model writes runs in a sandbox limited to its own folder, on macOS and Windows ([README: Security](README.md#security)).

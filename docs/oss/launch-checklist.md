@@ -52,6 +52,7 @@ It never touches the private repository's refs.
 
 ## How the mirror is built
 
+Only paths in `docs/oss/public-allowlist.txt` are published; `AGENTS.md`, `taste.md` and the rest of the repository are not, so a public file must never link to or depend on a private one.
 `scripts/oss/build-public-mirror.sh <dest.git>` rewrites a fresh mirror clone of the private repository:
 
 1. Paths: the history removal set goes first, then only the public allowlist stays.
