@@ -46,7 +46,6 @@ Status tags: **current** describes the shipped system, **research** records evid
 - [22-bridge-udp-design.md](22-bridge-udp-design.md) - **current** Bridge transport design.
 - [23-flp-reverse-engineering-playbook.md](23-flp-reverse-engineering-playbook.md) - **current** file-lane evidence loop.
 - [24-coverage-map.md](24-coverage-map.md) - **current** capability coverage map.
-- [25-fl-capability-catalog.md](25-fl-capability-catalog.md) - **current** evidence catalog of what FL exposes, by surface.
 - [26-master-plan.md](26-master-plan.md) - **current** dependency-ordered plan.
 - [27-shared-surfaces.md](27-shared-surfaces.md) - **current** shared contracts.
 - [29-generic-pipelines.md](29-generic-pipelines.md) - **current** reusable pipeline contract.

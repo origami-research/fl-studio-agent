@@ -9,7 +9,7 @@ usage() {
   echo "usage: $0 [destination-bare-mirror]" >&2
   echo "       $0 --check-head" >&2
   echo "Set OSS_PRIVATE_REMOTE to override this checkout's origin URL." >&2
-  echo "--check-head runs only the build's first refusal (public HEAD carries no redacted line) and writes" >&2
+  echo "--check-head runs only the build's first refusals (public HEAD carries no redacted line and no dead relative link) and writes" >&2
   echo "nothing; CI runs it on every pull request, so a change that would block the publish fails there." >&2
 }
 
@@ -106,8 +106,17 @@ elif ((head_status != 0)); then
   echo "refusing: could not scan public HEAD for redacted lines" >&2
   exit 2
 fi
+# Relative Markdown links in public HEAD must resolve inside the public tree, the same check
+# verify-public-mirror.sh runs at publish (2026-12-02: #370 linked a removed doc and only the
+# publish run noticed, after the release was merged).
+git clone -q "$work_dir/source.git" "$work_dir/head"
+if ! dead_links=$(python3 -I "$repo_dir/scripts/oss/public_docs.py" dead-links "$work_dir/head"); then
+  echo "refusing: public HEAD links to files the public tree does not carry; fix them on main:" >&2
+  printf '%s\n' "$dead_links" >&2
+  exit 2
+fi
 if $check_head_only; then
-  echo "public HEAD carries no line docs/oss/private/history-redactions.txt removes"
+  echo "public HEAD carries no line docs/oss/private/history-redactions.txt removes, and no dead relative link"
   exit 0
 fi
 filter_repo --force --replace-text "$repo_dir/docs/oss/private/content-replacements.txt"
