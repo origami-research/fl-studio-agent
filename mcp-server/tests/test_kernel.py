@@ -25,6 +25,7 @@ from pydantic import ValidationError
 from sdk_fakes import DEFAULT_CHANNELS, FakeSession, started_ahead
 
 from fl_mcp import budget, errors
+from fl_mcp.contract import SceneSummary
 from fl_mcp.errors import ToolError
 from fl_mcp.kernel import wire
 from fl_mcp.kernel.cell import expand_magics, new_namespace, run_cell
@@ -33,6 +34,7 @@ from fl_mcp.kernel.launch import KERNEL_SITE, PosixLauncher, Workspace
 from fl_mcp.kernel.null_device import share_null_device
 from fl_mcp.kernel.private_dirs import share_private_dirs
 from fl_mcp.schemas import Channel, RenderReceipt, Target
+from fl_mcp.sdk import connect
 from fl_mcp.store import Store
 
 SDK_SOURCE = Path(__file__).resolve().parents[1] / "src" / "fl_mcp" / "sdk.py"
@@ -530,6 +532,36 @@ def test_a_tool_error_without_its_own_fix_shows_the_message_once(fix):
     error = ToolError("unknown_target", "No pattern 'x'.", fix)
     result = run_cell("raise error", {**new_namespace(None), "error": error})
     assert result.traceback.endswith("ToolError: No pattern 'x'.\n"), result.traceback
+
+
+# Lines models wrote in arena runs (2026-11-16 to 11-30), each followed by the fix it needed.
+@pytest.mark.parametrize(
+    ("cell", "fix"),
+    [
+        ("from fl import Note", "Fix: fl is not a module to import: fl, theory, Note, AutomationPoint, display are already defined in every cell."),
+        ("r = fl.render(out, bars=2)\nprint('path:', r.path)", "Fix: Render has no attribute 'path'; its attributes are mute, silent, solo, span. It is itself the file's path: pass it where a path goes, str() it for text."),
+        ("print(scene['channels'])", "Fix: SceneSummary is not a dict or list: read its attributes, automations, channels, key, key_confidence, mixer, note_count, patterns, playlist, project_notes, tempo."),
+        ("print(scene.split('channels (')[1])", "Fix: SceneSummary has no attribute 'split'; its attributes are automations, channels, key, key_confidence, mixer, note_count, patterns, playlist, project_notes, tempo."),
+        ("for c in fl.channels():\n    print(c)", "Fix: fl.channels is a value, not a function: write fl.channels without ()."),
+    ],
+)
+def test_a_misread_fl_object_says_what_to_write_instead(fake_session, tmp_path, cell, fix):
+    """Python's message names the object but not what to write, and each of these cost a
+    model a turn of guessing; the traceback's last line says what to write."""
+    scene = SceneSummary(tempo=120, key=None, note_count=0, playlist={}, patterns=[], channels=[], mixer=[])
+    namespace = {**new_namespace(connect(fake_session)), "out": tmp_path / "mix.wav", "scene": scene}
+    result = run_cell(cell, namespace)
+    assert result.outcome == "error"
+    assert result.traceback.endswith(fix + "\n"), result.traceback
+
+
+def test_an_error_outside_the_fl_surface_gets_no_fix_line():
+    result = run_cell("import nosuchmodule\n", new_namespace(None))
+    assert "Fix:" not in result.traceback
+    result = run_cell("x = [1]\nx()", new_namespace(None))
+    assert "Fix:" not in result.traceback
+    result = run_cell("class Render: pass\nRender().path", new_namespace(None))  # the model's own class
+    assert "Fix:" not in result.traceback
 
 
 def test_renders_land_in_the_read_only_renders_folder(host, workspace):

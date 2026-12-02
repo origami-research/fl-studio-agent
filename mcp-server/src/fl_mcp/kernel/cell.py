@@ -11,6 +11,7 @@ import ast
 import builtins
 import contextlib
 import importlib
+import inspect
 import io
 import os
 import re
@@ -18,7 +19,7 @@ import shlex
 import subprocess
 import sys
 import traceback
-from pathlib import Path
+from pathlib import Path, PurePath
 from types import TracebackType
 from typing import Any
 
@@ -134,7 +135,7 @@ def run_cell(code: str, namespace: dict[str, Any]) -> RunResult:
         return RunResult(
             outcome="error",
             stdout=_bounded(output.getvalue()),
-            traceback=_bounded(_model_traceback(exc)),
+            traceback=_bounded(_model_traceback(exc) + _fix(exc, code, namespace)),
             actions=[],
         ).with_images(shown.images, shown.dropped)
     finally:
@@ -157,6 +158,69 @@ def _model_traceback(exc: BaseException) -> str:
         link.__traceback__ = _model_frames(link.__traceback__)
         link = link.__cause__ or (None if link.__suppress_context__ else link.__context__)
     return "".join(traceback.format_exception(exc))
+
+
+def _fix(exc: BaseException, code: str, namespace: dict[str, Any]) -> str:
+    """A ``Fix:`` line for model code that misreads the music surface, else "".
+
+    Arena runs (2026-11-16 to 11-30, 57 runs) lost turns to the same few misreadings:
+    ``r.path`` on a render (11 runs), ``from fl import Note`` (3), indexing or calling an
+    fl object (6), ``fl.patterns()`` on a property (5). Python's own message names the
+    object but not what to write instead; this line does, read from the code itself:
+    the names every cell starts with, an fl object's attributes, fl's properties.
+    """
+    text = str(exc)
+    if isinstance(exc, ModuleNotFoundError):
+        bound = [name for name in new_namespace(None) if not name.startswith("_")]
+        root = (exc.name or "").partition(".")[0]
+        if root in bound:
+            return f"Fix: {root} is not a module to import: {', '.join(bound)} are already defined in every cell.\n"
+    elif isinstance(exc, AttributeError) and exc.obj is not None and type(exc.obj).__module__.startswith("fl_mcp."):
+        cls = type(exc.obj)
+        path = " It is itself the file's path: pass it where a path goes, str() it for text." if isinstance(exc.obj, PurePath) else ""
+        return f"Fix: {cls.__name__} has no attribute {exc.name!r}; its attributes are {', '.join(_attributes(cls))}.{path}\n"
+    elif isinstance(exc, TypeError) and (m := re.match(r"'(\w+)' object is not (subscriptable|callable)", text)):
+        fl_type = type(namespace.get("fl"))
+        called = re.findall(r"\bfl\.(\w+)\s*\(", _failing_line(exc, code)) if m[2] == "callable" else []
+        if props := [n for n in called if isinstance(inspect.getattr_static(fl_type, n, None), property)]:
+            return f"Fix: fl.{props[0]} is a value, not a function: write fl.{props[0]} without ().\n"
+        if cls := _sdk_class(m[1]):
+            what = "a dict or list" if m[2] == "subscriptable" else "a function"
+            return f"Fix: {m[1]} is not {what}: read its attributes, {', '.join(_attributes(cls))}.\n"
+    return ""
+
+
+def _sdk_class(name: str) -> type | None:
+    """The public class of the engine named ``name``, among the modules loaded."""
+    if name.startswith("_"):
+        return None
+    for module in list(sys.modules.values()):
+        module_name = getattr(module, "__name__", "")
+        cls = vars(module).get(name) if module_name.startswith("fl_mcp.") else None
+        if isinstance(cls, type) and cls.__module__ == module_name:
+            return cls
+    return None
+
+
+def _attributes(cls: type) -> list[str]:
+    """What model code reads on an instance of ``cls``: its fields and methods."""
+    names: set[str] = set()
+    for c in cls.__mro__:
+        if c.__module__.startswith("fl_mcp."):
+            names |= set(inspect.get_annotations(c))
+            names |= {n for n, v in vars(c).items() if not isinstance(v, classmethod | staticmethod)}
+    return sorted(n for n in names if not n.startswith(("_", "model_")))
+
+
+def _failing_line(exc: BaseException, code: str) -> str:
+    """The line of the cell that raised ``exc``, or ""."""
+    lineno, tb = 0, exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename == CELL_FILENAME:
+            lineno = tb.tb_lineno
+        tb = tb.tb_next
+    lines = code.splitlines()
+    return lines[lineno - 1] if 0 < lineno <= len(lines) else ""
 
 
 def _model_frames(tb: TracebackType | None) -> TracebackType | None:
