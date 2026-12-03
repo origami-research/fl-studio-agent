@@ -341,6 +341,11 @@ class ActionLog:
         made = f"pattern {result.number} {result.name}"
         return [_Entry(f"Made {made}" if source is None else f"Copied pattern {source} into {made}")]
 
+    def _clear_pattern(self, kwargs: Mapping[str, Any], result: list[WriteResult]) -> list[_Entry]:
+        if not result:
+            return []
+        return [_Entry(f"Cleared the notes in pattern {result[0].pattern}: " + ", ".join(r.track for r in result))]
+
     def _rename_pattern(self, kwargs: Mapping[str, Any], result: PatternInfo) -> list[_Entry]:
         return [_Entry(f"Renamed pattern {result.number} to {result.name}")]
 
@@ -413,6 +418,7 @@ _CALLS: dict[str, Callable[[ActionLog, Mapping[str, Any], Any], list[_Entry]]] =
     "load_sound": ActionLog._load,
     "new_pattern": ActionLog._new_pattern,
     "rename_pattern": ActionLog._rename_pattern,
+    "clear_pattern": ActionLog._clear_pattern,
     "place": ActionLog._place,
     "automate": ActionLog._automate,
     "load_audio": ActionLog._load,

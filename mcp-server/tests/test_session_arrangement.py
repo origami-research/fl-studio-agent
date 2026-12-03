@@ -250,9 +250,9 @@ def test_a_job_whose_status_fl_stops_answering_is_cancelled(song):
 
 def test_placing_refuses_while_fl_would_ask_what_to_record(monkeypatch):
     # The question is modal: a recording started under it waits for a person.
-    monkeypatch.setattr(arrangement_mod.sys, "platform", "win32")
-    import fl_mcp.fl.install as install
+    import fl_mcp.fl.install as install  # before the platform is faked: it imports winreg on win32
 
+    monkeypatch.setattr(arrangement_mod.sys, "platform", "win32")
     monkeypatch.setattr(install, "fl_settings", lambda section: {})
     fake = FakeSong()
     fake.names[2], fake.lengths[2] = "Chorus", 32

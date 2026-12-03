@@ -221,6 +221,14 @@ def test_a_run_of_one_kind_collapses_into_one_sentence():
     ]
 
 
+def test_clearing_a_pattern_names_each_track_fl_cleared_and_nothing_when_none_had_notes():
+    actions = log()
+    cleared = [WriteResult(wrote=0, track=NAMES[c], pattern=2, mode="replace", total=0) for c in (0, 3)]
+    actions.called("clear_pattern", {"pattern": 2}, cleared)
+    actions.called("clear_pattern", {"pattern": 3}, [])
+    assert actions.sentences() == ["Cleared the notes in pattern 2: 808 Kick, 808 Snare"]
+
+
 def test_only_changes_in_a_row_group_so_the_order_and_final_state_stay_true():
     """Review of #257: grouping across the whole call moved later changes ahead of a
     clear, a different-mode write or an undo, and told the wrong final state."""

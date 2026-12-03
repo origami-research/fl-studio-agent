@@ -416,6 +416,11 @@ class StudioFake(FakeSession):
                     self.write_notes(Target(pattern=made.number, channel=channel), self.read_notes(target), "replace")
         return made
 
+    def clear_pattern(self, pattern):
+        number = self._pattern(pattern).number
+        held = sorted(channel for (at, channel), notes in self.store.written().items() if at == number and notes)
+        return [self.clear_notes(Target(pattern=number, channel=channel)) for channel in held]
+
     def rename_pattern(self, pattern, name):
         found = self._pattern(pattern)
         renamed = found.model_copy(update={"name": name})

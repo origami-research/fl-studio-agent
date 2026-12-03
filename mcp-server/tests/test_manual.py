@@ -97,7 +97,8 @@ def test_every_public_sdk_member_is_in_the_index_once():
         if inspect.isfunction(obj) and obj.__module__ == theory.__name__ and not name.startswith("_")
     }
     public = (
-        _public(sdk.FL, "fl") | _public(sdk.Track, "Track") | _public(sdk.Effect, "Effect")
+        _public(sdk.FL, "fl") | _public(sdk.Track, "Track") | _public(sdk.Pattern, "Pattern")
+        | _public(sdk.Effect, "Effect")
         | theory_functions | {"Note"}
     )
 

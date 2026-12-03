@@ -42,7 +42,7 @@ AREAS: dict[str, tuple[str, ...]] = {
         "fl.set_preset", "Track.params", "Track.set_param",
     ),
     "Mix": ("Track.set_levels", "fl.set_levels", "fl.route", "fl.send", "fl.effect", "Effect.params", "Effect.set_param"),
-    "Song": ("fl.set_tempo", "fl.new_pattern", "fl.rename_pattern", "fl.place", "fl.automate"),
+    "Song": ("fl.set_tempo", "fl.new_pattern", "fl.rename_pattern", "fl.pattern", "Pattern.clear", "fl.place", "fl.automate"),
     "Hear": ("fl.meters", "fl.render", "fl.read_wav"),
     "Project": ("fl.save", "fl.undo"),
     "Guides": ("fl.guide",),
@@ -56,6 +56,7 @@ LICENSED_ONLY = frozenset({"fl.save"})
 _OWNERS: dict[str, tuple[Any, str]] = {
     "fl": (sdk.FL, "fl"),
     "Track": (sdk.Track, "track"),
+    "Pattern": (sdk.Pattern, "pattern"),
     "Effect": (sdk.Effect, "effect"),
     "theory": (theory, "theory"),
 }

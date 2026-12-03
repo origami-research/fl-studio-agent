@@ -28,7 +28,7 @@ from session_fakes import (
 )
 
 from fl_mcp import errors, flp
-from fl_mcp.schemas import Note, WriteResult
+from fl_mcp.schemas import Note, Target, WriteResult
 from fl_mcp.session import FLSession, NotePlaneUnavailable, WriteRejected
 
 
@@ -202,6 +202,24 @@ def test_clear_notes_is_project_write_even_when_connected(project, no_reload):
     assert result == WriteResult(wrote=0, track="808 Kick", pattern=1, mode="replace", total=0)
     assert session.read_notes(TARGET) == []
     assert spool.sent == []
+
+
+def test_clear_pattern_clears_each_track_with_notes_and_never_fls_clear_pattern(project, no_reload):
+    """FL's patterns.clearPattern opens a modal confirm and FL stops answering until it is
+    closed (live, FL 2026, 2026-12-03), so fl.clear_pattern clears each track's notes instead."""
+    control = live_template()
+    control.handlers["patterns.patternMax"] = lambda args: 3
+    session, _ = make_session(control=control, project=project)
+    kick, bass, other = Target(pattern=2, channel=0), Target(pattern=2, channel=1), Target(pattern=1, channel=0)
+    for target in (kick, bass, other):
+        session.write_notes(target, NOTES, "replace")
+
+    results = session.clear_pattern(2)
+
+    assert [(r.pattern, r.total) for r in results] == [(2, 0), (2, 0)]
+    assert session.read_notes(kick) == [] and session.read_notes(bass) == []
+    assert keys(session.read_notes(other)) == keys(NOTES), "another pattern keeps its notes"
+    assert "patterns.clearPattern" not in [op for op, _ in control.calls]
 
 
 def test_read_notes_prefers_the_store(monkeypatch, project):

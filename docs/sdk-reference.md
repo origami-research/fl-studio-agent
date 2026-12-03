@@ -276,6 +276,19 @@ fl.track(channel, pattern=number); put it in the song with fl.place.
 
 Rename a pattern (by number or name); returns the name FL now shows.
 
+### `fl.pattern(pattern: int | str | PatternInfo = 1) -> Pattern`
+
+One of FL's patterns, by number, name or PatternInfo (from fl.new_pattern or
+fl.patterns); pattern 1 by default: what you do to a pattern is a call on it.
+
+### `pattern.clear() -> list[WriteResult]`
+
+Clear the notes of every track in this pattern, as Track.clear does for one, so
+its clips play no notes. The clips and the pattern stay: fl cannot remove either.
+Automation that fl.automate recorded in the pattern stays too; to cancel it, automate
+the same pattern and span again with the control's original value. Returns one
+WriteResult per track cleared.
+
 ### `fl.place(pattern: int | str | PatternInfo, bars: int | Sequence[int]) -> list[PlacedClip]`
 
 Put a pattern (number, name or PatternInfo) in the song at each of ``bars``: FL adds a clip
@@ -301,7 +314,8 @@ effect in that slot (see fl.mixer).
 
 FL records the moves into a new pattern named after the control and puts it in
 the song at ``bar``; to change them, automate again with ``pattern`` set to that
-pattern at the same bar, which replaces the moves over the beats you give. It
+pattern at the same bar, which replaces the moves over the beats you give; recording
+the same pattern and span with the control's original value cancels the effect. It
 plays in real time twice (recording, then playing back to check), so it takes
 about twice as long as the automation. Returns FL's playback: ``points`` and
 ``max_error``, and the ``pattern``.
@@ -516,6 +530,10 @@ parameters through ``params()`` and ``set_param()``. fl.effect, fl.mixer's ``eff
 fl.load_preset(...).effect all give one.
 
 Fields: mixer_track: int, slot: int, plugin: str.
+
+### `Pattern`
+
+One of FL's patterns: fl.pattern(number_or_name).
 
 ### `PlacedClip`
 

@@ -544,6 +544,14 @@ class FLSession:
             source = None if copy_of is None else arrangement.resolve_pattern(self, "fl.new_pattern", copy_of)
             return arrangement.new_pattern(self, name, source)
 
+    def clear_pattern(self, pattern: int | str) -> list[WriteResult]:
+        """Clear the notes of every track that has notes in ``pattern``, one track at a time.
+        Never FL's patterns.clearPattern: it opens a modal confirm and FL stops answering
+        until someone closes it (live, FL 2026, 2026-12-03)."""
+        number = arrangement.resolve_pattern(self, "fl.clear_pattern", pattern)
+        holding = sorted(channel for (at, channel), notes in self.all_notes().items() if at == number and notes)
+        return [self.clear_notes(Target(pattern=number, channel=channel)) for channel in holding]
+
     def rename_pattern(self, pattern: int | str, name: str) -> PatternInfo:
         with self._write_guard("rename_pattern"):
             return arrangement.rename_pattern(

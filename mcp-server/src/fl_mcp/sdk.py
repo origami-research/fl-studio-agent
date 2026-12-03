@@ -143,6 +143,10 @@ class _RenamePatternArgs(BaseModel):
     name: Annotated[str, Field(strict=True, min_length=1)]
 
 
+class _PatternArgs(BaseModel):
+    pattern: SdkPatternRef
+
+
 class _PlaceArgs(BaseModel):
     pattern: SdkPatternRef
     bars: SdkBar | Annotated[list[SdkBar], Field(min_length=1)]
@@ -444,6 +448,15 @@ class FL:
             raise errors.invalid_argument("fl.rename_pattern", str(exc)) from None
         return self._session.rename_pattern(args.pattern, args.name)
 
+    def pattern(self, pattern: int | str | PatternInfo = 1) -> Pattern:
+        """One of FL's patterns, by number, name or PatternInfo (from fl.new_pattern or
+        fl.patterns); pattern 1 by default: what you do to a pattern is a call on it."""
+        try:
+            args = _PatternArgs(pattern=pattern)
+        except ValidationError as exc:
+            raise errors.invalid_argument("fl.pattern", str(exc)) from None
+        return Pattern(self, args.pattern)
+
     def place(self, pattern: int | str | PatternInfo, bars: int | Sequence[int]) -> list[PlacedClip]:
         """Put a pattern (number, name or PatternInfo) in the song at each of ``bars``: FL adds a clip
         of it there, on a playlist track it picks, and the song plays it from that bar.
@@ -483,7 +496,8 @@ class FL:
 
         FL records the moves into a new pattern named after the control and puts it in
         the song at ``bar``; to change them, automate again with ``pattern`` set to that
-        pattern at the same bar, which replaces the moves over the beats you give. It
+        pattern at the same bar, which replaces the moves over the beats you give; recording
+        the same pattern and span with the control's original value cancels the effect. It
         plays in real time twice (recording, then playing back to check), so it takes
         about twice as long as the automation. Returns FL's playback: ``points`` and
         ``max_error``, and the ``pattern``."""
@@ -890,6 +904,22 @@ class Track:
         except ValidationError as exc:
             raise errors.invalid_argument("Track.set_param", str(exc)) from None
         return self._fl._session.set_plugin_param(self.channel, args.param, args.value)
+
+
+class Pattern:
+    """One of FL's patterns: fl.pattern(number_or_name)."""
+
+    def __init__(self, fl: FL, pattern: int | str) -> None:
+        self._fl = fl
+        self._pattern = pattern
+
+    def clear(self) -> list[WriteResult]:
+        """Clear the notes of every track in this pattern, as Track.clear does for one, so
+        its clips play no notes. The clips and the pattern stay: fl cannot remove either.
+        Automation that fl.automate recorded in the pattern stays too; to cancel it, automate
+        the same pattern and span again with the control's original value. Returns one
+        WriteResult per track cleared."""
+        return self._fl._session.clear_pattern(self._pattern)
 
 
 class Effect(MixerEffect):

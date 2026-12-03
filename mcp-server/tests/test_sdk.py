@@ -195,6 +195,24 @@ def test_clear_applies_immediately(fl):
     assert fl.track("Bass").notes() == []
 
 
+def test_pattern_clear_clears_every_track_that_has_notes_there(tmp_path):
+    fl = connect(StudioFake(store=Store("clear", root=tmp_path / "store"), library=tmp_path / "library"))
+    fl.new_pattern("Drop")
+    fl.track("Kick", pattern=2).write(make_notes("C4"))
+    fl.track("Bass", pattern=2).write(make_notes("C2"))
+    fl.track("Lead").write(make_notes("E4"))
+
+    results = fl.pattern("Drop").clear()
+
+    assert [(r.track, r.pattern, r.total) for r in results] == [("Kick", 2, 0), ("Bass", 2, 0)]
+    assert fl.track("Kick", pattern=2).notes() == [] and fl.track("Lead").notes() != []
+
+
+def test_pattern_validates_its_argument(fl):
+    with pytest.raises(errors.ToolError):
+        fl.pattern(0)
+
+
 # -- channel levels -----------------------------------------------------------
 
 
