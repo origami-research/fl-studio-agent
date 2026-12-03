@@ -121,7 +121,7 @@ Lockfile wheel names are packaging metadata rather than platform behavior, and a
 | `native/scripts/check_vtable.sh:2-76` | Uses `nm` and `lipo` to inspect a Mach-O dylib. | macOS bridge ABI verification. |
 | `native/bridge/WINDOWS.md:1-67` | Documents a DLL build, private SDK, spool-first validation, and deferred capture. | Existing Windows bridge rollout record. |
 | `.github/workflows/ci.yml:1-21` | Runs only the Python fake-FL suite on Ubuntu and has no native build matrix. | CI gap. |
-| `README.md:10,47-55`, `SETUP.md:5`, and `docs/00-overview.md:92` | Describe macOS support and current Windows limits. | Product and onboarding documentation. |
+| `README.md:10,47-55` and `SETUP.md:5` | Describe macOS support and current Windows limits. | Product and onboarding documentation. |
 | `docs/03-protocols.md:15-27,99-101` | States CoreMIDI virtual-port creation and a Windows loopback-driver or MIDI Services alternative. | MIDI wire factory and spool portability. |
 | `docs/04-native-plugin.md:33-40,130`, `docs/12-fl2026-native-surface.md`, and `docs/25-fl-capability-catalog.md:39,135,202,281` | Record macOS plugin paths, signing, ABI facts, CoreMIDI assumption, and render evidence. | Native ABI, MIDI, bridge install, and render evidence. |
 | `docs/14-spool-first-verdict.md`, `docs/21-v2-rewrite-spec.md`, `docs/24-coverage-map.md`, `docs/26-master-plan.md`, and `docs/34-per-session-control.md` | Specify macOS spool, bundle, live-host, and Unix-broker behavior. | Historical architecture records that need link-level follow-up, not compatibility code. |

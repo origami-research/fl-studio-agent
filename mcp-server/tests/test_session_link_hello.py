@@ -24,12 +24,6 @@ class _BusyBeforeHello:
     def send_request(self, op: str, args: Any = None, kwargs: Any = None, timeout: float = 2.0) -> ControlResponse:
         raise AssertionError("no request may follow a busy hello")
 
-    def drain_events(self) -> list[dict[str, Any]]:
-        return []
-
-    def add_event_listener(self, fn: Any) -> None:
-        return None
-
     def close(self) -> None:
         return None
 

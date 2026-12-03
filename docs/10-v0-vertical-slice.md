@@ -19,7 +19,7 @@ shipped with FL, and used by FL's own built-in scripts. So v0 has *zero* unverif
 assumptions and works today.
 
 ```
-                        v0 (now)                     target (docs/02)
+                        v0 (now)                     target
 note plane executor     piano roll .pyscript         native C++ effect plugin
 trigger                 user runs it from a menu     automatic (Idle poll)
 targeting               the open piano roll only     any channel, any pattern

@@ -217,3 +217,7 @@ def main() -> None:
         raise SystemExit(1)
     if broker.bind():
         broker.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

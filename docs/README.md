@@ -24,9 +24,7 @@ Status tags: **current** describes the shipped system, **research** records evid
 
 ## Design and capability docs
 
-- [00-overview.md](00-overview.md) - **superseded** original system overview.
 - [01-fl-studio-surfaces.md](01-fl-studio-surfaces.md) - **research** FL integration surfaces.
-- [02-architecture.md](02-architecture.md) - **superseded** original architecture.
 - [03-protocols.md](03-protocols.md) - **superseded** original protocol design.
 - [04-native-plugin.md](04-native-plugin.md) - **superseded** original plugin design.
 - [05-controller-script.md](05-controller-script.md) - **superseded** controller-script design.
@@ -39,7 +37,6 @@ Status tags: **current** describes the shipped system, **research** records evid
 - [12-fl2026-native-surface.md](12-fl2026-native-surface.md) - **research** native-surface evidence.
 - [14-spool-first-verdict.md](14-spool-first-verdict.md) - **superseded** spool decision.
 - [15-plain-guide-and-fix-plan.md](15-plain-guide-and-fix-plan.md) - **superseded** implementation plan.
-- [17-unified-architecture.md](17-unified-architecture.md) - **superseded** routing model.
 - [18-capability-coverage.md](18-capability-coverage.md) - **superseded** coverage snapshot.
 - [19-code-quality-proposal.md](19-code-quality-proposal.md) - **current** engineering quality plan.
 - [21-v2-rewrite-spec.md](21-v2-rewrite-spec.md) - **current** for its live-verified facts and addenda, which the code cites; its lane plan is done.

@@ -175,10 +175,6 @@ def app_data_root() -> Path:
     return home / ".local" / "share" / "FLMCP"
 
 
-def spool_dir() -> Path:
-    return app_data_root() / "spool"
-
-
 def sound_library_dir() -> Path:
     """The CC0 sample packs fl-mcp-install downloads (sound_packs.py): ``CC0/<pack>/...``.
     The run kernel may read it, like FL's stock folder (docs/38)."""
@@ -204,7 +200,3 @@ def project_dir(project_key: str) -> Path:
     if "/" in project_key or "\\" in project_key:
         raise ValueError(f"project_key must be a single path component, got {project_key!r}")
     return projects_dir() / project_key
-
-
-def params_dir(project_key: str) -> Path:
-    return project_dir(project_key) / "params"

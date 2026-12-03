@@ -121,7 +121,7 @@ class BrokerControl:
         if not self._broker_spawned:
             self._broker_spawned = True
             subprocess.Popen(
-                [sys.executable, "-m", "fl_mcp.control_broker"],
+                [sys.executable, "-m", "fl_mcp.core.carriers.control_broker"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
@@ -135,12 +135,6 @@ class BrokerControl:
         except ValueError:
             return False
         return data == {"kind": "broker_hello", "version": broker_version()}
-
-    def add_event_listener(self, _fn):
-        return None
-
-    def drain_events(self) -> list[dict]:
-        return []
 
     @property
     def dropped_frames(self) -> int:

@@ -52,7 +52,7 @@ Semantics to verify live:
    This is correct, not a bug: FL exposes no selected-channel getter (VERDICT Q2; CI_ ids are mixer-track only), so the router must prove channel matches via the wire (`channels.selectedChannel()`), never via the heartbeat.
 4. Open a different project (File > Open): the next heartbeat shows `pat=-1` again (FPD_ProjLoaded reset).
 
-## 3. Event forwarding (docs/27 s5-6 - what L3's drain_pushes() reads)
+## 3. Event forwarding (docs/27 s5-6 - nothing in the engine reads it today)
 
 Tail `<spool>/bridge_events.jsonl` (also mirrored in the parent `Piano roll scripts` root).
 Line schema (pinned with L3; one JSON object per line, raw FPD ids, no coalescing):

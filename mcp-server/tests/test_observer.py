@@ -1,11 +1,10 @@
-"""observer: push mapping from a fake bridge_events.jsonl, the lazy
+"""observer: the lazy
 poll-and-diff checkpoint against a faked project parse, and the concurrency
 guard - the docs/27 §5 surface, tested in isolation (no FL, no bridge).
 """
 
 from __future__ import annotations
 
-import json
 import os
 from datetime import datetime, timedelta, timezone
 from itertools import count
@@ -16,7 +15,6 @@ from flpkit import FlpNote, FlpProject
 
 from fl_mcp import errors
 from fl_mcp.observer import (
-    BRIDGE_EVENTS_FILE,
     GUARD_WINDOW_SECONDS,
     Observer,
     UserAction,
@@ -38,16 +36,6 @@ class FakeClock:
 
     def advance(self, seconds: float) -> None:
         self.t += timedelta(seconds=seconds)
-
-
-def append_lines(root: Path, *lines: str) -> None:
-    path = root / BRIDGE_EVENTS_FILE
-    with path.open("a", encoding="utf-8") as f:
-        f.writelines(lines)
-
-
-def append_events(root: Path, *records: dict) -> None:
-    append_lines(root, *(json.dumps(r) + "\n" for r in records))
 
 
 # --- UserAction: the frozen event type ---------------------------------------
@@ -73,145 +61,6 @@ def test_detail_is_privately_copied() -> None:
     action = UserAction(kind="focus", at=datetime.now(timezone.utc), detail=detail)
     detail["index"] = 99
     assert action.detail["index"] == 1
-
-
-# --- drain_pushes: bridge_events.jsonl -> UserAction --------------------------
-
-
-def test_drain_maps_each_push_callback_to_its_kind(tmp_path: Path) -> None:
-    observer = Observer(roots=[tmp_path])
-    append_events(
-        tmp_path,
-        {"seq": 1, "id": 12, "index": 0, "value": 1},  # FPD_SetPlaying
-        {"seq": 2, "id": 13, "index": 0, "value": 768},  # FPD_SongPosChanged
-        {"seq": 3, "id": 22, "index": 3, "value": 1},  # FPD_SetFocus
-        {"seq": 4, "id": 41, "index": 5, "value": 2},  # FPD_ContextInfoChanged
-        {"seq": 5, "id": 25, "index": 0, "value": 0},  # FPD_RoutingChanged
-    )
-    actions = observer.drain_pushes()
-    assert [a.kind for a in actions] == ["transport", "position", "focus", "context", "routing"]
-    assert actions[0].detail == {"index": 0, "value": 1, "seq": 1, "callback": "FPD_SetPlaying"}
-    assert all(a.at.tzinfo is not None for a in actions)
-
-
-def test_drain_maps_the_pinned_l4_line_shape(tmp_path: Path) -> None:
-    # The full pinned schema (L4 ack 2026-08-30): raw FPD id + name + both
-    # clocks + gui + cumulative dropped. `at` is the event's OWN wall clock
-    # (drains are lazy), and a name-only line still maps (names outlive ids).
-    observer = Observer(roots=[tmp_path])
-    append_events(
-        tmp_path,
-        {
-            "seq": 1,
-            "ts_ns": 110650236040000,
-            "unix_ms": 1788120000000,
-            "id": 12,
-            "name": "FPD_SetPlaying",
-            "index": 0,
-            "value": 1,
-            "gui": 1,
-            "dropped": 0,
-        },
-        {"ts_ns": 2, "name": "FPD_RoutingChanged", "index": 0, "value": 0},
-    )
-    actions = observer.drain_pushes()
-    assert [a.kind for a in actions] == ["transport", "routing"]
-    assert actions[0].at == datetime.fromtimestamp(1788120000.0, tz=timezone.utc)
-    assert actions[1].detail["callback"] == "FPD_RoutingChanged"
-
-
-def test_drain_surfaces_ring_drops_once_per_increase(tmp_path: Path) -> None:
-    observer = Observer(roots=[tmp_path])
-    append_events(
-        tmp_path,
-        {"seq": 1, "id": 12, "value": 1, "dropped": 0},
-        {"seq": 2, "id": 12, "value": 0, "dropped": 3},
-        {"seq": 3, "id": 25, "value": 0, "dropped": 3},
-    )
-    actions = observer.drain_pushes()
-    assert "dropped_events" not in actions[0].detail
-    assert actions[1].detail["dropped_events"] == 3  # stamped on the revealer
-    assert "dropped_events" not in actions[2].detail  # cumulative, not repeated
-
-
-def test_drain_is_incremental_across_calls(tmp_path: Path) -> None:
-    observer = Observer(roots=[tmp_path])
-    append_events(tmp_path, {"seq": 1, "id": 12, "value": 1})
-    assert len(observer.drain_pushes()) == 1
-    assert observer.drain_pushes() == []
-    append_events(tmp_path, {"seq": 2, "id": 12, "value": 0})
-    follow_up = observer.drain_pushes()
-    assert len(follow_up) == 1 and follow_up[0].detail["seq"] == 2
-
-
-def test_drain_skips_corrupt_unknown_and_blank_lines(tmp_path: Path) -> None:
-    observer = Observer(roots=[tmp_path])
-    append_lines(tmp_path, "{not json\n", "\n")
-    append_events(
-        tmp_path,
-        {"seq": 1, "id": 4, "value": 44100},  # FPD_SetSampleRate: not a user action
-        {"seq": 2, "id": 12, "value": 1},
-    )
-    actions = observer.drain_pushes()
-    assert [a.kind for a in actions] == ["transport"]
-
-
-def test_drain_holds_back_a_torn_tail_line(tmp_path: Path) -> None:
-    observer = Observer(roots=[tmp_path])
-    whole = json.dumps({"seq": 1, "id": 12, "value": 1}) + "\n"
-    torn = json.dumps({"seq": 2, "id": 12, "value": 0})
-    append_lines(tmp_path, whole, torn[:10])  # a mid-append read
-    assert [a.detail["seq"] for a in observer.drain_pushes()] == [1]
-    append_lines(tmp_path, torn[10:] + "\n")
-    assert [a.detail["seq"] for a in observer.drain_pushes()] == [2]
-
-
-def test_drain_restarts_from_zero_when_the_file_shrinks(tmp_path: Path) -> None:
-    observer = Observer(roots=[tmp_path])
-    append_events(tmp_path, {"seq": 100, "id": 12, "value": 1}, {"seq": 101, "id": 12, "value": 0})
-    assert len(observer.drain_pushes()) == 2
-    (tmp_path / BRIDGE_EVENTS_FILE).write_text("")  # the bridge restarted
-    append_events(tmp_path, {"seq": 1, "id": 25, "value": 0})
-    actions = observer.drain_pushes()
-    assert [a.kind for a in actions] == ["routing"]
-
-
-def test_drain_dedupes_the_event_mirrored_to_both_roots(tmp_path: Path) -> None:
-    # The bridge writes every event to both spool roots (pinned schema);
-    # identity is the exact line, so the second sighting is dropped.
-    roots = [tmp_path / "a", tmp_path / "b"]
-    for root in roots:
-        root.mkdir()
-    observer = Observer(roots=roots)
-    for root in roots:
-        append_events(root, {"seq": 7, "ts_ns": 500, "id": 12, "value": 1})
-    append_events(roots[1], {"seq": 8, "ts_ns": 600, "id": 13, "value": 96})
-    actions = observer.drain_pushes()
-    assert [a.detail["seq"] for a in actions] == [7, 8]
-
-
-def test_drain_survives_a_seq_restart_without_truncation(tmp_path: Path) -> None:
-    # A plugin reload restarts seq at 1 but only truncates past ~4MB (pinned
-    # schema): the new session's lines APPEND after the old ones and must
-    # flow - a seq-keyed dedupe would eat the whole new session.
-    observer = Observer(roots=[tmp_path])
-    append_events(tmp_path, {"seq": 1, "ts_ns": 100, "id": 12, "value": 1})
-    assert len(observer.drain_pushes()) == 1
-    append_events(tmp_path, {"seq": 1, "ts_ns": 999, "id": 12, "value": 0})  # new session
-    actions = observer.drain_pushes()
-    assert [a.detail["ts_ns"] for a in actions] == [999]
-
-
-def test_history_before_attach_is_state_not_news(tmp_path: Path) -> None:
-    append_events(tmp_path, {"seq": 1, "id": 12, "value": 1}, {"seq": 2, "id": 12, "value": 0})
-    observer = Observer(roots=[tmp_path])  # attaches at the file's end
-    assert observer.drain_pushes() == []
-    append_events(tmp_path, {"seq": 3, "id": 25, "value": 0})
-    assert [a.kind for a in observer.drain_pushes()] == ["routing"]
-
-
-def test_drain_with_no_events_file_is_quiet(tmp_path: Path) -> None:
-    assert Observer(roots=[tmp_path]).drain_pushes() == []
 
 
 # --- poll: lazy poll-and-diff for score edits ---------------------------------
@@ -240,7 +89,7 @@ def score_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr("fl_mcp.flp.read", fake_read)
     clock = FakeClock()
-    observer = Observer(project, roots=[tmp_path], clock=clock)
+    observer = Observer(project, clock=clock)
 
     def save(notes: list[FlpNote]) -> None:
         state["notes"] = notes
@@ -298,7 +147,7 @@ def test_poll_is_lazy_no_reparse_while_mtime_stands(score_env) -> None:
 
 
 def test_poll_without_a_project_is_empty() -> None:
-    assert Observer(None, roots=[]).poll() == []
+    assert Observer(None).poll() == []
 
 
 def test_unparseable_save_is_skipped_not_diffed(score_env, monkeypatch: pytest.MonkeyPatch) -> None:

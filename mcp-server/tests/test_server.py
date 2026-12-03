@@ -10,6 +10,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import pathlib
+import shutil
+import subprocess
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -58,6 +61,33 @@ def kernel(fake_session, tmp_path):
     host.close()
 
 
+@pytest.fixture(scope="session")
+def matplotlib_cache(tmp_path_factory):
+    """This machine's matplotlib font cache, and where a kernel finds its own relative to
+    its home: every kernel's home is a fresh directory, and building the cache there
+    takes about 10 s."""
+    pytest.importorskip("matplotlib.font_manager")  # builds this machine's cache on a first run
+    import matplotlib
+
+    home = tmp_path_factory.mktemp("empty-home")  # only the cache's place under it is used
+    probe = "import matplotlib; print(matplotlib.get_cachedir())"
+    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+    for name in ("MPLCONFIGDIR", "XDG_CACHE_HOME"):
+        env.pop(name, None)
+    out = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True)
+    return pathlib.Path(matplotlib.get_cachedir()), os.path.relpath(out.stdout.strip().splitlines()[-1], home)
+
+
+@pytest.fixture
+def kernel_with_font_cache(fake_session, tmp_path, matplotlib_cache):
+    cache, relative = matplotlib_cache
+    workspace = Workspace.create(tmp_path / "kernel")
+    shutil.copytree(cache, workspace.work / relative)
+    host = KernelHost(fake_session, workspace, PosixLauncher(), os.environ)
+    yield host
+    host.close()
+
+
 # -- run ----------------------------------------------------------------------
 
 
@@ -74,11 +104,12 @@ def test_run_shows_the_images_a_cell_draws_as_image_content(kernel):
     assert json.loads(text.text) == result.structured_content
 
 
-def test_run_draws_matplotlib_into_the_result_never_a_window(kernel):
+def test_run_draws_matplotlib_into_the_result_never_a_window(kernel_with_font_cache):
     """A plt.show() in a cell must not open a window on the machine running FL: the kernel
     draws it into the result."""
-    pytest.importorskip("matplotlib")
-    result = server.run("import matplotlib.pyplot as plt\nplt.plot([1, 2])\nplt.show()", _ctx(kernel=kernel))
+    result = server.run(
+        "import matplotlib.pyplot as plt\nplt.plot([1, 2])\nplt.show()", _ctx(kernel=kernel_with_font_cache)
+    )
 
     assert isinstance(result, CallToolResult), result
     assert result.structured_content["images"] == ["image 1: 640x480 PNG, about 410 tokens"]

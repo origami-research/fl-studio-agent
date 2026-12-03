@@ -16,15 +16,14 @@ from fl_mcp.core.router import (
     route,
     satisfied,
 )
-from fl_mcp.ops import levels, mixer, notes, params, playlist
+from fl_mcp.ops import notes
 from fl_mcp.schemas import Note
 
 # -- fakes: lanes are (name, served kinds, provides) - exactly the data a real
-# lane binds; the bridge's kinds table includes the wp_* future (set_params /
-# set_mixer) to prove new live capabilities need no new routing rule.
+# lane binds.
 
-BRIDGE_KINDS = frozenset({"write_notes", "clear_notes", "set_params", "set_mixer"})
-FILE_KINDS = frozenset({"write_notes", "clear_notes", "write_playlist", "set_levels"})
+BRIDGE_KINDS = frozenset({"write_notes", "clear_notes"})
+FILE_KINDS = frozenset({"write_notes", "clear_notes"})
 
 
 class FakeLane:
@@ -97,13 +96,6 @@ TABLE = [
     ),
     pytest.param(notes.CLEAR, {}, True, "bridge", id="notes.clear/full-evidence"),
     pytest.param(notes.CLEAR, {"bridge_live": False}, None, "project-write", id="notes.clear/bridge-down"),
-    pytest.param(playlist.WRITE, {}, None, "project-write", id="playlist.write/file-even-when-live"),
-    pytest.param(levels.SET, {}, None, "project-write", id="levels.set/bridge-kind-unserved"),
-    pytest.param(params.SET, {}, True, "bridge", id="params.set/live"),
-    pytest.param(params.SET, {"bridge_live": False}, None, None, id="params.set/no-live-lane-raises"),
-    pytest.param(params.SET, {}, False, None, id="params.set/breaker-refuses-no-fallback"),
-    pytest.param(mixer.SET, {}, True, "bridge", id="mixer.set/live"),
-    pytest.param(mixer.SET, {"bridge_live": False}, None, None, id="mixer.set/no-live-lane-raises"),
 ]
 
 
@@ -144,30 +136,6 @@ GLUE = [
         ("clear_notes", Capability.TARGETED, Target(pattern=2, channel=1), "replace", []),
         id="notes.clear_notes",
     ),
-    pytest.param(
-        playlist.write_playlist,
-        ([{"clip": 1}],),
-        ("write_playlist", Capability.FILE, Target(), "replace", [{"clip": 1}]),
-        id="playlist.write_playlist",
-    ),
-    pytest.param(
-        levels.set_levels,
-        (4, [{"volume": 0.8}]),
-        ("set_levels", Capability.TARGETED, Target(channel=4), "replace", [{"volume": 0.8}]),
-        id="levels.set_levels",
-    ),
-    pytest.param(
-        params.set_params,
-        (5, [(12, 0.3)]),
-        ("set_params", Capability.LIVE, Target(channel=5), "replace", [(12, 0.3)]),
-        id="params.set_params",
-    ),
-    pytest.param(
-        mixer.set_mixer,
-        (6, [{"volume": 0.7}]),
-        ("set_mixer", Capability.LIVE, Target(track=6), "replace", [{"volume": 0.7}]),
-        id="mixer.set_mixer",
-    ),
 ]
 
 
@@ -183,7 +151,7 @@ def test_ops_build_correct_operations(glue, args, expected):
     assert receipt.backend == "recorder"
 
 
-ALL_SPECS = [notes.WRITE, notes.CLEAR, playlist.WRITE, levels.SET, params.SET, mixer.SET]
+ALL_SPECS = [notes.WRITE, notes.CLEAR]
 
 
 def test_every_spec_carries_provenance():
@@ -213,4 +181,3 @@ def test_route_fits_the_real_session_evidence_and_breaker():
     breaker = BridgeBreaker(lambda: True)
     op = notes.WRITE.at(Target(pattern=1, channel=0), mode="merge")
     assert route(op, evidence, [bridge_lane(), file_lane()], breaker).name == "bridge"
-    assert route(playlist.WRITE.at(Target()), evidence, [bridge_lane(), file_lane()], breaker).name == "project-write"

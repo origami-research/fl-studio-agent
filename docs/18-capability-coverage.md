@@ -12,7 +12,7 @@ So there are three real mechanisms, and every capability routes to one:
 - **FILE** - project-write via `flp_writer`/PyFLP. Reaches the whole file format; costs an FL reopen. This is how the walls fall.
 - **IMPOSSIBLE** - a plugin's internal state (Serum's wavetable, a preset's guts). True of every approach, including a human using a text editor.
 
-The router (docs/17) already picks LIVE-first, FILE-fallback per capability; this doc is the capability catalog it routes over.
+The router already picks LIVE-first, FILE-fallback per capability; this doc is the capability catalog it routes over.
 
 ## Verified against real FL 2026 (2026-08-27)
 

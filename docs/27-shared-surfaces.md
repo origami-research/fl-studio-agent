@@ -95,10 +95,9 @@ class UserAction:
 
 class Observer(Protocol):
     def poll(self) -> list[UserAction]: ...
-    def drain_pushes(self) -> list[UserAction]: ...
 ```
 
-FL push callbacks cover transport, position, focus/selection, context, and routing. Score edits have no push and are discovered by lazy poll-and-diff. An agent write refuses or defers when a fresh user edit touches the same target inside the guard window.
+The engine reads no FL push callbacks (the former `drain_pushes` was removed as unused). Score edits have no push and are discovered by lazy poll-and-diff. An agent write refuses or defers when a fresh user edit touches the same target inside the guard window.
 
 ## 6. Bridge wire additions
 

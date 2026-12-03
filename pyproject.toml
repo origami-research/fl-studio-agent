@@ -29,5 +29,3 @@ ignore = ["TRY003", "PLC0415", "E501"]
 # These live experiments preserve their primary failure after restoring FL,
 # and report best-effort probes rather than treating them as test assertions.
 "experiments/e3_playlist_write.py" = ["BLE001", "RUF059", "TRY300"]
-# This standalone harness deliberately sets its import path before imports.
-"harness/doctor.py" = ["E402"]

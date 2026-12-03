@@ -79,14 +79,6 @@ def script_dir() -> Path | None:
     return piano_roll_scripts_dir()
 
 
-def script_installed_path() -> Path | None:
-    target = script_dir()
-    if target is None:
-        return None
-    path = target / SCRIPT_FILENAME
-    return path if path.is_file() else None
-
-
 def _place(dest: Path, data: bytes) -> InstallStep:
     """Write ``data`` to ``dest`` unless it is already exactly that; say which."""
     if dest.is_file() and dest.read_bytes() == data:

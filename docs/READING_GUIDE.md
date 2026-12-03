@@ -23,11 +23,10 @@ The OS/FL-coupled edge lives in `fl_mcp/fl/` (`paths.py`, `process.py`, `install
 | Capability | Feature file(s) | Pipeline |
 |---|---|---|
 | Notes read/write | `flpkit/formats/notes.py` + `fl_mcp/ops/notes.py` | Codec + Router |
-| Playlist / arrangement | `flpkit/formats/playlist.py` + `fl_mcp/ops/playlist.py` | Codec + Router |
+| Playlist / arrangement | `flpkit/formats/playlist.py` | Codec |
 | Automation read (clips) / write (live) | `flpkit/formats/automation.py` + `fl_mcp/scene.py`; `fl_mcp/session/arrangement.py` | Codec / control wire |
-| Channel levels | `flpkit/formats/levels.py` + `fl_mcp/ops/levels.py` | Codec + Router |
+| Channel levels | `flpkit/formats/levels.py` | Codec |
 | Tempo | `flpkit/formats/tempo.py` + `fl_mcp/session/controls.py` | Codec / control wire |
-| Plugin parameters | `fl_mcp/ops/params.py` | Router + Transport |
 | Live bridge writes | `fl_mcp/session/notes.py` + `native/bridge/` executor | Router + Transport |
 | Discovery probes (`wp_*`) | one pass spec each in `fl_re/passes/` | Discovery |
 | Scene analysis | `fl_mcp/scene.py` | Codec read side |

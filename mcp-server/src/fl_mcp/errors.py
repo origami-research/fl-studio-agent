@@ -73,18 +73,6 @@ class ToolError(Exception):
             return self.message
         return f"{self.message}\nFix: {self.fix}"
 
-    def to_dict(self) -> dict[str, object]:
-        payload: dict[str, object] = {
-            "status": "error",
-            "error": self.category,
-            "message": self.message,
-            "fix": self.fix,
-            "retryable": self.retryable,
-        }
-        if self.candidates is not None:
-            payload["candidates"] = self.candidates
-        return payload
-
 
 # The default fix when FL cannot take an edit at all (setup is the operator's
 # job; fl-mcp-doctor and the log name the missing piece).
