@@ -1,7 +1,7 @@
 """``fl-mcp-doctor``: the operator's setup report for this user's running FL, as JSON.
 
 It builds the same session the MCP server builds (same environment, same
-defaults), so a box install can prove what a later ``fl-mcp`` will see without
+defaults), so a box install can prove what a later ``fl-studio-agent`` will see without
 an MCP client. Exit 0 only when every plane is connected.
 """
 

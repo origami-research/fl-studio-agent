@@ -274,7 +274,7 @@ def test_main_logs_to_stderr_at_the_env_level(monkeypatch):
 
 
 def test_version_flag_answers_without_starting_the_server(monkeypatch, capsys):
-    """A person checking an install runs `fl-mcp --version`; it must print and
+    """A person checking an install runs `fl-studio-agent --version`; it must print and
     exit, not start a stdio server that waits on the terminal forever."""
     monkeypatch.setattr(server.MCPServer, "run", lambda self: pytest.fail("the server started"))
     with pytest.raises(SystemExit) as exited:

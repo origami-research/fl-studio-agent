@@ -89,7 +89,7 @@ jobs:
           .venv/bin/python -m pytest -v -rs tests/test_kernel_seatbelt.py | tee seatbelt.log
           ! grep -E '[0-9]+ skipped' seatbelt.log
       - name: A client over stdio sees confined=true and refused writes
-        run: uv run --no-project --python 3.12 --with mcp python ../.github/scripts/macos_smoke.py .venv/bin/fl-mcp --workspace-only
+        run: uv run --no-project --python 3.12 --with mcp python ../.github/scripts/macos_smoke.py .venv/bin/fl-studio-agent --workspace-only
   # The Windows boundary (docs/38): real run kernels in an AppContainer, on a Windows
   # runner set up like a box (the metadata firewall rule from the box contract). Like
   # macos-sandbox, these run only where FLMCP_SANDBOX_TESTS=1 asks, and a skip fails the job.

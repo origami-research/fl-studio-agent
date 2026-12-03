@@ -43,7 +43,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # broker's virtual ports already exist at FL launch the wire stays silent
         # even after recycles, while ports that appear after FL is up are bound by
         # hot-plug and hello answers at once (this is also the arena's order:
-        # FL boots, then fl-mcp connects). So the broker is started by the first
+        # FL boots, then fl-studio-agent connects). So the broker is started by the first
         # session request below, never before launch_fl.
         launch_fl(project, spool_root=spool)
         endpoint = _wait_for_bridge(spool)
@@ -110,10 +110,10 @@ def _wait_for_bridge(spool: Path) -> BridgeEndpoint:
 
 
 def _wait_for_hello(spool: Path) -> None:
-    """Wait for the controller through the SAME path fl-mcp uses.
+    """Wait for the controller through the SAME path fl-studio-agent uses.
 
     A raw BrokerControl.await_hello never recycles a silent wire, so this tool
-    could report "controller attached, no response" forever while fl-mcp itself
+    could report "controller attached, no response" forever while fl-studio-agent itself
     connected fine (the arena's real-engine test). ControlLink.hello() recycles
     the ports for a hot-plug bind exactly like the server does.
     """

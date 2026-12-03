@@ -134,7 +134,7 @@ done
 [ "$installed" = 1 ] || { echo "read-back failed: pip install $DIST_NAME==$VERSION (5 minutes); $resume_hint"; exit 1; }
 (cd "$WORK" && "$WORK/clean/bin/python" -I -c "import fl_mcp, sys; assert fl_mcp.__version__ == sys.argv[1], fl_mcp.__version__" "$VERSION") || { echo "read-back failed: installed version; $resume_hint"; exit 1; }
 (cd "$WORK" && "$WORK/clean/bin/fl-mcp-contract" > "$WORK/contract.json" && test -s "$WORK/contract.json") || { echo "read-back failed: fl-mcp-contract; $resume_hint"; exit 1; }
-for command in fl-studio-agent fl-mcp fl-mcp-doctor fl-mcp-install; do [ -x "$WORK/clean/bin/$command" ] || { echo "read-back failed: $command not installed; $resume_hint"; exit 1; }; done
+for command in fl-studio-agent fl-mcp-doctor fl-mcp-install; do [ -x "$WORK/clean/bin/$command" ] || { echo "read-back failed: $command not installed; $resume_hint"; exit 1; }; done
 echo "PyPI read-back: pip install $DIST_NAME==$VERSION in a clean venv works; fl-mcp-contract runs"
 
 if [ "$MAIN_DONE" = 0 ]; then

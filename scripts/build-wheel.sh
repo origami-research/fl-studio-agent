@@ -99,7 +99,7 @@ assert any(p.name.endswith(".json") for p in files("fl_mcp.profiles").iterdir())
 assert distribution("fl-studio-agent").read_text("licenses/LICENSE")
 assert template_path().is_file()
 scripts = {ep.name for ep in entry_points(group="console_scripts")}
-assert {"fl-mcp", "fl-mcp-doctor", "fl-mcp-install"} <= scripts, scripts
+assert {"fl-studio-agent", "fl-mcp-doctor", "fl-mcp-install"} <= scripts, scripts
 PY
 )
 

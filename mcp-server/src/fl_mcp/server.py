@@ -233,7 +233,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     so a person checking an install gets an answer instead of a server waiting
     on stdin."""
     parser = argparse.ArgumentParser(
-        prog="fl-mcp",
+        prog="fl-studio-agent",
         description="The FL Studio MCP server, over stdio. Your MCP client starts it; "
         "set up FL once with fl-mcp-install and check it with fl-mcp-doctor.",
     )

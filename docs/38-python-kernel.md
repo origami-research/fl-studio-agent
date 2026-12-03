@@ -282,7 +282,7 @@ There is no launch-mode setting: on Windows the kernel is always an AppContainer
 5. Never grant `ALL APPLICATION PACKAGES` or the kernel SID on the hosting harness's directories, user profiles, the spool root, or any parent of `FLMCP_KERNEL_ROOT`.
 
 The FL user, which runs the MCP server, creates the AppContainer profile and grants the workspace when it is first used; that needs no administrator rights.
-`fl-mcp --workspace-only` serves `run` with no FL session, for computer-use runs ([39](39-workspace-tools.md)).
+`fl-studio-agent --workspace-only` serves `run` with no FL session, for computer-use runs ([39](39-workspace-tools.md)).
 
 **Acceptance on a box** (run cells through `run` after provisioning)
 
