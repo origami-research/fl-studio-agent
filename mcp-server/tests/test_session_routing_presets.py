@@ -21,7 +21,7 @@ from fl_mcp import errors, flp, sdk
 from fl_mcp import sounds as sounds_mod
 from fl_mcp.actions import ActionLog
 from fl_mcp.kernel import wire
-from fl_mcp.schemas import ChannelPreset, ChannelRoute, ControlResponse, MixerSend, Sound
+from fl_mcp.schemas import ChannelPreset, ChannelRoute, ControlResponse, MixerLevels, MixerSend, Sound
 from fl_mcp.session import WriteRejected
 
 MIXER_TRACKS = 127  # a full mixer as mixer.trackCount reports it, the master included
@@ -47,6 +47,8 @@ class FakeMixer:
         self.sends: dict[tuple[int, int], bool] = {}
         self.levels: dict[tuple[int, int], float] = {}
         self.routing_applied = True
+        self.volumes: dict[int, float] = {}  # a fader FL never moved reads 0.8 (0 dB)
+        self.pans: dict[int, float] = {}
 
     def handlers(self) -> dict[str, Any]:
         def set_target(args):
@@ -74,8 +76,20 @@ class FakeMixer:
                 return refused("RuntimeError: Index out of range")
             return self.levels.get(tuple(args), DEFAULT_SEND_LEVEL)
 
+        def set_volume(args):
+            track, volume, _pickup = args
+            self.volumes[track] = volume
+
+        def set_pan(args):
+            track, pan, _pickup = args
+            self.pans[track] = pan
+
         return {
             "mixer.trackCount": lambda args: self.tracks,
+            "mixer.setTrackVolume": set_volume,
+            "mixer.getTrackVolume": lambda args: self.volumes.get(args[0], 0.8),
+            "mixer.setTrackPan": set_pan,
+            "mixer.getTrackPan": lambda args: self.pans.get(args[0], 0.0),
             "channels.setTargetFxTrack": set_target,
             "channels.getTargetFxTrack": lambda args: self.targets[args[0]],
             "mixer.setRouteTo": set_route,
@@ -229,6 +243,54 @@ def test_a_level_fl_does_not_keep_raises():
 
     with pytest.raises(WriteRejected, match=r"to level 0\.80, not 0\.30"):
         session.set_send(2, 5, level=0.3)
+
+
+# -- mixer track levels -------------------------------------------------------------
+
+
+def test_a_mixer_tracks_volume_and_pan_are_set_then_both_read_back():
+    mixer = FakeMixer()
+    session, control = session_with(mixer)
+
+    assert session.set_mixer_levels(4, volume=0.7, pan=-0.25) == MixerLevels(mixer_track=4, volume=0.7, pan=-0.25)
+    assert ops(control)[-4:] == ["mixer.setTrackVolume", "mixer.setTrackPan", "mixer.getTrackVolume", "mixer.getTrackPan"]
+
+
+def test_a_volume_alone_leaves_the_pan_and_reports_fls():
+    mixer = FakeMixer()
+    mixer.pans[0] = 0.5
+    session, control = session_with(mixer)
+
+    assert session.set_mixer_levels(0, volume=0.6) == MixerLevels(mixer_track=0, volume=0.6, pan=0.5)
+    assert "mixer.setTrackPan" not in ops(control)
+
+
+def test_a_mixer_track_fl_does_not_have_gets_no_levels():
+    session, control = session_with(FakeMixer(tracks=4))
+
+    with pytest.raises(errors.ToolError, match="FL has mixer tracks 0 \\(the master\\) to 3") as raised:
+        session.set_mixer_levels(9, volume=0.5)
+    assert raised.value.category == "invalid_argument"
+    assert "mixer.setTrackVolume" not in ops(control)
+
+
+def test_a_refused_pan_says_the_volume_landed():
+    mixer = FakeMixer()
+    session, control = session_with(mixer)
+    control.handlers["mixer.setTrackPan"] = lambda args: refused("TypeError: bad pan")
+
+    with pytest.raises(WriteRejected, match="set mixer track 4's volume but not its pan"):
+        session.set_mixer_levels(4, volume=0.5, pan=0.3)
+    assert mixer.volumes[4] == 0.5
+
+
+def test_a_fader_fl_does_not_move_raises():
+    mixer = FakeMixer()
+    session, control = session_with(mixer)
+    control.handlers["mixer.setTrackVolume"] = lambda args: None  # FL keeps the fader where it was
+
+    with pytest.raises(WriteRejected, match=r"set mixer track 4's volume to 0\.80, not 0\.30"):
+        session.set_mixer_levels(4, volume=0.3)
 
 
 # -- presets ------------------------------------------------------------------------
@@ -460,6 +522,7 @@ def test_sdk_calls_name_channels_like_fl_track(live):
     assert fl.presets("FLEX Bass") == FLEX_PRESETS
     assert fl.set_preset(1, "Pure Feather").name == "Pure Feather"
     assert fl.send(3, 0, level=0.6) == MixerSend(source=3, target=0, on=True, level=0.6)
+    assert fl.set_levels(3, pan=0.4) == MixerLevels(mixer_track=3, volume=0.8, pan=0.4)
     with pytest.raises(sdk.ChannelNotFound):
         fl.route("Lead", 3)
 
@@ -485,6 +548,10 @@ def test_a_channel_goes_by_the_preset_name_fl_gave_it_at_once(live):
         lambda fl: fl.send(2, 5, level=1.5),
         lambda fl: fl.send(2, 5, on="yes"),
         lambda fl: fl.send(2, 5, level=0.4, on=False),
+        lambda fl: fl.set_levels(2),
+        lambda fl: fl.set_levels(2, volume=1.5),
+        lambda fl: fl.set_levels(2, pan=-2.0),
+        lambda fl: fl.set_levels("FLEX", volume=0.5),
         lambda fl: fl.set_preset("FLEX", -1),
         lambda fl: fl.set_preset("FLEX", ""),
         lambda fl: fl.sounds(limit=0),

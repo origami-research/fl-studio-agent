@@ -46,6 +46,7 @@ from .schemas import (
     CheckResult,
     LoadKind,
     MixerEffect,
+    MixerLevels,
     MixerSend,
     MixerTrack,
     Note,
@@ -108,6 +109,12 @@ class _RouteArgs(BaseModel):
 class _EffectArgs(BaseModel):
     mixer_track: SdkChannel
     slot: Annotated[int, Field(strict=True, ge=0, le=9)]
+
+
+class _MixerLevelsArgs(BaseModel):
+    mixer_track: SdkChannel
+    volume: NormalizedValue | None = None
+    pan: Annotated[float, Field(strict=True, ge=-1, le=1)] | None = None
 
 
 class _SendArgs(BaseModel):
@@ -404,6 +411,18 @@ class FL:
         if not args.on and args.level is not None:
             raise errors.invalid_argument("fl.send", "a send that is off has no level; pass level only with on=True")
         return self._session.set_send(args.src_track, args.dst_track, on=args.on, level=args.level)
+
+    def set_levels(self, mixer_track: int, *, volume: float | None = None, pan: float | None = None) -> MixerLevels:
+        """Set mixer track ``mixer_track``'s fader (0 is the master): ``volume`` 0..1, where
+        0.8 is 0 dB, and/or ``pan`` -1..1. Returns both as FL now has them. A channel's own
+        levels are fl.track(ch).set_levels."""
+        try:
+            args = _MixerLevelsArgs(mixer_track=mixer_track, volume=volume, pan=pan)
+        except ValidationError as exc:
+            raise errors.invalid_argument("fl.set_levels", str(exc)) from None
+        if args.volume is None and args.pan is None:
+            raise errors.invalid_argument("fl.set_levels", "pass volume and/or pan")
+        return self._session.set_mixer_levels(args.mixer_track, volume=args.volume, pan=args.pan)
 
     def new_pattern(self, name: str, copy_of: int | str | PatternInfo | None = None) -> PatternInfo:
         """Make a new pattern named ``name``: FL's next empty one, or a copy of the pattern

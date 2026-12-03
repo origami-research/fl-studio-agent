@@ -41,7 +41,7 @@ AREAS: dict[str, tuple[str, ...]] = {
         "fl.sounds", "fl.audition", "fl.load_sample", "fl.separate", "fl.load_preset", "fl.presets",
         "fl.set_preset", "Track.params", "Track.set_param",
     ),
-    "Mix": ("Track.set_levels", "fl.route", "fl.send", "fl.effect", "Effect.params", "Effect.set_param"),
+    "Mix": ("Track.set_levels", "fl.set_levels", "fl.route", "fl.send", "fl.effect", "Effect.params", "Effect.set_param"),
     "Song": ("fl.set_tempo", "fl.new_pattern", "fl.rename_pattern", "fl.place", "fl.automate"),
     "Hear": ("fl.meters", "fl.render", "fl.read_wav"),
     "Project": ("fl.save", "fl.undo"),

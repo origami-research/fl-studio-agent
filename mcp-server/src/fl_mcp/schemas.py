@@ -273,6 +273,17 @@ class ChannelRoute(BaseModel):
     mixer_track: int = Field(ge=0)
 
 
+class MixerLevels(BaseModel):
+    """A mixer track's fader and pan, as FL reports them (0 is the master).
+
+    ``volume`` is normalized 0..1, where 0.8 is 0 dB (unity); ``pan`` is -1..1, 0 centre.
+    """
+
+    mixer_track: int = Field(ge=0)
+    volume: float = Field(ge=0, le=1)
+    pan: float = Field(ge=-1, le=1)
+
+
 class MixerSend(BaseModel):
     """A send from one mixer track to another, as FL reports it.
 

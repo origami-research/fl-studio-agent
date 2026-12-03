@@ -36,6 +36,7 @@ from fl_mcp.schemas import (
     ChannelRoute,
     ChannelSound,
     CheckResult,
+    MixerLevels,
     MixerSend,
     PatternInfo,
     PlacedClip,
@@ -298,6 +299,14 @@ class ActionLog:
             return [_Entry(f"Stopped sending {source} to {target}")]
         return [_Entry(f"Sent {source} to {target} at level {_level(result.level)}")]
 
+    def _mixer_levels(self, kwargs: Mapping[str, Any], result: MixerLevels) -> list[_Entry]:
+        where = _where(result.mixer_track)
+        return [
+            _Entry(f"Set {where}'s {name} to {_level(getattr(result, name))}")
+            for name in ("volume", "pan")
+            if kwargs.get(name) is not None
+        ]
+
     def _preset(self, kwargs: Mapping[str, Any], result: ChannelPreset) -> list[_Entry]:
         # FL renames the channel to its preset, so a live name read now is the preset's.
         track = self._name(result.channel)
@@ -399,6 +408,7 @@ _CALLS: dict[str, Callable[[ActionLog, Mapping[str, Any], Any], list[_Entry]]] =
     "set_tempo": ActionLog._tempo,
     "route_channel": ActionLog._route,
     "set_send": ActionLog._send,
+    "set_mixer_levels": ActionLog._mixer_levels,
     "set_preset": ActionLog._preset,
     "load_sound": ActionLog._load,
     "new_pattern": ActionLog._new_pattern,

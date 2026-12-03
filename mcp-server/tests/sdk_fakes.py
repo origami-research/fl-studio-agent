@@ -319,6 +319,7 @@ class StudioFake(FakeSession):
         library.parent.mkdir(parents=True, exist_ok=True)
         self.project = Path(shutil.copy2(template_path(), library.parent / "FLMCP Agent.flp"))
         self._volumes = {0: 0.8, **{c.mixer_track: 0.8 for c in channels}, **dict.fromkeys(STUDIO_SENDS, 0.8)}
+        self._pans: dict[int, float] = {}
         # The effects the template's mixer holds, by track and slot, read from the template itself.
         self._effects: dict[int, list] = {}
         for effect in flp.read(self.project).mixer:
@@ -346,7 +347,7 @@ class StudioFake(FakeSession):
         names = {0: "Master", **STUDIO_BUSES, **{c.mixer_track: c.name for c in self._channels}, **STUDIO_SENDS}
         return [
             MixerTrack(
-                index=index, name=name, volume=self._volumes.get(index, 0.8),
+                index=index, name=name, volume=self._volumes.get(index, 0.8), pan=self._pans.get(index, 0.0),
                 effects=list(self._effects.get(index, [])),
                 sends=[send for (src, _), send in self._sends.items() if src == index],
             )
@@ -453,6 +454,15 @@ class StudioFake(FakeSession):
         send = MixerSend(source=source, target=target, on=on, level=(0.8 if level is None else level) if on else None)
         self._sends[(source, target)] = send
         return send
+
+    def set_mixer_levels(self, track, *, volume=None, pan=None):
+        from fl_mcp.schemas import MixerLevels
+
+        if volume is not None:
+            self._volumes[track] = volume
+        if pan is not None:
+            self._pans[track] = pan
+        return MixerLevels(mixer_track=track, volume=self._volumes.get(track, 0.8), pan=self._pans.get(track, 0.0))
 
     def presets(self, channel):
         return ["Default", "Warm", "Bright", "Wide"]

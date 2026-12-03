@@ -208,6 +208,12 @@ value, which may snap to the control's own steps.
 
 Set this channel's volume (0..1), pan (-1..1) and/or pitch (semitones); returns FL's values.
 
+### `fl.set_levels(mixer_track: int, *, volume: float | None = None, pan: float | None = None) -> MixerLevels`
+
+Set mixer track ``mixer_track``'s fader (0 is the master): ``volume`` 0..1, where
+0.8 is 0 dB, and/or ``pan`` -1..1. Returns both as FL now has them. A channel's own
+levels are fl.track(ch).set_levels.
+
 ### `fl.route(channel: str | int, mixer_track: int) -> ChannelRoute`
 
 Play a channel (index, exact name, or a unique part of the name) through
@@ -470,6 +476,14 @@ Fields: index: int, name: str, value: float, display: str, kind: Literal['contin
 A channel's mix state, in tool units (readback, post-write).
 
 Fields: channel: int, volume: float, pan: float, pitch_semitones: int.
+
+### `MixerLevels`
+
+A mixer track's fader and pan, as FL reports them (0 is the master).
+
+``volume`` is normalized 0..1, where 0.8 is 0 dB (unity); ``pan`` is -1..1, 0 centre.
+
+Fields: mixer_track: int, volume: float, pan: float.
 
 ### `ChannelRoute`
 

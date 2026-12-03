@@ -7,7 +7,7 @@ How the mixer works from code.
 `fl.mixer` lists the mixer tracks in use with their effects and sends, and `fl.channels` says which track each channel plays into.
 The project's notes, at the top of `print(fl.scene())`, may say more about how its mixer is laid out.
 
-- Levels and panning: `fl.track(ch).set_levels(volume=..., pan=...)` sets a channel's; FL returns the values it took.
+- Levels and panning: `fl.track(ch).set_levels(volume=..., pan=...)` sets a channel's, and `fl.set_levels(mixer_track, volume=..., pan=...)` a mixer track's fader (a bus, or the master); FL returns the values it took.
 - Sends: `fl.send(source_track, target_track, level=...)` sets how much one mixer track feeds another.
 - Effects: `fl.effect(track, slot)` reaches a loaded effect; its `params("freq")` finds controls by name, and `set_param` returns a `display` ("120 Hz", "-3.0 dB") that says what you actually set.
 - An effect preset loaded onto a channel with `fl.load_preset` adds that effect to the channel's mixer track.

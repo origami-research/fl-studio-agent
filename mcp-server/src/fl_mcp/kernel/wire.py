@@ -53,6 +53,7 @@ SessionMethod = Literal[
     "separate",
     "set_channel_levels",
     "set_effect_param",
+    "set_mixer_levels",
     "set_plugin_param",
     "set_preset",
     "set_send",

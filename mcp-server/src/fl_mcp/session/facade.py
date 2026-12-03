@@ -58,6 +58,7 @@ from fl_mcp.schemas import (
     HelloEvent,
     LoadKind,
     MixerEffect,
+    MixerLevels,
     MixerSend,
     MixerTrack,
     Note,
@@ -532,6 +533,10 @@ class FLSession:
     def set_send(self, source: int, target: int, *, on: bool = True, level: float | None = None) -> MixerSend:
         with self._write_guard("set_send"):
             return routing.set_send(self, source, target, on=on, level=level)
+
+    def set_mixer_levels(self, track: int, *, volume: float | None = None, pan: float | None = None) -> MixerLevels:
+        with self._write_guard("set_mixer_levels"):
+            return routing.set_mixer_levels(self, track, volume=volume, pan=pan)
 
     def new_pattern(self, name: str, copy_of: int | str | None = None) -> PatternInfo:
         with self._write_guard("new_pattern"):

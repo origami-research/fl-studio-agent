@@ -5,7 +5,9 @@ Documented controller calls only, live-verified on FL 2026 (controller API 45,
 docs/research/routing-presets-live-2026-11-02.md): ``channels.setTargetFxTrack``
 reads back through ``getTargetFxTrack``; ``mixer.setRouteTo`` takes effect after
 ``mixer.afterRoutingChanged`` and reads back through ``getRouteSendActive``;
-``mixer.setRouteToLevel`` reads back through ``getRouteToLevel``. Every result
+``mixer.setRouteToLevel`` reads back through ``getRouteToLevel``; a mixer track's
+``setTrackVolume`` and ``setTrackPan`` read back through ``getTrackVolume`` and
+``getTrackPan``, the reads fl.mixer already makes. Every result
 is FL's readback, and a call that stops partway raises with what already landed.
 """
 
@@ -15,9 +17,9 @@ from typing import TYPE_CHECKING
 
 from fl_mcp import errors
 from fl_mcp.errors import WriteRejected
-from fl_mcp.schemas import ChannelRoute, MixerEffect, MixerSend
+from fl_mcp.schemas import ChannelRoute, MixerEffect, MixerLevels, MixerSend
 
-from .controls import _live_int, _live_read, _live_write
+from .controls import PICKUP_NONE, _live_int, _live_read, _live_write
 
 # Effect slots on one mixer track (FL's slots 0..9).
 MIXER_SLOTS = 10
@@ -26,7 +28,7 @@ if TYPE_CHECKING:
     from .facade import FLSession
 
 # FL stored a 0.5 send level as exactly 0.5 live; a wider gap is not what was asked.
-SEND_LEVEL_TOLERANCE = 0.01
+LEVEL_TOLERANCE = 0.01
 
 
 def _where(track: int) -> str:
@@ -110,10 +112,47 @@ def set_send(
             fix="Check both mixer tracks, then send again.",
             retryable=False,
         )
-    if level is not None and sent.level is not None and abs(sent.level - level) > SEND_LEVEL_TOLERANCE:
+    if level is not None and sent.level is not None and abs(sent.level - level) > LEVEL_TOLERANCE:
         raise WriteRejected(
             f"FL Studio set the send from {_where(source)} to {_where(target)} to level "
             f"{sent.level:.2f}, not {level:.2f}.",
             fix="Set the level again.",
         )
     return sent
+
+
+def set_mixer_levels(
+    session: FLSession, track: int, *, volume: float | None = None, pan: float | None = None
+) -> MixerLevels:
+    """Set mixer track ``track``'s fader (``volume`` 0..1, 0.8 is 0 dB) and/or ``pan``
+    (-1..1), and return FL's readback of both."""
+    _require_mixer_track(session, "fl.set_levels", track)
+    landed: list[str] = []
+    for name, op, value in (("volume", "mixer.setTrackVolume", volume), ("pan", "mixer.setTrackPan", pan)):
+        if value is None:
+            continue
+        try:
+            _live_write(session, op, [track, value, PICKUP_NONE])
+        except errors.ToolError as exc:
+            if not landed:
+                raise
+            raise WriteRejected(
+                f"FL Studio set {_where(track)}'s {', '.join(landed)} but not its {name}: {exc.message}",
+                fix=f"Set the {name} again; the {', '.join(landed)} FL already took is kept.",
+            ) from exc
+        landed.append(name)
+    readback = {}
+    for name, op in (("volume", "mixer.getTrackVolume"), ("pan", "mixer.getTrackPan")):
+        value = _live_read(session, op, [track])
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise errors.fl_api_error(op, f"reported {_where(track)}'s {name} as {value!r}")
+        readback[name] = float(value)
+    levels = MixerLevels(mixer_track=track, **readback)
+    for name, asked in (("volume", volume), ("pan", pan)):
+        took = getattr(levels, name)
+        if asked is not None and abs(took - asked) > LEVEL_TOLERANCE:
+            raise WriteRejected(
+                f"FL Studio set {_where(track)}'s {name} to {took:.2f}, not {asked:.2f}.",
+                fix=f"Set the {name} again.",
+            )
+    return levels
