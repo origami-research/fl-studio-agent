@@ -1,8 +1,9 @@
 """The sound index: for every library sound, what it sounds like, so fl.sounds can rank
 by sound and not only by name.
 
-Per sound (a library path, as fl.sounds lists it): its CLAP embedding (sound_model.py)
-and a few plain measurements. A sample is measured as it is; an instrument preset by
+Per sound (a library path, as fl.sounds lists it): its CLAP embedding (sound_model.py),
+the CLAP text embedding of its name (what its words mean, so "gospel organ" finds
+"Church organ") and a few plain measurements. A sample is measured as it is; an instrument preset by
 its preview, fl.audition's default phrase played through the preset on the Audition
 channel (scripts/build_sound_index.py renders one per preset on a machine with FL).
 
@@ -10,6 +11,7 @@ The index holds no audio, only these numbers and the paths; it is built once per
 build and downloaded by fl-mcp-install (fl/sound_search.py). One ``.npz`` file:
 
 - ``paths``: the library paths; ``embeddings``: float16, one unit row per path;
+- ``names``: float16, one unit row per path: the text embedding of its words (``write``'s ``text``);
 - one float32 array per measurement in MEASURES, NaN where it does not apply;
 - ``meta``: JSON: the index version, the FL build, the model and how previews were made.
 """
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import functools
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,7 +28,7 @@ from typing import Any
 import numpy as np
 
 INDEX_FILE = "sound-index.npz"
-VERSION = 1
+VERSION = 2
 # Each measurement and what it means; Sound carries them under these names.
 MEASURES = {
     "seconds": "length in seconds",
@@ -103,6 +106,7 @@ def _pitch(x: np.ndarray, sample_rate: int) -> float | None:
 class SoundIndex:
     paths: tuple[str, ...]
     embeddings: np.ndarray  # (n, 512) float32, unit rows
+    names: np.ndarray  # (n, 512) float32, unit rows
     measures: dict[str, np.ndarray]
     meta: dict[str, Any]
 
@@ -115,12 +119,19 @@ class SoundIndex:
         return {name: (None if np.isnan(v := values[i]) else round(float(v), 4)) for name, values in self.measures.items()}
 
 
-def write(path: Path, rows: list[tuple[str, np.ndarray, dict[str, float | None]]], meta: dict[str, Any]) -> None:
-    """Write an index of ``rows`` (path, embedding, measurements), sorted by path."""
+def write(
+    path: Path,
+    rows: list[tuple[str, np.ndarray, dict[str, float | None]]],
+    meta: dict[str, Any],
+    text: Callable[[str], np.ndarray],
+) -> None:
+    """Write an index of ``rows`` (path, embedding, measurements), sorted by path; ``text``
+    embeds a path's name (the builder passes the CLAP text encoder of sounds.name_text)."""
     rows = sorted(rows, key=lambda row: row[0])
     arrays: dict[str, np.ndarray] = {
         "paths": np.asarray([row[0] for row in rows], dtype=str),
         "embeddings": np.stack([row[1] for row in rows]).astype(np.float16),
+        "names": np.stack([text(row[0]) for row in rows]).astype(np.float16),
         "meta": np.asarray(json.dumps({"version": VERSION, **meta}, sort_keys=True)),
     }
     for name in MEASURES:
@@ -147,11 +158,16 @@ def _load(path: Path, _stamp: int) -> SoundIndex:
         meta = json.loads(str(data["meta"]))
         if meta.get("version") != VERSION:
             raise ValueError(f"{path} is a version {meta.get('version')} sound index; this engine reads version {VERSION}")
-        embeddings = data["embeddings"].astype(np.float32)
-        embeddings /= np.maximum(np.linalg.norm(embeddings, axis=1, keepdims=True), 1e-9)
         return SoundIndex(
             paths=tuple(str(p) for p in data["paths"]),
-            embeddings=embeddings,
+            embeddings=_unit_rows(data["embeddings"]),
+            names=_unit_rows(data["names"]),
             measures={name: data[name] for name in MEASURES},
             meta=meta,
         )
+
+
+def _unit_rows(stored: np.ndarray) -> np.ndarray:
+    rows = stored.astype(np.float32)
+    rows /= np.maximum(np.linalg.norm(rows, axis=1, keepdims=True), 1e-9)
+    return rows

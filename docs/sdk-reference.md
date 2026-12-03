@@ -120,9 +120,11 @@ presets, and the CC0 packs' samples ("CC0/..."), best match first.
 attack"); ``like`` is a reference to match instead or as well: a Sound, a library
 path, or an audio file in your workspace (an fl.audition render, a chop, a file
 the user attached). A sound whose path holds every word of ``query`` comes
-first ("HouseGen CHat 13", "french horn"), so a name finds its sound. Each Sound has
-``kind`` ("preset" or "sample"), ``name``, ``plugin``, ``path``, ``score`` (by
-sound, higher is closer; None when it matched by name only: an effect preset,
+first ("HouseGen CHat 13", "french horn"), so a name finds its sound; the rest
+rank by how they sound, with a lift for a name that holds some of the words or
+means the same ("gospel organ" finds "Church Organ"). Each Sound has ``kind``
+("preset" or "sample"), ``name``, ``plugin``, ``path``, ``score`` (higher is
+closer; None when it matched by name only: an effect preset,
 which makes no sound alone, or a sound the index lacks; those come first, so
 check for None before rounding or sorting by score) and measurements:
 ``seconds``, ``pitch`` (a sample's MIDI note, None when unpitched), ``decay``

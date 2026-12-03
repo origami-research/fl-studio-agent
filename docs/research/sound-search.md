@@ -33,7 +33,7 @@ The tokenizer (RoBERTa's byte-level BPE) is the engine's own numpy-free Python, 
 | Text encoder (`clap-text-int8.onnx`) | 126.5 MB |
 | Audio encoder (`clap-audio-int8.onnx`) | 80.6 MB |
 | Tokenizer (`clap-tokenizer.json`) | 1.4 MB |
-| Sound index for FL 26.1.6.5639 | 10.1 MB |
+| Sound index for FL 26.1.6.5639 | 20.1 MB (10.1 MB before it held name embeddings) |
 | onnxruntime wheel | 14 MB (Windows x64), 20 MB (macOS arm64) |
 
 A text query took 64 to 88 ms on a 4-vCPU Windows machine (the 10,546-sound index), the first one 1.6 s more to load the model; on an M-series Mac a text embedding takes 3 ms and a sound 56 ms.
@@ -51,7 +51,7 @@ Built with `scripts/build_sound_index.py` on fl-mcp-04 (trial FL 26.1.6.5639 for
 | Instrument presets (`Plugin presets/Generators`) | 5,319 of 5,512 |
 | Presets that make no sound from notes | 184: MIDI Out 41, Fruity Envelope Controller 22, Fruity Keyboard Controller 7, Dashboard 7, Fruity Granulizer 8, Drumaxx 3, and Wasp 47 and Wasp XT 40 (silent from the default phrase; not checked further) |
 | Presets FL would not load | 9: ReWired 5, Patcher 2, Sakura 1, SimSynth 1 |
-| Index file | 10,546 sounds, 10.1 MB, SHA-256 `5467f612...2064131` |
+| Index file | 10,546 sounds, 10.1 MB, SHA-256 `5467f612...2064131`; with name embeddings (version 2, 2026-12-03) 20.1 MB, `49f29787...c466e4296c` |
 
 A preview took about 10 s (load, phrase write, a 4.5 s live render, notes back), so the presets took about 16 hours of box time; embedding and measuring took about 0.4 s a sound.
 The build found two engine bugs, fixed here: a preset FL refused left the Audition channel renamed, so every later audition failed; and SimSynth's 73 presets were refused because FL names the plugin "SimSynth Live".
@@ -61,6 +61,29 @@ Effect presets, Toxic Biohazard, GMS, Morphine and FLEX presets (their own forma
 
 The owner's four queries, top 5 each, are on the review page with the two takes where the model chose its own sounds; the owner judges them by ear before this merges.
 By eye: "punchy dry house kick" returns five stock kicks; "distorted 808" an 808 kick and long kicks; "phonk cowbell" a cowbell first, then cowbell-heavy FPC kits and rides; "warm analog pad slow attack" a pad sample first, then long SFX and string beds, the weakest of the four.
+
+## Ranking by name as well as sound (2026-12-03)
+
+CLAP's audio embedding does not know names ("phonk", "808", "HouseGen"), and FL's folders and file names do, so a score adds two signals from a sound's path to its audio similarity: the share of the query's words that begin a word of the path, its words also split where they meet ("CrunchKick" holds "crunch" and "kick"), weighted 0.2; and the similarity of the query's text embedding to the text embedding of the path's name (its folders below the library's roots and its file name, "Drums Hi Hats O Hat 20"), weighted 0.25, which carries meaning ("gospel organ" finds "Church Organ").
+A sound named by every word of the query still comes first.
+The name embeddings are in the index (`names`, version 2), embedded once when it is built (3.6 ms a name on an M-series Mac, 40 s for the index).
+
+The weights were set on 242 distinct real queries from arena runs' `fl.sounds` calls.
+Each ranking's top 5 were pooled and every (query, path) pair graded relevant, partly or not by a model reading the path (2,350 pairs); the share of relevant results in the top 3, with partly counting a half:
+
+| Ranking | Top 3 | Top 5 |
+| --- | --- | --- |
+| Before: audio + 0.1 × word share | .709 | .694 |
+| audio + 0.2 × word share, split words | .762 | .737 |
+| that + 0.15 × name meaning | .795 | |
+| that + 0.25 × name meaning (shipped) | .807 | .771 |
+
+The shipped code, on the index with name embeddings stored as float16, scores .811 and .775 on the same queries (241: one returns nothing); its top 5 equal the offline ranking's for 238.
+
+Weighting rare words more (IDF) lowered the top 3 to .685: a query's rare words are mostly tone words ("gritty", "lush"), not names.
+Matching initials and joined pairs ("ToTc" for "trap clap") put unrelated files first, and fusing ranks (RRF) scored lower than the sum.
+The mean audio similarity of the top 5 to the query fell from .418 to .401 (by audio alone .437): the lift trades some closeness by sound for the named sound.
+On the 60 queries whose loaded sound is known, the loaded sound's rank fell (in the top 3 for 28 before, 26 after), mostly where another sound graded relevant took its place; those labels favour the old ranking, which is what the models were shown.
 
 ## Shipping the index
 

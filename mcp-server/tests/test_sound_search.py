@@ -46,7 +46,7 @@ class FakeEncoder:
         self.audio_calls: list[tuple[int, int]] = []
 
     def text(self, query: str) -> np.ndarray:
-        return unit(0) * 0.6 + unit(1) * 0.8 if "kick" in query else unit(2)
+        return unit(0) * 0.6 + unit(1) * 0.8 if "kick" in query.casefold() else unit(2)
 
     def audio(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
         self.audio_calls.append((len(samples), sample_rate))
@@ -70,8 +70,8 @@ def lib(tmp_path, monkeypatch):
         (PAD, unit(2), MEASURES | {"seconds": 6.0}),
         (CLAP, (unit(1) + unit(2)) / np.sqrt(2), MEASURES),
     ]
-    sound_index.write(search / sound_index.INDEX_FILE, rows, {"fl_build": "test"})
     encoder = FakeEncoder()
+    sound_index.write(search / sound_index.INDEX_FILE, rows, {"fl_build": "test"}, lambda p: encoder.text(sounds_mod.name_text(p)))
     monkeypatch.setattr(sound_model, "encoder", lambda folder: encoder)
     monkeypatch.setattr(sounds_mod, "fl_patches_dir", lambda: stock)
     monkeypatch.setattr(sounds_mod, "sound_library_dir", lambda: packs)
@@ -88,9 +88,10 @@ def test_a_query_ranks_every_indexed_sound_by_how_it_sounds(lib):
     found = sounds_mod.search(library, "punchy kick", limit=4)
 
     # "kick" -> 0.6 * e0 + 0.8 * e1: the kick (e1), the snare (e0), the clap (e1 and e2), the pad (e2);
-    # the kick's path also holds one of the two words: half the name weight on top.
+    # the kick's path also holds one of the two words (half the name weight) and its name means
+    # the query (the whole meaning weight).
     assert [s.path for s in found] == [KICK, SNARE, CLAP, PAD]
-    assert [s.score for s in found] == [0.85, 0.6, round(0.8 / np.sqrt(2), 3), 0.0]
+    assert [s.score for s in found] == [0.8 + 0.1 + 0.25, 0.6, round(0.8 / np.sqrt(2), 3), 0.0]
     assert found[0].decay == 0.3 and found[0].pitch is None and found[1].pitch == 62.0
 
 
@@ -123,6 +124,39 @@ def test_a_name_that_holds_the_words_lifts_a_sound_by_whole_words_only():
     assert sounds_mod._named(["pad"], PAD) == 1.0
     assert sounds_mod._named(["pad"], "Plugin presets/Generators/Drumpad/Kicks/Hard.fst") == 0.0
     assert sounds_mod._named(["phonk", "cowbell"], "Packs/Drums/Percussion/808 Cowbell.wav") == 0.5
+    # A name's words are also split where they meet, and its extension is not a word.
+    assert sounds_mod._named(["crunch", "kick"], "Packs/Drums/Kicks/CrunchKick.wav") == 1.0
+    assert sounds_mod._named(["hat", "20"], "Packs/Drums/HiHats/OHat20.wav") == 1.0
+    assert sounds_mod._named(["wav"], KICK) == 0.0
+
+
+def test_a_name_says_what_a_sound_is_without_where_it_is_kept():
+    assert sounds_mod.name_text("Packs/Drums/HiHats/OHat20.wav") == "Drums Hi Hats O Hat 20"
+    assert sounds_mod.name_text(PAD) == "Sytrus Pads Warm Pad"
+    assert sounds_mod.name_text(CLAP) == "VCSL Hand Percussion Clap 1"
+
+
+def test_a_name_that_means_the_query_lifts_a_sound_no_word_names(tmp_path, monkeypatch):
+    """"gospel organ" names no file, and CLAP, which ranked by audio alone, knows "Church
+    Organ" means it: the name's text embedding counts toward the score."""
+    church, fiddle = "Packs/Keys/Church.wav", "Packs/Keys/Fiddle.wav"
+    meaning = {"gospel": unit(7), "Keys Church": unit(7) * 0.6 + unit(8) * 0.8, "Keys Fiddle": unit(8)}
+
+    class Encoder:
+        def text(self, query):
+            return meaning[query]
+
+    library = sounds_mod.Library(stock=tmp_path / "Patches", packs=tmp_path / "sounds", search=tmp_path / "search")
+    for path in (church, fiddle):
+        (library.stock / path).parent.mkdir(parents=True, exist_ok=True)
+        (library.stock / path).write_bytes(b"")
+    library.search.mkdir()
+    rows = [(church, unit(9), MEASURES), (fiddle, unit(9), MEASURES)]  # they sound alike
+    sound_index.write(library.search / sound_index.INDEX_FILE, rows, {}, lambda p: meaning[sounds_mod.name_text(p)])
+    monkeypatch.setattr(sound_model, "encoder", lambda folder: Encoder())
+
+    found = sounds_mod.search(library, "gospel")
+    assert [(s.path, s.score) for s in found] == [(church, 0.25 * 0.6), (fiddle, 0.0)]
 
 
 def test_kind_and_plugin_keep_one_kind_of_sound(lib):
@@ -264,18 +298,19 @@ def test_the_tokenizer_is_byte_level_bpe_with_roberta_framing():
 
 def test_the_index_round_trips_and_says_what_it_does_not_know(tmp_path):
     path = tmp_path / sound_index.INDEX_FILE
-    sound_index.write(path, [(KICK, unit(3) * 2, MEASURES)], {"fl_build": "26.1"})
+    sound_index.write(path, [(KICK, unit(3) * 2, MEASURES)], {"fl_build": "26.1"}, lambda p: unit(4) * 3)
 
     index = sound_index.load(path)
     assert index.paths == (KICK,) and index.meta["fl_build"] == "26.1"
     assert np.allclose(index.embeddings[0], unit(3))  # stored unit length
+    assert np.allclose(index.names[0], unit(4))
     assert index.measures_of(0) == pytest.approx(MEASURES)
     assert sound_index.load(tmp_path / "missing.npz") is None
 
 
 def test_an_index_of_another_version_is_refused(tmp_path):
     path = tmp_path / sound_index.INDEX_FILE
-    sound_index.write(path, [(KICK, unit(3), MEASURES)], {"version": 99})
+    sound_index.write(path, [(KICK, unit(3), MEASURES)], {"version": 99}, lambda p: unit(4))
     with pytest.raises(ValueError, match="version 99"):
         sound_index.load(path)
 

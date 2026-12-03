@@ -18,8 +18,11 @@ first: a model that names a sound ("HouseGen CHat 13", "french horn") means that
 and CLAP, which ranked such a sample 4th behind a fiddle and an alien SFX preset for
 "french horn", does not know names. A library file the index does not hold (an effect
 preset, a file newer than the index) can match only that way, so it leads them with no
-score. Then come the rest, by sound: a score is the cosine similarity to the query, plus
-up to NAME_WEIGHT for the share of the query's words its path holds.
+score. Then come the rest, by three signals summed into a score: how it sounds (the
+cosine similarity of its audio to the query), its words (up to NAME_WEIGHT for the share
+of the query's words its path holds, "CrunchKick" holding "crunch" and "kick") and what
+its name means (MEANING_WEIGHT times the similarity of the query's text to its name's,
+so "gospel organ" finds "Church organ").
 """
 
 from __future__ import annotations
@@ -51,9 +54,17 @@ SAMPLE_TOPS = (SAMPLES_DIR, PACKS_DIR)
 # A sound whose path holds the query's words gets up to this much on top of its similarity by
 # sound: about the spread between a close and a middling candidate. CLAP alone does not know
 # "phonk" or "808", and the folders do: on FL 26.1.6.5639, "phonk cowbell" ranked one cowbell in
-# its top 5 by sound alone and four with this (2026-11-13).
-NAME_WEIGHT = 0.1
+# its top 5 by sound alone and four with this (2026-11-13). The share and MEANING_WEIGHT, what a
+# name's text means, were set together on 242 real queries from arena runs, each one's top 5
+# graded from the path by a model: share of relevant results in the top 3 .709 with NAME_WEIGHT
+# 0.1 alone, .762 at 0.2, .807 adding meaning at 0.25 (.795 at 0.15) (2026-12-03).
+NAME_WEIGHT = 0.2
+MEANING_WEIGHT = 0.25
 _WORD = re.compile(r"[a-z0-9#]+")
+# Where a name's words split: "CrunchKick", "OHat", "Kick20".
+_CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])")
+# Folders that say where a sound is kept, not what it is.
+_ROOTS = frozenset({SAMPLES_DIR, PACKS_DIR, PRESETS_DIR, *PRESET_GROUPS})
 
 
 @dataclass(frozen=True)
@@ -147,6 +158,7 @@ def search(
     limit = min(limit, SEARCH_LIMIT_MAX)
     index = sound_index.load(lib.search / sound_index.INDEX_FILE)
     target = None if like is None else np.asarray(like, dtype=np.float32)
+    text = None
     if words and index is not None:
         try:
             text = sound_model.encoder(lib.search).text(query)
@@ -166,24 +178,36 @@ def search(
         rows = np.fromiter((index.row[s.path] for s in indexed), dtype=np.int64, count=len(indexed))
         share = np.fromiter((_named(words, s.path) if words else 0.0 for s in indexed), dtype=np.float32)
         scores = index.embeddings[rows] @ target + NAME_WEIGHT * share
+        if text is not None:
+            scores += MEANING_WEIGHT * (index.names[rows] @ text)
         # Named by every word first, then by score; lexsort is stable and sorts by its last key first.
         for i in np.lexsort((-scores, share < 1))[: limit - len(out)]:
             out.append(_described(indexed[i], index, round(float(scores[i]), 3)))
     return out
 
 
+def name_text(path: str) -> str:
+    """What a sound's name says, as text to embed: its folders below the library's roots and its
+    file name, split where words meet ("Packs/Drums/HiHats/OHat20.wav": "Drums Hi Hats O Hat 20")."""
+    parts = [part for part in PurePosixPath(path).with_suffix("").parts if part not in _ROOTS]
+    return " ".join(re.findall(r"[A-Za-z0-9#]+", _CAMEL.sub(" ", " ".join(parts))))
+
+
 def _named(words: list[str], path: str) -> float:
-    """The share of ``words`` that begin a word of ``path`` ("kick" names "Kicks/808 Kick.wav",
-    "pad" does not name "Drumpad")."""
+    """The share of ``words`` that begin a word of ``path`` ("kick" names "Kicks/808 Kick.wav"
+    and "CrunchKick.wav", "pad" does not name "Drumpad")."""
     line = _words_of(path)
     return sum(f" {w}" in line for w in words) / len(words)
 
 
 @functools.lru_cache(maxsize=1 << 15)
 def _words_of(path: str) -> str:
-    """A path's words, each after a space: " packs drums kicks 808 kick wav". Cached: a search
-    reads every indexed path (10,546), and splitting them anew took 60 to 130 ms a query."""
-    return "".join(f" {t}" for t in _WORD.findall(path.casefold()))
+    """A path's words, whole and split where words meet, each after a space, without the file's
+    extension: " packs drums kicks crunchkick crunch kick". Cached: a search reads every indexed
+    path (10,546), and splitting them anew took 60 to 130 ms a query."""
+    stem = str(PurePosixPath(path).with_suffix(""))
+    words = _WORD.findall(stem.casefold()) + _WORD.findall(_CAMEL.sub(" ", stem).casefold())
+    return "".join(f" {t}" for t in dict.fromkeys(words))
 
 
 def _described(sound: Sound, index: sound_index.SoundIndex | None, score: float | None = None) -> Sound:

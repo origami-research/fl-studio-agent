@@ -1,5 +1,5 @@
 {
- "version": "2",
+ "version": "3",
  "fl_build": "26.1.6.5639",
  "model": {
   "id": "lukewys/laion_clap",
@@ -42,9 +42,9 @@
   {
    "name": "sound-index.npz",
    "for": "fl.sounds",
-   "url": "https://github.com/origami-research/fl-studio-agent/releases/download/sound-search-1/sound-index-fl26.1.6.5639.npz",
-   "sha256": "5467f612d8b71ba09e9ff2bb0b1b0cac38615489f54bd10bd5b6c3bcf2064131",
-   "size": 10149914
+   "url": "https://github.com/origami-research/fl-studio-agent/releases/download/sound-search-1/sound-index-fl26.1.6.5639-v2.npz",
+   "sha256": "49f2978738654135d44e15aa904d4ec229503abca5cf8179096620c466e4296c",
+   "size": 20100132
   },
   {
    "name": "spleeter-4stems.onnx",
