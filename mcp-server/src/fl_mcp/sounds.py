@@ -13,16 +13,24 @@ what the loaders and ``fl.read_wav`` take):
 A search ranks by sound: the sound index (sound_index.py) holds each sample's and
 each instrument preset's CLAP embedding, and a query is embedded with the same model
 (sound_model.py), from words ("punchy dry house kick") or from a reference sound
-("sounds like this file"). A sound whose path holds every word of the query comes
-first: a model that names a sound ("HouseGen CHat 13", "french horn") means that one,
-and CLAP, which ranked such a sample 4th behind a fiddle and an alien SFX preset for
-"french horn", does not know names. A library file the index does not hold (an effect
-preset, a file newer than the index) can match only that way, so it leads them with no
-score. Then come the rest, by three signals summed into a score: how it sounds (the
-cosine similarity of its audio to the query), its words (up to NAME_WEIGHT for the share
-of the query's words its path holds, "CrunchKick" holding "crunch" and "kick") and what
-its name means (MEANING_WEIGHT times the similarity of the query's text to its name's,
-so "gospel organ" finds "Church organ").
+("sounds like this file"). The caller picks how (``by``):
+
+- "both", the default: a sound whose path holds every word of the query comes first: a
+  model that names a sound ("HouseGen CHat 13", "french horn") means that one, and CLAP,
+  which ranked such a sample 4th behind a fiddle and an alien SFX preset for "french
+  horn", does not know names. Among those, the indexed ones rank by score, then come the
+  ones the index does not hold (an effect preset, a file newer than the index), which
+  match by name only and have no score: "kick" lists kick samples before the EQ preset
+  named "Kick". Then come the rest, by three signals summed into a score: how it sounds
+  (the cosine similarity of its audio to the query), its words (up to NAME_WEIGHT for the
+  share of the query's words its path holds, "CrunchKick" holding "crunch" and "kick") and
+  what its name means (MEANING_WEIGHT times the similarity of the query's text to its
+  name's, so "gospel organ" finds "Church organ").
+- "name": the sounds whose path holds the query's words, most of the words first, in
+  folder order, indexed or not, with no score. Without the index or the model this is
+  how every query is answered.
+- "sound": how it sounds alone, the cosine similarity of its audio to the query and/or
+  the reference.
 """
 
 from __future__ import annotations
@@ -39,7 +47,7 @@ import numpy as np
 
 from fl_mcp import sound_index, sound_model
 from fl_mcp.fl.paths import fl_patches_dir, sound_library_dir, sound_search_dir
-from fl_mcp.schemas import LoadKind, Sound
+from fl_mcp.schemas import LoadKind, SearchBy, Sound
 
 PRESETS_DIR = "Plugin presets"
 SAMPLES_DIR = "Packs"
@@ -137,15 +145,17 @@ def search(
     plugin: str | None = None,
     limit: int = 20,
     exclude: str | None = None,
+    by: SearchBy = "both",
 ) -> list[Sound]:
     """The library's sounds that best match ``query`` (words describing a sound) and/or
-    ``like`` (a reference sound's embedding, reference_embedding), best first.
+    ``like`` (a reference sound's embedding, reference_embedding), best first, ranked
+    ``by`` both name and sound, the name alone or the sound alone (module docstring).
 
     ``kind`` keeps only presets or samples; ``plugin`` only that plugin's presets
     (exact name, any case); ``exclude`` leaves out one path (the reference itself).
     Without the sound index or model (not installed, or a platform onnxruntime does
-    not run on) a query matches by name only and every score is None; ``like``
-    needs them and raises ValueError.
+    not run on) a "both" query matches by name only and every score is None; ``like``
+    and ``by="sound"`` need them and raise ValueError, as ``like`` with ``by="name"`` does.
     """
     words = _WORD.findall(query.casefold())
     wanted_plugin = plugin.casefold() if plugin is not None else None
@@ -156,34 +166,49 @@ def search(
         and s.path != exclude
     ]
     limit = min(limit, SEARCH_LIMIT_MAX)
+    if by == "name" and like is not None:
+        raise ValueError("by='name' ranks by the query's words alone; pass like= with by='sound' or by='both'")
     index = sound_index.load(lib.search / sound_index.INDEX_FILE)
+    if like is not None and index is None:
+        raise ValueError("the sound index is not installed here, so nothing can be matched by sound; run fl-mcp-install")
     target = None if like is None else np.asarray(like, dtype=np.float32)
     text = None
-    if words and index is not None:
+    if by != "name" and words and index is not None:
         try:
             text = sound_model.encoder(lib.search).text(query)
         except sound_model.ModelMissing:
             text = None
         if text is not None:
             target = text if target is None else target + text
-    if like is not None and index is None:
-        raise ValueError("the sound index is not installed here, so nothing can be matched by sound; run fl-mcp-install")
-    named = [s for s in pool if words and _named(words, s.path) == 1]
+    if not words and target is None:
+        return [_described(s, index) for s in pool[:limit]]
     if target is None:
-        return [_described(s, index) for s in named[:limit]] if words else [_described(s, index) for s in pool[:limit]]
+        if by == "sound":
+            raise ValueError("the sound model or index is not installed here, so by='sound' cannot rank; run fl-mcp-install, or search by='name'")
+        return _by_name(pool, words, index, limit)
     assert index is not None
     indexed = [s for s in pool if s.path in index.row]
-    out = [_described(s, index) for s in named if s.path not in index.row][:limit]
-    if indexed and len(out) < limit:
-        rows = np.fromiter((index.row[s.path] for s in indexed), dtype=np.int64, count=len(indexed))
-        share = np.fromiter((_named(words, s.path) if words else 0.0 for s in indexed), dtype=np.float32)
-        scores = index.embeddings[rows] @ target + NAME_WEIGHT * share
-        if text is not None:
-            scores += MEANING_WEIGHT * (index.names[rows] @ text)
-        # Named by every word first, then by score; lexsort is stable and sorts by its last key first.
-        for i in np.lexsort((-scores, share < 1))[: limit - len(out)]:
-            out.append(_described(indexed[i], index, round(float(scores[i]), 3)))
-    return out
+    rows = np.fromiter((index.row[s.path] for s in indexed), dtype=np.int64, count=len(indexed))
+    scores = index.embeddings[rows] @ target
+    if by == "sound":
+        return [_described(indexed[i], index, round(float(scores[i]), 3)) for i in np.argsort(-scores, kind="stable")[:limit]]
+    share = np.fromiter((_named(words, s.path) if words else 0.0 for s in indexed), dtype=np.float32, count=len(indexed))
+    scores += NAME_WEIGHT * share
+    if text is not None:
+        scores += MEANING_WEIGHT * (index.names[rows] @ text)
+    # Named by every word first, then by score; lexsort is stable and sorts by its last key first.
+    ranked = [_described(indexed[i], index, round(float(scores[i]), 3)) for i in np.lexsort((-scores, share < 1))[:limit]]
+    named = int(np.count_nonzero(share == 1))
+    # A named sound the index lacks follows the named ones it holds: "kick" means a kick before the EQ preset "Kick".
+    unranked = [_described(s, index) for s in pool if words and s.path not in index.row and _named(words, s.path) == 1]
+    return (ranked[:named] + unranked + ranked[named:])[:limit]
+
+
+def _by_name(pool: list[Sound], words: list[str], index: sound_index.SoundIndex | None, limit: int) -> list[Sound]:
+    """The sounds whose path holds some of ``words``, most of them first, in folder order."""
+    shares = [(_named(words, s.path), s) for s in pool]
+    hits = sorted((pair for pair in shares if pair[0] > 0), key=lambda pair: -pair[0])
+    return [_described(s, index) for _, s in hits[:limit]]
 
 
 def name_text(path: str) -> str:

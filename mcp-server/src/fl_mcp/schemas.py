@@ -581,6 +581,8 @@ class Channel(BaseModel):
 
 # What a channel can be loaded with; the library's two kinds of sound (fl_mcp.sounds).
 LoadKind = Literal["preset", "sample"]
+# How fl.sounds ranks: by name and sound together, by the name's words alone, or by sound alone.
+SearchBy = Literal["both", "name", "sound"]
 
 
 class Sound(BaseModel):

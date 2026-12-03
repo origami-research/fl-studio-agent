@@ -69,6 +69,7 @@ from fl_mcp.schemas import (
     PluginParam,
     PluginParamModel,
     RenderReceipt,
+    SearchBy,
     SessionState,
     Sound,
     StemsReceipt,
@@ -618,8 +619,9 @@ class FLSession:
         kind: LoadKind | None = None,
         plugin: str | None = None,
         limit: int = 20,
+        by: SearchBy = "both",
     ) -> list[Sound]:
-        """Search the sound library by sound (fl_mcp.sounds): by words, and/or like a library
+        """Search the sound library by name and/or sound (fl_mcp.sounds): by words, and/or like a library
         sound (``like_path``) or an audio file the kernel read (``like_audio``). The search
         and the sound model run here, where the index is; the kernel reads the files
         themselves (sound_file)."""
@@ -630,7 +632,7 @@ class FLSession:
                 audio = None if like_audio is None else decode_audio(like_audio)
                 like = stock_sounds.reference_embedding(lib, like_path, audio)
             return stock_sounds.search(
-                lib, query, like=like, kind=kind, plugin=plugin, limit=limit, exclude=like_path
+                lib, query, like=like, kind=kind, plugin=plugin, limit=limit, exclude=like_path, by=by
             )
         except ValueError as exc:
             raise errors.invalid_argument("fl.sounds", str(exc)) from None

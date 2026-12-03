@@ -476,7 +476,7 @@ class StudioFake(FakeSession):
         return ChannelPreset(channel=channel, index=index, name=names[index])
 
     # -- sounds
-    def sounds(self, query="", *, like_path=None, like_audio=None, kind=None, plugin=None, limit=20):
+    def sounds(self, query="", *, like_path=None, like_audio=None, kind=None, plugin=None, limit=20, by="both"):
         from fl_mcp.schemas import Sound
 
         kind = kind or "sample"

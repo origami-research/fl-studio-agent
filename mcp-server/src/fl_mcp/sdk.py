@@ -57,6 +57,7 @@ from .schemas import (
     PluginParam,
     RenderReceipt,
     RenderSpan,
+    SearchBy,
     Sound,
     StemsReceipt,
     Target,
@@ -178,6 +179,7 @@ class _SoundsArgs(BaseModel):
     kind: LoadKind | None = None
     plugin: Annotated[str, Field(strict=True)] | None = None
     limit: Annotated[int, Field(strict=True, ge=1, le=SEARCH_LIMIT_MAX)] = 20
+    by: SearchBy = "both"
 
 
 class _RenderArgs(BaseModel):
@@ -545,21 +547,29 @@ class FL:
         kind: LoadKind | None = None,
         plugin: str | None = None,
         limit: int = 20,
+        by: SearchBy = "both",
     ) -> list[Sound]:
-        """The library's sounds ranked by how they sound: FL's stock samples and instrument
-        presets, and the CC0 packs' samples ("CC0/..."), best match first.
+        """The library's sounds, best match first: FL's stock samples, instrument and
+        effect presets, and the CC0 packs' samples ("CC0/...").
 
         ``query`` describes the sound ("punchy dry kick", "warm pad with a slow
-        attack"); ``like`` is a reference to match instead or as well: a Sound, a library
-        path, or an audio file in your workspace (an fl.audition render, a chop, a file
-        the user attached). A sound whose path holds every word of ``query`` comes
-        first ("HouseGen CHat 13", "french horn"), so a name finds its sound; the rest
-        rank by how they sound, with a lift for a name that holds some of the words or
-        means the same ("gospel organ" finds "Church Organ"). Each Sound has ``kind``
-        ("preset" or "sample"), ``name``, ``plugin``, ``path``, ``score`` (higher is
-        closer; None when it matched by name only: an effect preset,
-        which makes no sound alone, or a sound the index lacks; those come first, so
-        check for None before rounding or sorting by score) and measurements:
+        attack") or names it; ``like`` is a reference to match instead or as well: a
+        Sound, a library path, or an audio file in your workspace (an fl.audition render,
+        a chop, a file the user attached). ``by`` picks how they rank:
+
+        - "both" (the default): a sound whose path holds every word of ``query`` comes
+          first ("HouseGen CHat 13", "french horn"), so a name finds its sound; the rest
+          rank by how they sound, with a lift for a name that holds some of the words or
+          means the same ("gospel organ" finds "Church Organ").
+        - "name": only sounds whose path holds the query's words, most of them first;
+          the way to find an effect preset ("Fruity Parametric EQ 2 kick") or a file by
+          its name.
+        - "sound": by how they sound alone, the name ignored.
+
+        Each Sound has ``kind`` ("preset" or "sample"), ``name``, ``plugin``, ``path``,
+        ``score`` (higher is closer; None when it matched by name only: by "name", an
+        effect preset, which makes no sound alone, or a sound the index lacks; check for
+        None before rounding or sorting by score) and measurements:
         ``seconds``, ``pitch`` (a sample's MIDI note, None when unpitched), ``decay``
         (seconds to 30 dB down), ``brightness`` (Hz), ``low`` and ``high`` (energy share
         below 150 Hz, above 5 kHz). A preset is measured by its preview, the default
@@ -569,12 +579,18 @@ class FL:
         preset, so a candidate can be heard before it is loaded.
         """
         try:
-            args = _SoundsArgs(query=query, kind=kind, plugin=plugin, limit=limit)
+            args = _SoundsArgs(query=query, kind=kind, plugin=plugin, limit=limit, by=by)
         except ValidationError as exc:
             raise errors.invalid_argument("fl.sounds", str(exc)) from None
         like_path, like_audio = self._reference(like)
         return self._session.sounds(
-            args.query, like_path=like_path, like_audio=like_audio, kind=args.kind, plugin=args.plugin, limit=args.limit
+            args.query,
+            like_path=like_path,
+            like_audio=like_audio,
+            kind=args.kind,
+            plugin=args.plugin,
+            limit=args.limit,
+            by=args.by,
         )
 
     @staticmethod

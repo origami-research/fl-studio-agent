@@ -117,6 +117,38 @@ def test_a_sound_named_by_every_word_comes_before_closer_sounds(lib):
     assert sounds_mod.search(library, "909-Snare", limit=1)[0].path == SNARE
 
 
+def test_a_named_sound_the_index_holds_comes_before_a_named_one_it_lacks(lib):
+    """On FL 26.1.6.5639, "kick" listed three effect presets named "Kick" (an EQ, a compressor,
+    a limiter) before any kick sample, because a sound the index lacks led the named ones
+    (2026-12-03): a model asking for a kick means a sound first."""
+    library, _ = lib
+
+    assert [s.path for s in sounds_mod.search(library, "kick", limit=3)] == [KICK, NEW, SNARE]
+
+
+def test_by_name_lists_the_sounds_whose_path_holds_the_words_most_first(lib):
+    """by="name" finds an effect preset or a file by its name: no sound, no score."""
+    library, _ = lib
+
+    assert [s.path for s in sounds_mod.search(library, "big hall", by="name")] == [HALL]
+    found = sounds_mod.search(library, "new kick", by="name")
+    assert [s.path for s in found] == [NEW, KICK] and all(s.score is None for s in found)
+    assert found[1].decay == 0.3  # the index still describes what it holds
+    with pytest.raises(ValueError, match="by='name'"):
+        sounds_mod.search(library, "kick", like=unit(0), by="name")
+
+
+def test_by_sound_ranks_by_how_it_sounds_and_ignores_the_name(lib):
+    library, _ = lib
+
+    # "909 snare" -> e2: the snare holds both words, and by sound alone it is last.
+    found = sounds_mod.search(library, "909 snare", by="sound")
+    assert [(s.path, s.score) for s in found] == [(PAD, 1.0), (CLAP, round(1 / np.sqrt(2), 3)), (KICK, 0.0), (SNARE, 0.0)]
+    (library.search / sound_index.INDEX_FILE).unlink()
+    with pytest.raises(ValueError, match="by='sound' cannot rank"):
+        sounds_mod.search(library, "kick", by="sound")
+
+
 def test_a_name_that_holds_the_words_lifts_a_sound_by_whole_words_only():
     """CLAP does not know "808"; FL's folders do. A word counts where it begins a word of the
     path, so "pad" names "Pads/Warm Pad" and not "Drumpad"."""
@@ -225,6 +257,10 @@ def test_the_session_searches_like_a_file_the_kernel_sent(lib):
     assert raised.value.category == "invalid_argument"
     with pytest.raises(errors.ToolError, match="has no sound in the index"):
         session.sounds(like_path=HALL)
+    assert [s.path for s in session.sounds("big hall", by="name")] == [HALL]
+    with pytest.raises(errors.ToolError, match="by='name'") as raised:
+        session.sounds("kick", like_path=KICK, by="name")
+    assert raised.value.category == "invalid_argument"
 
 
 def _wav_bytes(frames: np.ndarray, rate: int) -> bytes:
@@ -257,8 +293,9 @@ def test_like_sends_a_library_path_or_the_bytes_of_a_file_you_wrote(tmp_path):
 
 
 def test_the_kernel_wire_carries_a_reference_and_measured_results():
-    call = wire.encode_call("sounds", ("kick",), {"like_audio": b"\x00\x01", "limit": 5})
-    assert wire.decode_call(call) | {"query": "kick", "like_audio": b"\x00\x01", "limit": 5} == wire.decode_call(call)
+    call = wire.encode_call("sounds", ("kick",), {"like_audio": b"\x00\x01", "limit": 5, "by": "name"})
+    sent = {"query": "kick", "like_audio": b"\x00\x01", "limit": 5, "by": "name"}
+    assert wire.decode_call(call) | sent == wire.decode_call(call)
     found = [Sound(kind="sample", name="808 Kick", path=KICK, score=0.41, pitch=36.2, decay=1.2)]
     assert wire.decode_result("sounds", wire.encode_result("sounds", found)) == found
 

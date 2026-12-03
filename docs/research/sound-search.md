@@ -85,6 +85,11 @@ Matching initials and joined pairs ("ToTc" for "trap clap") put unrelated files 
 The mean audio similarity of the top 5 to the query fell from .418 to .401 (by audio alone .437): the lift trades some closeness by sound for the named sound.
 On the 60 queries whose loaded sound is known, the loaded sound's rank fell (in the top 3 for 28 before, 26 after), mostly where another sound graded relevant took its place; those labels favour the old ranking, which is what the models were shown.
 
+## Choosing the ranking (2026-12-03)
+
+`fl.sounds(by=...)` lets the model pick: `"both"` (the default, above), `"name"` (only sounds whose path holds the query's words, most of them first, no score: how an effect preset or a file is found by its name, and how every query is answered without the index or model) or `"sound"` (the audio similarity alone).
+In `"both"`, a named sound the index does not hold (an effect preset, a file newer than the index) now follows the named sounds it holds instead of leading them: on the 0.1.25 image, "kick" listed three effect presets named "Kick" (Fruity Parametric EQ 2, Fruity Multiband Compressor, Maximus) before any kick sample, as 0.1.24 had.
+
 ## Shipping the index
 
 The index holds paths and numbers, none of FL's audio.
