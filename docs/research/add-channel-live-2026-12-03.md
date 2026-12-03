@@ -1,8 +1,17 @@
-# Adding a channel live: FL 26.1.6 has no way (2026-12-03)
+# Adding a channel live: FL 26.1.6 has one way, an audio clip turned into an instrument (2026-12-03)
 
 **Scope.** Every route to a new channel in the channel rack that the controller script or the Bridge can reach, tried on the reserved Windows box with FL Studio 26.1.6.5639 (trial), controller API 45, the template project (28 channels).
-Result: none adds a channel.
-So a song's channels are the project's channels, and `Channel.load` (replace an instrument or sample) is the live way to change what one plays.
+Result: none of these adds a channel; the one that does is `FHD_LoadAudioClip` (host id 42, PR #398's `load_audio_clip` op), below.
+
+## What adds one
+
+`FHD_LoadAudioClip` with a stock WAV (`808 Kick.wav`) sent to the playlist makes a new audio-clip channel (type 4) at the end of the rack, named after the file, twice in a row (29 to 30 channels).
+Then `Channel.load` of `Plugin presets/Generators/Sytrus/X Olbaid/Percussion/Snare 80s.fst` into it turned it into a generator (type 2) named "Snare 80s" playing Sytrus.
+`fl.pattern(1).track(new).write(...)` wrote 4 notes (read back: 4) and a render with only that channel soloed had RMS 0.149, against 0.0 before the notes.
+Not checked: that the clip the load leaves in the playlist (the SDK lists only pattern clips) is harmless in an arrangement render; a sampler with a sample (the clip channel is not a sampler, so `Channel.load` of a sample into it is refused); deleting the channel.
+Run with PR #398's Bridge DLL on the box and the op sent past the engine's op list (the engine does not know `load_audio_clip` yet).
+
+## Routes that add nothing
 
 | Route | What was done | Channel count after |
 | --- | --- | --- |
