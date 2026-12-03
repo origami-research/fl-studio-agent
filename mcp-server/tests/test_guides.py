@@ -60,7 +60,7 @@ def test_fl_guide_prints_the_index_then_one_guide(fake_session, capsys):
     fl.guide()
     assert capsys.readouterr().out == guides.index(GUIDES) + "\n"
     fl.guide("sidechain")
-    assert "fl.automate" in capsys.readouterr().out
+    assert "Pattern.automate" in capsys.readouterr().out
 
 
 def test_fl_guide_needs_no_fl_session(capsys):

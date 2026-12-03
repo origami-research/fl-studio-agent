@@ -34,10 +34,10 @@ def test_check_hears_a_written_kick_and_names_an_empty_channel() -> None:
 import json
 from fl_mcp import theory
 
-kick = fl.track(0)
+kick = fl.pattern().track(0)
 kick.write(theory.drums("x...x...x...x...", key="C1"), mode="replace")
 for channel in fl.channels[1:]:
-    fl.track(channel.index).clear()
+    fl.pattern().track(channel.index).clear()
 result = fl.meters(bars=1)
 print("CHECK=" + json.dumps(result.model_dump()))
 print("PLAYING=" + json.dumps(fl._session.snapshot().playing))

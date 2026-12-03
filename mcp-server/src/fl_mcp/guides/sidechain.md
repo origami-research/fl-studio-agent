@@ -3,8 +3,8 @@ name: sidechain
 description: Ducking one part under another, such as the kick, with drawn automation.
 ---
 
-Code cannot key a compressor from another track (`help(fl.effect)` says why).
-To make a part duck when the kick hits, draw the ducking instead, with one `fl.automate` on the part's mixer track volume.
+Code cannot key a compressor from another track (`help(fl.mixer[0].effect)` says why).
+To make a part duck when the kick hits, draw the ducking instead, with one `Pattern.automate` on the part's mixer track volume.
 
 Facts that shape the curve:
 
@@ -24,6 +24,6 @@ for beat in range(1, 64):  # one dip per beat, 16 bars
     dip += [{"position": beat - early - 0.02, "value": top},
             {"position": beat - early, "value": low},
             {"position": beat - early + 0.35, "value": top}]
-take = fl.automate(dip, bar=1, mixer_track=pad.mixer_track)
+take = fl.new_pattern("Pump").automate(dip, bar=1, mixer_track=pad.mixer_track)
 print(take.pattern.name, "max error", take.max_error)
 ```

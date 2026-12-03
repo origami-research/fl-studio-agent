@@ -32,7 +32,7 @@ def test_bridge_rewrite_receipts_follow_live_state() -> None:
 import json
 from fl_mcp.schemas import Note
 
-track = fl.track(0)
+track = fl.pattern().track(0)
 track.write([Note(key=48, start=0, length=1)], mode="merge")
 replaced = track.write([Note(key=60, start=0, length=1)], mode="replace")
 merged = track.write([Note(key=64, start=1, length=1)], mode="merge")

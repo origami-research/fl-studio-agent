@@ -235,9 +235,9 @@ def not_a_plugin(channel: str, lacks: str) -> ToolError:
     return ToolError(
         "invalid_argument",
         f"{channel} is a sampler channel, not a plugin, so it has no {lacks}.",
-        "A sampler's own controls are Track.set_levels (volume, pan, pitch). Change its sample with "
-        "fl.load_sample; shape it with an effect preset from fl.sounds(kind='preset'), which fl.load_preset "
-        "adds to its mixer track (.effect.params()); or make it a plugin channel with fl.load_preset and an "
+        "A sampler's own controls are Channel.set_levels (volume, pan, pitch). Change its sample with "
+        "Channel.load; shape it with an effect preset from fl.sounds(kind='preset'), which Channel.load "
+        "adds to its mixer track (.effect.params()); or make it a plugin channel with Channel.load and an "
         "instrument preset.",
     )
 
@@ -248,7 +248,7 @@ def stock_sounds_missing(folder: Path) -> ToolError:
         "unknown_target",
         "FL Studio's stock sounds were not found on this computer.",
         "FL Studio may be installed somewhere unusual; ask the user. A plugin's own presets "
-        "still list with fl.presets(channel).",
+        "still list with Channel.presets().",
     )
 
 

@@ -59,7 +59,7 @@ def _choose(names: list[str], preset: int | str, channel: int) -> int:
         if 0 <= preset < len(names):
             return preset
         raise errors.invalid_argument(
-            "fl.set_preset", f"channel {channel} has presets 0 to {len(names) - 1}, not {preset}"
+            "Channel.set_preset", f"channel {channel} has presets 0 to {len(names) - 1}, not {preset}"
         )
     wanted = preset.casefold()
     exact = [index for index, name in enumerate(names) if name.casefold() == wanted]
@@ -73,7 +73,7 @@ def _choose(names: list[str], preset: int | str, channel: int) -> int:
     raise errors.ToolError(
         "unknown_target",
         f"Channel {channel} has {'several presets matching' if partial else 'no preset matching'} {preset!r}.",
-        f"Pass a preset's exact name or index from fl.presets(). Presets: {listed}",
+        f"Pass a preset's exact name or index from Channel.presets(). Presets: {listed}",
         candidates=candidates[:LISTED_PRESETS],
     )
 
@@ -101,7 +101,7 @@ def set_preset(session: FLSession, channel: int, preset: int | str) -> ChannelPr
     """Step the channel's plugin to ``preset`` and confirm it by the channel's new name."""
     names = presets(session, channel)
     if not names:
-        raise errors.invalid_argument("fl.set_preset", f"the plugin on channel {channel} has no presets")
+        raise errors.invalid_argument("Channel.set_preset", f"the plugin on channel {channel} has no presets")
     index = _choose(names, preset, channel)
     wanted = names[index]
     shown = _channel_name(session, channel)

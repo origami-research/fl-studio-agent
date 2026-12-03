@@ -64,15 +64,15 @@ def test_connect_uses_the_injected_session(fake_session):
 
 
 def test_track_resolves_by_index(fl):
-    assert fl.track(2).channel == 2
+    assert fl.pattern().track(2).channel == 2
 
 
 def test_track_resolves_by_exact_name(fl):
-    assert fl.track("Bass").channel == 1
+    assert fl.pattern().track("Bass").channel == 1
 
 
 def test_track_resolves_by_unambiguous_substring(fl):
-    assert fl.track("bas").channel == 1
+    assert fl.pattern().track("bas").channel == 1
 
 
 def test_track_exact_name_beats_substring(tmp_path, control):
@@ -84,37 +84,37 @@ def test_track_exact_name_beats_substring(tmp_path, control):
         channels=[Channel(index=0, name="Bass"), Channel(index=1, name="Bass 2")],
         control=control,
     )
-    assert connect(session).track("Bass").channel == 0
+    assert connect(session).channel("Bass").index == 0
 
 
 def test_track_unknown_name_lists_the_real_channels(fl):
     with pytest.raises(ChannelNotFound) as exc_info:
-        fl.track("Nope")
+        fl.pattern().track("Nope")
     message = str(exc_info.value)
     assert "Kick" in message and "Bass" in message and "Lead" in message
 
 
 def test_track_ambiguous_substring_raises(fl):
     with pytest.raises(ChannelNotFound) as exc_info:
-        fl.track("a")  # matches Bass and Lead
+        fl.pattern().track("a")  # matches Bass and Lead
     assert "ambiguous" in str(exc_info.value)
 
 
 def test_track_out_of_range_index_raises(fl):
     with pytest.raises(ChannelNotFound):
-        fl.track(9)
+        fl.pattern().track(9)
 
 
 def test_channel_not_found_is_a_value_error(fl):
     with pytest.raises(ValueError):
-        fl.track("Nope")
+        fl.pattern().track("Nope")
 
 
 # -- writes: immediate, confirmed, atomic --------------------------------------
 
 
 def test_write_applies_immediately_no_flush_exists(fl, fake_session):
-    receipt = fl.track("Bass").write(make_notes("C4"))
+    receipt = fl.pattern().track("Bass").write(make_notes("C4"))
 
     # v1 queued until flush(); v2 has no flush - the state is already there.
     assert fake_session.read_notes(Target(pattern=1, channel=1))[0].key == 60
@@ -124,29 +124,29 @@ def test_write_applies_immediately_no_flush_exists(fl, fake_session):
 
 
 def test_write_result_says_what_was_written_where_and_the_total(fl):
-    fl.track("Bass").write(make_notes("C4"), mode="replace")
-    result = fl.track("Bass").write(make_notes("E4", "G4"), mode="merge")
+    fl.pattern().track("Bass").write(make_notes("C4"), mode="replace")
+    result = fl.pattern().track("Bass").write(make_notes("E4", "G4"), mode="merge")
 
     # The whole target's state, not the request echo; named like the model named it.
     assert result == WriteResult(wrote=2, track="Bass", pattern=1, mode="merge", total=3)
 
 
 def test_write_mode_defaults_to_merge(fl):
-    fl.track("Bass").write(make_notes("C4"))
-    receipt = fl.track("Bass").write(make_notes("E4"))
+    fl.pattern().track("Bass").write(make_notes("C4"))
+    receipt = fl.pattern().track("Bass").write(make_notes("E4"))
     assert receipt.total == 2
 
 
 def test_write_normalizes_raw_note_inputs_at_the_sdk_boundary(fl):
-    receipt = fl.track("Bass").write([{"key": "C4", "start": 0, "length": 1}], mode="replace")
+    receipt = fl.pattern().track("Bass").write([{"key": "C4", "start": 0, "length": 1}], mode="replace")
 
     assert receipt.total == 1
-    assert fl.track("Bass").notes()[0] == Note(key=60, start=0, length=1)
+    assert fl.pattern().track("Bass").notes()[0] == Note(key=60, start=0, length=1)
 
 
 def test_invalid_note_range_raises_typed_sdk_error_before_write(fl, fake_session):
     with pytest.raises(errors.ToolError) as exc_info:
-        fl.track("Bass").write([{"key": 128, "start": 0, "length": 1}])
+        fl.pattern().track("Bass").write([{"key": 128, "start": 0, "length": 1}])
 
     assert exc_info.value.category == "invalid_argument"
     assert "Track.write" in exc_info.value.message
@@ -157,7 +157,7 @@ def test_invalid_note_range_raises_typed_sdk_error_before_write(fl, fake_session
 
 def test_invalid_write_mode_raises_typed_sdk_error_before_write(fl, fake_session):
     with pytest.raises(errors.ToolError) as exc_info:
-        fl.track("Bass").write(make_notes("C4"), mode="append")
+        fl.pattern().track("Bass").write(make_notes("C4"), mode="append")
 
     assert exc_info.value.category == "invalid_argument"
     assert "Track.write" in exc_info.value.message
@@ -169,10 +169,10 @@ def test_rejected_write_raises_and_applies_nothing(fl, fake_session):
     fake_session.fail_next_write = errors.note_plane_unavailable(1, 2.0)
 
     with pytest.raises(errors.ToolError) as exc_info:
-        fl.track("Bass").write(make_notes("C4"))
+        fl.pattern().track("Bass").write(make_notes("C4"))
 
     assert exc_info.value.category == "note_plane_unavailable"
-    assert fl.track("Bass").notes() == []
+    assert fl.pattern().track("Bass").notes() == []
     assert fake_session.store.last_action() is None  # nothing recorded either
 
 
@@ -182,30 +182,30 @@ def test_rejection_halts_a_script_before_later_writes(fl, fake_session):
     fake_session.fail_next_write = errors.note_plane_unavailable(1, 2.0)
 
     with pytest.raises(errors.ToolError):
-        fl.track("Bass").write(make_notes("C4"))
-        fl.track("Lead").write(make_notes("E4"))  # unreached, exactly like plain Python
+        fl.pattern().track("Bass").write(make_notes("C4"))
+        fl.pattern().track("Lead").write(make_notes("E4"))  # unreached, exactly like plain Python
 
-    assert fl.track("Lead").notes() == []
+    assert fl.pattern().track("Lead").notes() == []
 
 
 def test_clear_applies_immediately(fl):
-    fl.track("Bass").write(make_notes("C4"))
-    receipt = fl.track("Bass").clear()
+    fl.pattern().track("Bass").write(make_notes("C4"))
+    receipt = fl.pattern().track("Bass").write([], mode="replace")
     assert receipt.total == 0
-    assert fl.track("Bass").notes() == []
+    assert fl.pattern().track("Bass").notes() == []
 
 
 def test_pattern_clear_clears_every_track_that_has_notes_there(tmp_path):
     fl = connect(StudioFake(store=Store("clear", root=tmp_path / "store"), library=tmp_path / "library"))
     fl.new_pattern("Drop")
-    fl.track("Kick", pattern=2).write(make_notes("C4"))
-    fl.track("Bass", pattern=2).write(make_notes("C2"))
-    fl.track("Lead").write(make_notes("E4"))
+    fl.pattern(2).track("Kick").write(make_notes("C4"))
+    fl.pattern(2).track("Bass").write(make_notes("C2"))
+    fl.pattern().track("Lead").write(make_notes("E4"))
 
     results = fl.pattern("Drop").clear()
 
     assert [(r.track, r.pattern, r.total) for r in results] == [("Kick", 2, 0), ("Bass", 2, 0)]
-    assert fl.track("Kick", pattern=2).notes() == [] and fl.track("Lead").notes() != []
+    assert fl.pattern(2).track("Kick").notes() == [] and fl.pattern().track("Lead").notes() != []
 
 
 def test_pattern_validates_its_argument(fl):
@@ -218,22 +218,22 @@ def test_pattern_validates_its_argument(fl):
 
 def test_track_set_channel_levels_validates_at_the_sdk_boundary(fl, fake_session):
     with pytest.raises(errors.ToolError) as exc_info:
-        fl.track("Bass").set_levels(volume=1.1)
+        fl.channel("Bass").set_levels(volume=1.1)
 
     assert exc_info.value.category == "invalid_argument"
-    assert "Track.set_levels" in exc_info.value.message
+    assert "Channel.set_levels" in exc_info.value.message
     assert "volume" in exc_info.value.message
     assert fake_session.level_calls == []
 
     with pytest.raises(errors.ToolError) as exc_info:
-        fl.track("Bass").set_levels(pan=-1.1)
+        fl.channel("Bass").set_levels(pan=-1.1)
 
     assert exc_info.value.category == "invalid_argument"
     assert "pan" in exc_info.value.message
     assert fake_session.level_calls == []
 
     with pytest.raises(errors.ToolError) as exc_info:
-        fl.track("Bass").set_levels(pitch=49)
+        fl.channel("Bass").set_levels(pitch=49)
 
     assert exc_info.value.category == "invalid_argument"
     assert "pitch" in exc_info.value.message
@@ -241,7 +241,7 @@ def test_track_set_channel_levels_validates_at_the_sdk_boundary(fl, fake_session
 
 
 def test_track_set_channel_levels_returns_the_confirmed_receipt(fl, fake_session):
-    confirmed = fl.track("Bass").set_levels(volume=0.6, pan=-0.3, pitch=12)
+    confirmed = fl.channel("Bass").set_levels(volume=0.6, pan=-0.3, pitch=12)
 
     assert confirmed == ChannelLevels(channel=1, volume=0.6, pan=-0.3, pitch_semitones=12)
     assert fake_session.level_calls == [(1, 0.6, -0.3, 12)]
@@ -249,24 +249,24 @@ def test_track_set_channel_levels_returns_the_confirmed_receipt(fl, fake_session
 
 def test_track_pattern_is_validated_at_the_sdk_boundary(fl):
     with pytest.raises(errors.ToolError) as exc_info:
-        fl.track("Bass", pattern=0)
+        fl.pattern(0).track("Bass")
 
     assert exc_info.value.category == "invalid_argument"
-    assert "fl.track" in exc_info.value.message
+    assert "fl.pattern" in exc_info.value.message
     assert "pattern" in exc_info.value.message
 
 
 def test_track_pattern_targets_are_independent(fl):
-    fl.track("Bass").write(make_notes("C4"))
+    fl.pattern().track("Bass").write(make_notes("C4"))
     sdk.Track(fl, 1, pattern=2).write(make_notes("G4"))
 
-    assert [n.key for n in fl.track("Bass").notes()] == [60]
+    assert [n.key for n in fl.pattern().track("Bass").notes()] == [60]
     assert [n.key for n in sdk.Track(fl, 1, pattern=2).notes()] == [67]
 
 
 def test_writes_record_history_write_through(fl, fake_session):
-    fl.track("Bass").write(make_notes("C4"), mode="replace")
-    fl.track("Bass").clear()
+    fl.pattern().track("Bass").write(make_notes("C4"), mode="replace")
+    fl.pattern().track("Bass").write([], mode="replace")
 
     ops = [e.op for e in fake_session.store.history()]
     assert ops == ["add_notes", "clear_notes"]
@@ -277,12 +277,12 @@ def test_writes_record_history_write_through(fl, fake_session):
 
 
 def test_notes_returns_confirmed_state_from_the_store(fl):
-    fl.track("Bass").write(make_notes("C4", "E4"))
-    assert {n.key for n in fl.track("Bass").notes()} == {60, 64}
+    fl.pattern().track("Bass").write(make_notes("C4", "E4"))
+    assert {n.key for n in fl.pattern().track("Bass").notes()} == {60, 64}
 
 
 def test_notes_on_untouched_target_is_empty(fl):
-    assert fl.track("Lead").notes() == []
+    assert fl.pattern().track("Lead").notes() == []
 
 
 def test_channels_lists_what_fl_has(fl):
@@ -406,7 +406,7 @@ def test_the_channels_and_the_mixer_print_a_line_each_and_keep_their_data(fl, fa
         f"  (+ {MIXER_TRACK_COUNT - 2} empty mixer tracks)"
     )
     assert mixer[0].volume == 0.7999999998137355 and isinstance(mixer[0].effects[0], sdk.Effect)
-    assert [s.target for s in mixer[1].sends] == [113, 120, 114, 2], "a send that is off stays in the data"
+    assert [s.target for s in mixer[14].sends] == [113, 120, 114, 2], "a send that is off stays in the data"
     assert repr(PatternInfo(number=2, name="Drop", beats=32.0)) == "PatternInfo(2 'Drop', 32 beats)"
 
 
@@ -470,31 +470,31 @@ def test_read_wav_of_a_missing_file_says_so_at_once(fl, fake_session, tmp_path, 
 
 
 def test_params_limit_and_set_param_validate_at_the_sdk_boundary(fl):
-    assert [param.name for param in fl.track("Bass").params(limit=1)] == ["Cutoff"]
+    assert [param.name for param in fl.channel("Bass").params(limit=1)] == ["Cutoff"]
 
     with pytest.raises(errors.ToolError) as exc_info:
-        fl.track("Bass").params(limit=-1)
+        fl.channel("Bass").params(limit=-1)
     assert exc_info.value.category == "invalid_argument"
-    assert "Track.params" in exc_info.value.message
+    assert "Channel.params" in exc_info.value.message
     assert "limit" in exc_info.value.message
 
     with pytest.raises(errors.ToolError) as exc_info:
-        fl.track("Bass").set_param(0, 2.0)
+        fl.channel("Bass").set_param(0, 2.0)
     assert exc_info.value.category == "invalid_argument"
-    assert "Track.set_param" in exc_info.value.message
+    assert "Channel.set_param" in exc_info.value.message
     assert "value" in exc_info.value.message
 
 
 @pytest.mark.parametrize(("track", "slot"), [(-1, 0), (17, 10), (17, -1), (17, True), ("17", 0)])
 def test_an_effect_outside_the_mixers_slots_is_refused_at_the_sdk_boundary(fl, track, slot):
     with pytest.raises(errors.ToolError) as exc_info:
-        fl.effect(track, slot)
+        fl.mixer[track].effect(slot)
     assert exc_info.value.category == "invalid_argument"
-    assert "fl.effect" in exc_info.value.message
+    assert ("fl.mixer" if track in (-1, "17") else "MixerTrack.effect") in exc_info.value.message
 
 
 def test_an_effects_params_and_set_param_work_like_a_tracks(fl):
-    limiter = fl.effect(17, 0)
+    limiter = fl.mixer[17].effect(0)
 
     assert (limiter.mixer_track, limiter.slot, limiter.plugin) == (17, 0, "Fruity Limiter")
     assert [param.name for param in limiter.params("res")] == ["Resonance"]
@@ -505,18 +505,18 @@ def test_an_effects_params_and_set_param_work_like_a_tracks(fl):
 
 def test_an_empty_effect_slot_is_refused_where_it_is_asked_for(fl):
     with pytest.raises(errors.ToolError, match="mixer track 17 has no effect in slot 1") as raised:
-        fl.effect(17, 1)
+        fl.mixer[17].effect(1)
     assert raised.value.category == "invalid_argument"
 
 
 def test_every_effect_the_sdk_hands_out_is_live(tmp_path, monkeypatch):
     """An effect is one kind of object wherever the model meets it: fl.mixer's effects and
-    fl.load_preset(...).effect have params() like fl.effect's. Four of 28 showcase runs
+    fl.channel(...).load().effect have params() like MixerTrack.effect's. Four of 28 showcase runs
     (2026-11-15) called .params() on a loaded effect and met a plain record instead."""
     monkeypatch.chdir(tmp_path)
     fl = connect(StudioFake(store=Store("effects", root=tmp_path / "store"), library=tmp_path / "library"))
 
-    loaded = fl.load_preset("Pad", "Plugin presets/Effects/Fruity Free Filter/LowPass 16000.fst")
+    loaded = fl.channel("Pad").load("Plugin presets/Effects/Fruity Free Filter/LowPass 16000.fst")
     assert isinstance(loaded.effect, sdk.Effect)
     assert [p.name for p in loaded.effect.params("cut")] == ["Cutoff"]
     assert loaded.effect.set_param("Cutoff", 0.3).value == 0.3
@@ -524,14 +524,14 @@ def test_every_effect_the_sdk_hands_out_is_live(tmp_path, monkeypatch):
     bass_eq = next(t for t in fl.mixer if t.index == 25).effects[0]
     assert isinstance(bass_eq, sdk.Effect) and bass_eq.plugin == "Fruity Parametric EQ 2"
     assert bass_eq.params(limit=1)
-    assert fl.effect(25, 0) == bass_eq
+    assert fl.mixer[25].effect(0) == bass_eq
 
 
 def test_set_param_accepts_index_or_name_and_returns_readback(fl):
-    assert fl.track("Bass").set_param(0, 0.75) == sdk.PluginParam(
+    assert fl.channel("Bass").set_param(0, 0.75) == sdk.PluginParam(
         index=0, name="Cutoff", value=0.75, display="0.75", kind="continuous"
     )
-    assert fl.track("Bass").set_param("Cutoff", 0.25) == sdk.PluginParam(
+    assert fl.channel("Bass").set_param("Cutoff", 0.25) == sdk.PluginParam(
         index=0, name="Cutoff", value=0.25, display="0.25", kind="continuous"
     )
 
@@ -583,20 +583,28 @@ def test_other_control_failures_surface_as_fl_api_error(fl, control):
 def test_drums_pattern_writes_through_track(fl):
     # theory.drums returns v2 schemas.Note since the cutover, so its output
     # composes with Track.write directly - no conversion step exists anymore.
-    receipt = fl.track("Kick").write(theory.drums("x---x---x---x---"), mode="replace")
+    receipt = fl.pattern().track("Kick").write(theory.drums("x---x---x---x---"), mode="replace")
     assert receipt.total == 4
 
 
 def test_chord_composes_with_write(fl):
     notes = [Note(key=k, start=0, length=4) for k in theory.chord("C4", "maj7")]
-    receipt = fl.track("Bass").write(notes, mode="replace")
+    receipt = fl.pattern().track("Bass").write(notes, mode="replace")
     assert receipt.total == 4
-    assert {n.key for n in fl.track("Bass").notes()} == {60, 64, 67, 71}
+    assert {n.key for n in fl.pattern().track("Bass").notes()} == {60, 64, 67, 71}
 
 
 def test_transpose_round_trips_through_confirmed_reads(fl):
-    fl.track("Lead").write(make_notes("C4", "E4"), mode="replace")
-    shifted = theory.transpose(fl.track("Lead").notes(), 12)
-    receipt = fl.track("Lead").write(shifted, mode="replace")
+    fl.pattern().track("Lead").write(make_notes("C4", "E4"), mode="replace")
+    shifted = theory.transpose(fl.pattern().track("Lead").notes(), 12)
+    receipt = fl.pattern().track("Lead").write(shifted, mode="replace")
     assert receipt.total == 2
-    assert {n.key for n in fl.track("Lead").notes()} == {72, 76}
+    assert {n.key for n in fl.pattern().track("Lead").notes()} == {72, 76}
+
+
+def test_a_mixer_track_handle_asks_fl_nothing_until_a_field_is_read(fake_session):
+    reads = []
+    fake_session.mixer_tracks = lambda: reads.append(1) or []
+    handle = connect(fake_session).mixer[5]
+    assert handle.index == 5 and reads == []
+    assert handle.name == "Insert 5" and reads == [1]

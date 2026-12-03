@@ -29,20 +29,23 @@ from fl_mcp.schemas import Note
 DESCRIPTION_MAX_CHARS = 4_096
 
 # Which area each SDK member is listed under, in the order the model meets them. A test
-# fails when a public member of FL, Track, Effect or theory is missing here, so a new
+# fails when a public member of FL, Pattern, Track, Channel, MixerTrack, Effect or theory is missing here, so a new
 # method cannot be left out of the index.
 AREAS: dict[str, tuple[str, ...]] = {
     "Read": ("fl.scene", "fl.tempo", "fl.channels", "fl.mixer", "fl.playlist", "fl.patterns"),
     "Notes": (
-        "fl.track", "Track.write", "Track.notes", "Track.clear", "Note",
+        "fl.pattern", "Pattern.track", "Track.write", "Track.notes", "Note",
         "theory.chord", "theory.scale", "theory.drums", "theory.transpose", "theory.quantize",
     ),
     "Sound": (
-        "fl.sounds", "fl.audition", "fl.load_sample", "fl.separate", "fl.load_preset", "fl.presets",
-        "fl.set_preset", "Track.params", "Track.set_param",
+        "fl.sounds", "fl.audition", "fl.separate", "fl.channel", "Channel.load",
+        "Channel.presets", "Channel.set_preset", "Channel.params", "Channel.set_param",
     ),
-    "Mix": ("Track.set_levels", "fl.set_levels", "fl.route", "fl.send", "fl.effect", "Effect.params", "Effect.set_param"),
-    "Song": ("fl.set_tempo", "fl.new_pattern", "fl.rename_pattern", "fl.pattern", "Pattern.clear", "fl.place", "fl.automate"),
+    "Mix": (
+        "Channel.set_levels", "Channel.route", "MixerTrack.set_levels", "MixerTrack.send", "MixerTrack.effect",
+        "Effect.params", "Effect.set_param",
+    ),
+    "Song": ("fl.set_tempo", "fl.new_pattern", "Pattern.rename", "Pattern.clear", "Pattern.place", "Pattern.automate"),
     "Hear": ("fl.meters", "fl.render", "fl.read_wav"),
     "Project": ("fl.save", "fl.undo"),
     "Guides": ("fl.guide",),
@@ -57,6 +60,8 @@ _OWNERS: dict[str, tuple[Any, str]] = {
     "fl": (sdk.FL, "fl"),
     "Track": (sdk.Track, "track"),
     "Pattern": (sdk.Pattern, "pattern"),
+    "Channel": (sdk.Channel, "channel"),
+    "MixerTrack": (sdk.MixerTrack, "mixer[n]"),
     "Effect": (sdk.Effect, "effect"),
     "theory": (theory, "theory"),
 }
@@ -232,7 +237,7 @@ def _shapes() -> list[type]:
     pending = [signature(entry) for entries in AREAS.values() for entry in entries]
     while pending:
         for name in re.findall(r"\b[A-Z]\w+", pending.pop(0)):
-            shape = next((getattr(m, name) for m in (schemas, contract, sdk) if hasattr(m, name)), None)
+            shape = next((getattr(m, name) for m in (sdk, schemas, contract) if hasattr(m, name)), None)
             ours = isinstance(shape, type) and (issubclass(shape, BaseModel) or shape.__module__ == sdk.__name__)
             if ours and shape not in (Note, sdk.FL, *found):
                 found.append(shape)

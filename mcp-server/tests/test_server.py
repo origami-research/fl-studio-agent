@@ -156,7 +156,7 @@ def test_run_is_full_python(kernel):
 
     The OS, not a Python allowlist, is the boundary (docs/38).
     """
-    code = "import inspect, os, socket\ntype(fl).__name__, callable(getattr(fl, 'track')), 'track' in dir(fl)"
+    code = "import inspect, os, socket\ntype(fl).__name__, callable(getattr(fl, 'channel')), 'channel' in dir(fl)"
     result = server.run(code, _ctx(kernel=kernel))
     assert result.result == "('FL', True, True)", result
 
@@ -300,7 +300,7 @@ def test_run_namespace_can_actually_write_notes(kernel, fake_session):
     crosses the kernel wire and lands in the server's session store.
     """
     out = server.run(
-        "notes = [Note(key='C4', start=0.0, length=1.0)]\nfl.track('Bass').write(notes, mode='replace').total",
+        "notes = [Note(key='C4', start=0.0, length=1.0)]\nfl.pattern().track('Bass').write(notes, mode='replace').total",
         _ctx(kernel=kernel),
     )
 

@@ -416,7 +416,7 @@ def test_a_sampler_channel_is_not_a_plugin(call):
         call(session)
     assert raised.value.category == "invalid_argument"
     assert raised.value.message == "808 Kick is a sampler channel, not a plugin, so it has no presets."
-    assert "load_sample" in raised.value.fix
+    assert "Channel.load" in raised.value.fix
 
 
 # -- the sound library ------------------------------------------------------------------
@@ -518,13 +518,13 @@ def live(tmp_path, monkeypatch):
 def test_sdk_calls_name_channels_like_fl_track(live):
     fl, control = live
 
-    assert fl.route("FLEX", 3) == ChannelRoute(channel=1, mixer_track=3)
-    assert fl.presets("FLEX Bass") == FLEX_PRESETS
-    assert fl.set_preset(1, "Pure Feather").name == "Pure Feather"
-    assert fl.send(3, 0, level=0.6) == MixerSend(source=3, target=0, on=True, level=0.6)
-    assert fl.set_levels(3, pan=0.4) == MixerLevels(mixer_track=3, volume=0.8, pan=0.4)
+    assert fl.channel("FLEX").route(3) == ChannelRoute(channel=1, mixer_track=3)
+    assert fl.channel("FLEX Bass").presets() == FLEX_PRESETS
+    assert fl.channel(1).set_preset("Pure Feather").name == "Pure Feather"
+    assert fl.mixer[3].send(0, level=0.6) == MixerSend(source=3, target=0, on=True, level=0.6)
+    assert fl.mixer[3].set_levels(pan=0.4) == MixerLevels(mixer_track=3, volume=0.8, pan=0.4)
     with pytest.raises(sdk.ChannelNotFound):
-        fl.route("Lead", 3)
+        fl.channel("Lead").route(3)
 
 
 def test_a_channel_goes_by_the_preset_name_fl_gave_it_at_once(live):
@@ -532,41 +532,42 @@ def test_a_channel_goes_by_the_preset_name_fl_gave_it_at_once(live):
     old name; the next call naming the channel finds it by the name FL reported."""
     fl, _ = live
 
-    assert fl.set_preset("FLEX Bass", "Pure Feather").name == "Pure Feather"
-    assert fl.route("Pure Feather", 3) == ChannelRoute(channel=1, mixer_track=3)
-    assert fl.presets("Pure Feather") == FLEX_PRESETS
+    assert fl.channel("FLEX Bass").set_preset("Pure Feather").name == "Pure Feather"
+    assert fl.channel("Pure Feather").route(3) == ChannelRoute(channel=1, mixer_track=3)
+    assert fl.channel("Pure Feather").presets() == FLEX_PRESETS
     with pytest.raises(sdk.ChannelNotFound, match="1: Pure Feather"):
-        fl.presets("FLEX Bass")
+        fl.channel("FLEX Bass").presets()
 
 
 @pytest.mark.parametrize(
     "call",
     [
-        lambda fl: fl.route("FLEX", -1),
-        lambda fl: fl.route("FLEX", 2.0),
-        lambda fl: fl.send(2, 2),
-        lambda fl: fl.send(2, 5, level=1.5),
-        lambda fl: fl.send(2, 5, on="yes"),
-        lambda fl: fl.send(2, 5, level=0.4, on=False),
-        lambda fl: fl.set_levels(2),
-        lambda fl: fl.set_levels(2, volume=1.5),
-        lambda fl: fl.set_levels(2, pan=-2.0),
-        lambda fl: fl.set_levels("FLEX", volume=0.5),
-        lambda fl: fl.set_preset("FLEX", -1),
-        lambda fl: fl.set_preset("FLEX", ""),
-        lambda fl: fl.sounds(limit=0),
-        lambda fl: fl.sounds(limit=201),
-        lambda fl: fl.sounds(kind="loop"),
-        lambda fl: fl.sounds(like=3),
-        lambda fl: fl.audition("Plugin presets/Generators/FLEX/Bass/Pure Feather.fst", notes=[{"key": 999}]),
+        lambda fl, flex: flex.route(-1),
+        lambda fl, flex: flex.route(2.0),
+        lambda fl, flex: fl.mixer[2].send(2),
+        lambda fl, flex: fl.mixer[2].send(5, level=1.5),
+        lambda fl, flex: fl.mixer[2].send(5, on="yes"),
+        lambda fl, flex: fl.mixer[2].send(5, level=0.4, on=False),
+        lambda fl, flex: fl.mixer[2].set_levels(),
+        lambda fl, flex: fl.mixer[2].set_levels(volume=1.5),
+        lambda fl, flex: fl.mixer[2].set_levels(pan=-2.0),
+        lambda fl, flex: fl.mixer["FLEX"].set_levels(volume=0.5),
+        lambda fl, flex: flex.set_preset(-1),
+        lambda fl, flex: flex.set_preset(""),
+        lambda fl, flex: fl.sounds(limit=0),
+        lambda fl, flex: fl.sounds(limit=201),
+        lambda fl, flex: fl.sounds(kind="loop"),
+        lambda fl, flex: fl.sounds(like=3),
+        lambda fl, flex: fl.audition("Plugin presets/Generators/FLEX/Bass/Pure Feather.fst", notes=[{"key": 999}]),
     ],
 )
 def test_sdk_refuses_bad_arguments_before_fl_is_asked(live, call):
     fl, control = live
+    flex = fl.channel("FLEX")
     before = len(control.calls)
 
     with pytest.raises(errors.ToolError) as raised:
-        call(fl)
+        call(fl, flex)
     assert raised.value.category == "invalid_argument"
     assert control.calls[before:] == []
 

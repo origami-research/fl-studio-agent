@@ -137,7 +137,7 @@ def new_pattern(session: FLSession, name: str, copy_of: int | None = None) -> Pa
 
 
 def rename_pattern(session: FLSession, number: int, name: str) -> PatternInfo:
-    return _rename(session, number, _check_name("fl.rename_pattern", name))
+    return _rename(session, number, _check_name("Pattern.rename", name))
 
 
 # -- recording jobs ---------------------------------------------------------------
@@ -320,7 +320,7 @@ def automate(
     label: str,
     points: list[AutomationPoint],
     bar: int,
-    pattern: int | None,
+    pattern: int,
 ) -> AutomationTake:
     """Record ``points`` (beats from ``bar``, 0..1) into a pattern at ``bar`` and play them back.
 
@@ -333,17 +333,14 @@ def automate(
     budget.require(2 * seconds, f"Automating {label}", "automate fewer beats at a time")
     ppq = _live_int(session, "general.getRecPPQ")
     start = round(_bar_beats(bar) * ppq)
-    if pattern is None:
-        number = new_pattern(session, label).number
-    else:
-        number = pattern
-        first = session.first_clip_beat(number)
-        if first is not None and first != _bar_beats(bar):
-            raise errors.ToolError(
-                "invalid_argument",
-                f"Pattern {number} starts at bar {_bar_of(first)}, not bar {bar}.",
-                "Automate it where its first clip starts, or leave out pattern to record into a new one.",
-            )
+    number = pattern
+    first = session.first_clip_beat(number)
+    if first is not None and first != _bar_beats(bar):
+        raise errors.ToolError(
+            "invalid_argument",
+            f"Pattern {number} starts at bar {_bar_of(first)}, not bar {bar}.",
+            "Automate it where its first clip starts, or record into a new pattern from fl.new_pattern(name).",
+        )
     spec = {
         "mode": "record", "pattern": number, "start": start, "length": round(beats * ppq), "seconds": seconds,
         "target": target, "points": [[round(p.position * ppq), p.value] for p in points],
@@ -390,7 +387,7 @@ def automation_target(
     param: int | str,
 ) -> tuple[ControlTarget, str]:
     """The controller's description of a control and a label for it, checked against FL."""
-    call = "fl.automate"
+    call = "Pattern.automate"
     if (channel is None) == (mixer_track is None):
         raise errors.invalid_argument(call, "pass exactly one of channel and mixer_track")
     if channel is not None:

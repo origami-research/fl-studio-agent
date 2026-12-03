@@ -66,7 +66,7 @@ Net tracked-tree delta: roughly -2,700 to -2,900 LOC.
 | Browser / plugin-database enumeration | `ilmcp.getBrowserNames` | refuted: `ilmcp` is isolated (section 4) |
 | Playlist track metadata (name/colour) | `playlist.*` | trivial |
 | Playlist/arrangement CLIP placement | no call; FL's song-mode recording adds a clip (2026-11-09) | live, add only: `fl.place` |
-| Automation clips (create/edit envelopes) | no call; FL's recording writes pattern automation (2026-11-09) | live as pattern automation: `fl.automate`; clips NONE |
+| Automation clips (create/edit envelopes) | no call; FL's recording writes pattern automation (2026-11-09) | live as pattern automation: `Pattern.automate`; clips NONE |
 | Plugin internal state (e.g. wavetable editors) | none anywhere | HARD WALL (true of every approach) |
 | Offline render | CLI render on saved copies | designed, unbuilt (M4) |
 | Headless operation | FL requires GUI + license | out of scope by design |

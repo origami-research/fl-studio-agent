@@ -245,7 +245,7 @@ class FLSession:
         self._transport_lock = threading.Lock()
         self._write_state_lock = threading.Lock()
         self._write_action: str | None = None
-        # Clips FL added to the playlist this session (fl.place, fl.automate): FL has no
+        # Clips FL added to the playlist this session (Pattern.place, Pattern.automate): FL has no
         # clip getter, so the playlist reads the song FL opened plus these.
         self._placed: list[PlacedClip] = []
         self._audio_stream_stop = threading.Event()
@@ -512,17 +512,17 @@ class FLSession:
 
     def effect(self, mixer_track: int, slot: int) -> MixerEffect:
         """The effect in one mixer slot, as FL has it now (routing.effect)."""
-        return routing.effect(self, "fl.effect", mixer_track, slot)
+        return routing.effect(self, "MixerTrack.effect", mixer_track, slot)
 
     def effect_params(
         self, mixer_track: int, slot: int, *, query: str | None = None, limit: int = controls.PLUGIN_PARAMS_DEFAULT_LIMIT
     ) -> list[PluginParam]:
-        routing.require_effect(self, "fl.effect", mixer_track, slot)
+        routing.require_effect(self, "MixerTrack.effect", mixer_track, slot)
         return controls.plugin_params(self, mixer_track, slot=slot, query=query, limit=limit)
 
     def set_effect_param(self, mixer_track: int, slot: int, param: int | str, value: float | str) -> PluginParam:
         with self._write_guard("set_effect_param"):
-            routing.require_effect(self, "fl.effect", mixer_track, slot)
+            routing.require_effect(self, "MixerTrack.effect", mixer_track, slot)
             return controls.set_plugin_param(self, mixer_track, param, value, slot=slot)
 
     # -- routing, presets and stock sounds --------------------------------------
@@ -544,40 +544,44 @@ class FLSession:
             source = None if copy_of is None else arrangement.resolve_pattern(self, "fl.new_pattern", copy_of)
             return arrangement.new_pattern(self, name, source)
 
+    def pattern_number(self, pattern: str) -> int:
+        """The number of the pattern named ``pattern`` (exact name or a unique part), as FL names it now."""
+        return arrangement.resolve_pattern(self, "fl.pattern", pattern)
+
     def clear_pattern(self, pattern: int | str) -> list[WriteResult]:
         """Clear the notes of every track that has notes in ``pattern``, one track at a time.
         Never FL's patterns.clearPattern: it opens a modal confirm and FL stops answering
         until someone closes it (live, FL 2026, 2026-12-03)."""
-        number = arrangement.resolve_pattern(self, "fl.clear_pattern", pattern)
+        number = arrangement.resolve_pattern(self, "Pattern.clear", pattern)
         holding = sorted(channel for (at, channel), notes in self.all_notes().items() if at == number and notes)
         return [self.clear_notes(Target(pattern=number, channel=channel)) for channel in holding]
 
     def rename_pattern(self, pattern: int | str, name: str) -> PatternInfo:
         with self._write_guard("rename_pattern"):
             return arrangement.rename_pattern(
-                self, arrangement.resolve_pattern(self, "fl.rename_pattern", pattern), name
+                self, arrangement.resolve_pattern(self, "Pattern.rename", pattern), name
             )
 
     def place(self, pattern: int | str, bars: list[int]) -> list[PlacedClip]:
         with self._write_guard("place"):
-            number = arrangement.resolve_pattern(self, "fl.place", pattern)
+            number = arrangement.resolve_pattern(self, "Pattern.place", pattern)
             return arrangement.place(self, number, bars)
 
     def automate(
         self,
         points: list[AutomationPoint],
         bar: int,
+        pattern: int | str,
         param: int | str,
         channel: int | None = None,
         mixer_track: int | None = None,
         slot: int | None = None,
-        pattern: int | str | None = None,
     ) -> AutomationTake:
         with self._write_guard("automate"):
             target, label = arrangement.automation_target(
                 self, channel=channel, mixer_track=mixer_track, slot=slot, param=param
             )
-            number = None if pattern is None else arrangement.resolve_pattern(self, "fl.automate", pattern)
+            number = arrangement.resolve_pattern(self, "Pattern.automate", pattern)
             return arrangement.automate(self, target, label, points, bar, number)
 
     def first_clip_beat(self, pattern: int) -> float | None:
@@ -806,7 +810,7 @@ class FLSession:
             raise errors.ToolError(
                 "invalid_argument",
                 "The song's layout cannot be read in this session.",
-                'Read a track\'s notes with run: fl.track("Bass").notes().',
+                'Read a track\'s notes with run: fl.pattern().track("Bass").notes().',
             )
         return self.project
 

@@ -35,8 +35,8 @@ import json
 from fl_mcp import theory
 
 made = fl.new_pattern("Clear me")
-fl.track(0, pattern=made.number).write(theory.drums("x...x...x...x...", key="C1"), mode="replace")
-fl.place(made, 5)
+fl.pattern(made.number).track(0).write(theory.drums("x...x...x...x...", key="C1"), mode="replace")
+fl.pattern(made).place(5)
 before = fl.render("before.wav", bars=1, start_bar=5)
 cleared = fl.pattern(made).clear()
 after = fl.render("after.wav", bars=1, start_bar=5)

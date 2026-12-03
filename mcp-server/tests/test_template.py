@@ -68,7 +68,7 @@ def test_every_palette_channel_says_what_it_is_for():
     assert names == PALETTE
     assert set(guide.about) == set(PALETTE)
     assert "sampler" in guide.about["Kick"] and "MIDI 60 sounds C4 on Piano" in guide.notes
-    # How a sampler pitches its sample is help(fl.load_sample)'s fact (model text standard R2).
+    # How a sampler pitches its sample is help(Channel.load)'s fact (model text standard R2).
     assert "own pitch" not in guide.notes
     assert "MIDI 36-96" in guide.about["Bass"] and "MIDI 24-72" in guide.about["Sax"]
     assert "fl.audition" in guide.about[preview.AUDITION_CHANNEL]
@@ -77,7 +77,7 @@ def test_every_palette_channel_says_what_it_is_for():
 
 # The audit of 0.1.14: the notes prescribed a genre ("the drift phonk lead", "for house and
 # electronic music"), a song structure ("the whole song lives in Pattern 1", which fl.new_pattern
-# and fl.place contradict) and a workflow ("choose each part by how it sounds with fl.sounds").
+# and Pattern.place contradict) and a workflow ("choose each part by how it sounds with fl.sounds").
 # Model-facing text states facts only (owner, 2026-11-16).
 NOT_FACTS = re.compile(
     r"\b(?:phonk|house|trap|jazz|funk|lo-?fi|soul|pop|rock|cinematic|epic|electronic|hooks?|comping|"

@@ -82,7 +82,8 @@ def _library_file(sound: str, kind: LoadKind) -> tuple[Path, Role, str | None]:
             return path, "sample", None
         role, plugin = stock_sounds.preset_role(sound)
     except ValueError as exc:
-        raise errors.invalid_argument(f"fl.load_{kind}", str(exc)) from None
+        taken = f"taken as a {kind} (a path under 'Plugin presets/' is a preset, any other a sample)"
+        raise errors.invalid_argument("Channel.load", f"{taken}: {exc}") from None
     return path, role, plugin
 
 
@@ -178,9 +179,9 @@ def _ready(session: FLSession, channel: int, role: Role) -> tuple[int, list[str 
         name, instrument, sampler = _instrument(session, channel)
         if not sampler:
             raise errors.invalid_argument(
-                "fl.load_sample",
+                "Channel.load",
                 f"channel {channel} ({name}) plays {instrument or 'no instrument'}, not samples; load a sample "
-                f"into a sampler channel, or change this channel's instrument with fl.load_preset",
+                f"into a sampler channel, or change this channel's instrument with Channel.load",
             )
         return None
     if role == "effect":
@@ -188,7 +189,7 @@ def _ready(session: FLSession, channel: int, role: Role) -> tuple[int, list[str 
         slots = _effects(session, track)
         if None not in slots:
             raise errors.invalid_argument(
-                "fl.load_preset", f"mixer track {track}, which channel {channel} plays through, has no free effect slot"
+                "Channel.load", f"mixer track {track}, which channel {channel} plays through, has no free effect slot"
             )
         return track, slots
     return None
@@ -249,11 +250,11 @@ def _imported_sample(name: str, audio: bytes) -> Path:
     in a folder of its own so the file keeps the model's name."""
     stem = PurePosixPath(name).stem
     if not _SAMPLE_NAME.fullmatch(name) or stem.rstrip(" .") != stem or not stem or stem.upper() in _WINDOWS_DEVICES:
-        raise errors.invalid_argument("fl.load_sample", f"{name!r} is not a file name FL can name a channel after")
+        raise errors.invalid_argument("Channel.load", f"{name!r} is not a file name FL can name a channel after")
     try:
         samples, rate = decode_audio(audio)
     except ValueError as exc:
-        raise errors.invalid_argument("fl.load_sample", f"{name}: {exc}") from None
+        raise errors.invalid_argument("Channel.load", f"{name}: {exc}") from None
     folder = app_data_root() / "samples" / hashlib.sha256(audio).hexdigest()[:24]
     path = folder / f"{stem}.wav"
     if not path.is_file():

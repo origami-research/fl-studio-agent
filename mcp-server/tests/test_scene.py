@@ -203,7 +203,7 @@ def test_a_channels_own_clips_are_playlist_clips_not_audio():
 
 
 def test_a_clip_this_session_placed_reads_plainly_though_fl_did_not_report_its_track():
-    """fl.place records track None when FL reported none; the line must not read "on 0 tracks"."""
+    """Pattern.place records track None when FL reported none; the line must not read "on 0 tracks"."""
     out = digest(clips=[PlaylistClip(track=None, start=0.0, length=16.0, pattern=1, arrangement=None)])
 
     assert out.playlist == {
@@ -273,7 +273,7 @@ def test_the_scene_and_fl_mixer_print_a_mixer_track_the_same_way():
         sends=[MixerSend(source=14, target=113, on=True, level=0.8), MixerSend(source=14, target=120, on=True, level=0.8)],
     )
     line = "14 'Lead', vol 0.8, solo; effects 0:Fruity Delay 3; sends 113:0.8, 120:0.8"
-    printed = repr(sdk.MixerTracks([track]))
+    printed = "  " + sdk.MixerTrack._bound(None, track)._text()
     assert f"  {line}" in printed and f"  {line}" in str(digest(mixer=[track]))
     assert printed.isascii()
 
@@ -328,7 +328,7 @@ def test_the_scene_raises_when_fl_stops_answering_partway():
 
 
 def test_channels_and_tempo_are_never_read_from_the_saved_song():
-    """fl.channels, fl.tempo and the names fl.track resolves are FL's answer or an error."""
+    """fl.channels, fl.tempo and the names fl.channel resolves are FL's answer or an error."""
     session, _ = make_session(project=FIVE_CHANNEL_PROJECT)
 
     for read in (session.snapshot, session.channel_names, session.tempo, session.live_channels):
@@ -403,8 +403,8 @@ def test_the_whole_project_prints_well_under_runs_output_cap(tmp_path):
         fl.new_pattern(f"Section {number}")
     for number in range(1, 17):
         for channel in fl.channels:
-            fl.track(channel.index, pattern=number).write(part(channel.index, number), mode="replace")
-        fl.place(number, [1 + 2 * (number - 1) + 32 * k for k in range(6)])
+            fl.pattern(number).track(channel.index).write(part(channel.index, number), mode="replace")
+        fl.pattern(number).place([1 + 2 * (number - 1) + 32 * k for k in range(6)])
     busy, busy_four = str(fl.scene()), four(fl)
 
     assert "project notes: FLMCP agent project" in start and "no notes yet" in start

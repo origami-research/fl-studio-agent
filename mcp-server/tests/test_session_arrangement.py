@@ -270,10 +270,10 @@ def test_placing_refuses_while_fl_would_ask_what_to_record(monkeypatch):
 SWEEP = [AutomationPoint(position=0, value=0.1), AutomationPoint(position=16, value=0.9)]
 
 
-def test_automation_records_into_a_new_pattern_named_after_the_control(song):
+def test_automation_records_into_the_pattern_it_is_given(song):
     fake, session, _ = song
 
-    take = session.automate(SWEEP, bar=13, param="cutoff", channel=2)
+    take = session.automate(SWEEP, bar=13, pattern=session.new_pattern("Lead Filter cutoff").number, param="cutoff", channel=2)
 
     (job,) = records(fake)
     assert job["target"] == {"kind": "channel", "channel": 2, "param": 1}
@@ -288,19 +288,20 @@ def test_automation_fl_plays_back_away_from_the_line_raises(song):
     fake.playback_offset = 0.1
 
     with pytest.raises(WriteRejected, match=r"up to 0\.10 away"):
-        session.automate(SWEEP, bar=13, param="volume", channel=1)
+        session.automate(SWEEP, bar=13, pattern=session.new_pattern("Take").number, param="volume", channel=1)
 
 
-def test_automation_that_would_not_fit_in_the_run_is_refused_before_a_pattern_is_made(song):
+def test_automation_that_would_not_fit_in_the_run_is_refused_before_anything_is_recorded(song):
     """#333: it plays twice in real time, so 16 beats at 120 BPM hold FL for 16 s."""
     fake, session, _ = song
 
+    number = session.new_pattern("Take").number
     with budget.serving(budget.RunBudget.starting_now(10.0)), pytest.raises(errors.ToolError) as refused:
-        session.automate(SWEEP, bar=13, param="cutoff", channel=2)
+        session.automate(SWEEP, bar=13, pattern=number, param="cutoff", channel=2)
 
     assert refused.value.category == "run_budget_exceeded"
     assert "takes about 16 s" in refused.value.message
-    assert fake.jobs == [] and fake.names == {1: "Pattern 1"}
+    assert fake.jobs == []
 
 
 PUMP = [
@@ -316,7 +317,7 @@ def test_a_dip_on_each_kick_passes_within_one_recording_step(song):
     fake.playback_lag = 4  # ticks, about one OnIdle tick at 120 BPM
     fake.gaps = [4] * 64
 
-    take = session.automate(PUMP, bar=1, param="volume", mixer_track=3)
+    take = session.automate(PUMP, bar=1, pattern=session.new_pattern("Take").number, param="volume", mixer_track=3)
 
     assert take.max_error < 0.01  # the points reach FL in whole ticks
 
@@ -326,7 +327,7 @@ def test_a_dip_played_back_later_than_the_recording_step_raises(song):
     fake.gaps, fake.playback_lag = [4] * 64, 12
 
     with pytest.raises(WriteRejected, match="away from the values asked for"):
-        session.automate(PUMP, bar=1, param="volume", mixer_track=3)
+        session.automate(PUMP, bar=1, pattern=session.new_pattern("Take").number, param="volume", mixer_track=3)
 
 
 def test_spans_shorter_than_a_step_use_the_step_that_ended_after_them(song):
@@ -336,7 +337,7 @@ def test_spans_shorter_than_a_step_use_the_step_that_ended_after_them(song):
     fake.playback_lag = 4
     fake.gaps = [4 if i % 3 == 2 else 0 for i in range(64)]
 
-    take = session.automate(PUMP, bar=1, param="volume", mixer_track=3)
+    take = session.automate(PUMP, bar=1, pattern=session.new_pattern("Take").number, param="volume", mixer_track=3)
 
     assert take.max_error < 0.01
 
@@ -351,7 +352,7 @@ def test_one_slow_tick_widens_the_check_only_where_it_happened(song):
     fake.flat = 0.8
 
     with pytest.raises(WriteRejected, match="away from the values asked for"):
-        session.automate(PUMP, bar=1, param="volume", mixer_track=3)
+        session.automate(PUMP, bar=1, pattern=session.new_pattern("Take").number, param="volume", mixer_track=3)
 
 
 def test_an_effect_parameter_is_found_on_its_mixer_slot(song):
@@ -360,7 +361,7 @@ def test_an_effect_parameter_is_found_on_its_mixer_slot(song):
     control.handlers["plugins.getParamCount"] = lambda args: 3
     control.handlers["plugins.getParamName"] = lambda args: filter_params[args[0]]
 
-    take = session.automate(SWEEP, bar=1, param="cutoff", mixer_track=3, slot=0)
+    take = session.automate(SWEEP, bar=1, pattern=session.new_pattern("Take").number, param="cutoff", mixer_track=3, slot=0)
 
     assert records(fake)[0]["target"] == {"kind": "effect", "track": 3, "slot": 0, "param": 1}
     assert take.target == "Fruity Filter Cutoff freq on mixer track 3"
@@ -370,19 +371,28 @@ def test_automation_needs_exactly_one_control_owner(song):
     _, session, _ = song
 
     with pytest.raises(errors.ToolError, match="exactly one of channel and mixer_track"):
-        session.automate(SWEEP, bar=1, param="volume")
+        session.automate(SWEEP, bar=1, pattern=session.new_pattern("Take").number, param="volume")
     with pytest.raises(errors.ToolError, match='"volume" or "pan"'):
-        session.automate(SWEEP, bar=1, param="cutoff", mixer_track=3)
+        session.automate(SWEEP, bar=1, pattern=session.new_pattern("Take").number, param="cutoff", mixer_track=3)
 
 
 def test_automating_a_pattern_again_must_start_where_its_clip_does(song):
     fake, session, _ = song
-    first = session.automate(SWEEP, bar=13, param="volume", channel=1)
+    first = session.automate(SWEEP, bar=13, pattern=session.new_pattern("Take").number, param="volume", channel=1)
 
     again = session.automate(SWEEP, bar=13, param="volume", channel=1, pattern=first.pattern.number)
     assert again.pattern.number == first.pattern.number
     with pytest.raises(errors.ToolError, match="starts at bar 13, not bar 17"):
         session.automate(SWEEP, bar=17, param="volume", channel=1, pattern=first.pattern.number)
+
+
+def test_a_new_pattern_automates_itself_and_again_over_the_same_bar(song):
+    fake, session, _ = song
+    fl = sdk.FL(session)
+    first = fl.new_pattern("Filter sweep").automate(SWEEP, bar=13, param="volume", channel="Bass")
+
+    again = fl.pattern(first.pattern.number).automate(SWEEP, bar=13, param="volume", channel="Bass")
+    assert again.pattern.number == first.pattern.number
 
 
 def test_the_action_sentences_say_what_fl_now_has(song):
@@ -391,7 +401,7 @@ def test_the_action_sentences_say_what_fl_now_has(song):
     log = ActionLog(track_name=session.track_name)
 
     log.called("place", {"pattern": "Chorus", "bars": [1, 9]}, session.place("Chorus", [1, 9]))
-    log.called("automate", {}, session.automate(SWEEP, bar=13, param="volume", channel=1))
+    log.called("automate", {}, session.automate(SWEEP, bar=13, pattern=session.new_pattern("Take").number, param="volume", channel=1))
 
     assert log.sentences() == [
         "Placed Chorus in the song at bars 1, 9",
@@ -415,7 +425,7 @@ def test_automation_points_are_checked_before_fl_records_anything(song, points, 
     fake, session, _ = song
 
     with pytest.raises(errors.ToolError, match=why):
-        sdk.FL(session).automate(points, bar=5, channel="Bass")
+        sdk.FL(session).pattern(1).automate(points, bar=5, channel="Bass")
     assert fake.jobs == []
 
 
@@ -424,9 +434,9 @@ def test_place_takes_one_bar_or_several(song):
     fake.names[2], fake.lengths[2] = "Chorus", 32
     fl = sdk.FL(session)
 
-    assert [c.bar for c in fl.place("Chorus", 25)] == [25]
+    assert [c.bar for c in fl.pattern("Chorus").place(25)] == [25]
     with pytest.raises(errors.ToolError, match="greater than or equal to 1"):
-        fl.place("Chorus", [0])
+        fl.pattern("Chorus").place([0])
 
 
 def test_stems_and_meters_hear_the_clips_placed_this_session(song, monkeypatch, tmp_path):

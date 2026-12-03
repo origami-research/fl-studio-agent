@@ -178,14 +178,14 @@ def test_write_then_read_on_a_trial_fl_is_definitive_and_plain(box):
         box,
         'print(fl.set_tempo(100.0))\n'
         'kick = theory.drums("x...x...x...x..." * 4)\n'
-        'print(fl.track("808 Kick").write(kick, mode="replace"))',
+        'print(fl.pattern().track("808 Kick").write(kick, mode="replace"))',
     )
     # Definitive: what was written, where, and the total - nothing to doubt.
     assert wrote.stdout == "100.0\nwrote=16 track='808 Kick' pattern=1 mode='replace' total=16\n"
     assert wrote.actions == ["Set tempo to 100 BPM", "Replaced the notes on 808 Kick (16 notes)"]
 
     # Step 4 ("That status is still unconfirmed"): an immediate read returns it.
-    assert run(box, 'print(len(fl.track("808 Kick").notes())); print(fl.tempo)').stdout == "16\n100.0\n"
+    assert run(box, 'print(len(fl.pattern().track("808 Kick").notes())); print(fl.tempo)').stdout == "16\n100.0\n"
     # Step 6 read the track's notes: the scene's notes are the same read.
     assert run(box, 'print(len(fl.scene("notes", channel=0, pattern=1).notes))').stdout == "16\n"
 
@@ -198,10 +198,10 @@ def test_write_then_read_on_a_trial_fl_is_definitive_and_plain(box):
     assert "'FLEX Bass': 0" in counts, "an empty channel reads as empty, not missing"
 
     # Run b5343990 step 9: a one-note test write, read straight back.
-    bass = run(box, 'b = fl.track("FLEX Bass")\nprint(b.write([Note(key="A2", start=0, length=1)], mode="replace"))\nb.notes()')
+    bass = run(box, 'b = fl.pattern().track("FLEX Bass")\nprint(b.write([Note(key="A2", start=0, length=1)], mode="replace"))\nb.notes()')
     assert bass.stdout == "wrote=1 track='FLEX Bass' pattern=1 mode='replace' total=1\n"
     assert bass.result == repr([Note(key=45, start=0, length=1)])
-    merged = run(box, 'fl.track("FLEX Bass").write([Note(key="E3", start=1, length=1)])')
+    merged = run(box, 'fl.pattern().track("FLEX Bass").write([Note(key="E3", start=1, length=1)])')
     assert merged.result == "WriteResult(wrote=1, track='FLEX Bass', pattern=1, mode='merge', total=2)"
     detail = run(box, 'print([n.midi for n in fl.scene("notes", channel=4).notes])')
     assert detail.stdout == "[45, 52]\n"
@@ -214,7 +214,7 @@ def test_write_then_read_on_a_trial_fl_is_definitive_and_plain(box):
     assert "kernel" not in saved.traceback and "sdk.py" not in saved.traceback, "engine frames are hidden"
 
     # A bad argument reads like Python: the model's line, then the reason - no engine frames or chains.
-    bad = call(box, server.run, code="fl.track(1.5)")
+    bad = call(box, server.run, code="fl.pattern().track(1.5)")
     assert bad.traceback.count("File ") == 1 and "ValidationError" not in bad.traceback.split("\n")[0]
     assert "During handling" not in bad.traceback and "direct cause" not in bad.traceback
 
@@ -225,7 +225,7 @@ def test_write_then_read_on_a_trial_fl_is_definitive_and_plain(box):
 
 def test_meters_prove_what_sounds_in_plain_words(box):
     """The cheap proof a model was missing: write, then read the meters, instead of a full render."""
-    run(box, 'fl.track("808 Kick").write(theory.drums("x...x...x...x..."), mode="replace")')
+    run(box, 'fl.pattern().track("808 Kick").write(theory.drums("x...x...x...x..."), mode="replace")')
     checked = run(
         box,
         "m = fl.meters()\nk, b = (next(c for c in m.channels if c.name == n) for n in ('808 Kick', 'FLEX Bass'))\n"
@@ -245,7 +245,7 @@ def test_a_refused_write_is_a_plain_error_and_reads_stay_true(box):
     box.ctx.request_context.lifespan_context["session"].transport.responses["add_notes"] = SpoolResponse(
         id=0, ok=False, op="add_notes", err="protocol mismatch: command is v2, bridge is v3"
     )
-    refused = call(box, server.run, code='fl.track("808 Kick").write([Note(key=36, start=0, length=1)])')
+    refused = call(box, server.run, code='fl.pattern().track("808 Kick").write([Note(key=36, start=0, length=1)])')
     assert refused.outcome == "error" and refused.actions == []
     assert "FL Studio refused the note edit, so nothing was written." in refused.traceback
     assert run(box, 'print(fl.scene("notes", channel=0).notes)').stdout == "[]\n"

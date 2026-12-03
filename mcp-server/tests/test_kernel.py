@@ -493,7 +493,7 @@ def test_a_kernel_claiming_confinement_must_pass_the_boundary_probe(session, wor
 
 def test_fl_calls_round_trip_to_the_server_session(host, session):
     code = (
-        "bass = fl.track('Bass')\n"
+        "bass = fl.pattern().track('Bass')\n"
         "receipt = bass.write([Note(key='C4', start=0.0, length=1.0), Note(key=64, start=1.0, length=0.5)])\n"
         "receipt.total, [n.key for n in bass.notes()], fl.set_tempo(128.0), fl.tempo"
     )
@@ -506,7 +506,7 @@ def test_session_errors_reach_the_cell_as_catchable_tool_errors(host, session):
     code = (
         "from fl_mcp.errors import ToolError\n"
         "try:\n"
-        "    fl.track('Kick').write([Note(key=36, start=0, length=1)])\n"
+        "    fl.pattern().track('Kick').write([Note(key=36, start=0, length=1)])\n"
         "except ToolError as exc:\n"
         "    caught = (exc.category, exc.message)\n"
         "caught"
@@ -521,7 +521,7 @@ def test_an_uncaught_tool_error_shows_its_fix_in_the_traceback(host, session):
     (rerun fl-mcp-install): the traceback printed only the message."""
     refusal = errors.controller_mismatch("0.2.8", "0.2.10")
     session.fail_next_write = refusal
-    result = host.run("fl.track('Kick').write([Note(key=36, start=0, length=1)])")
+    result = host.run("fl.pattern().track('Kick').write([Note(key=36, start=0, length=1)])")
     assert result.outcome == "error"
     assert result.traceback.endswith(f"ToolError: {refusal.message}\nFix: {refusal.fix}\n"), result.traceback
 
@@ -779,6 +779,6 @@ def test_a_kernel_without_an_fl_session_still_opens_the_guides(workspace):
         assert "sidechain" in listed.stdout and "listening" in listed.stdout
         one = kernel.run('fl.guide("sidechain")')
         assert one.outcome == "ok", one.traceback
-        assert "fl.automate" in one.stdout
+        assert "Pattern.automate" in one.stdout
     finally:
         kernel.close()

@@ -45,7 +45,7 @@ def _require_mixer_track(session: FLSession, call: str, track: int) -> None:
 
 
 def effect(session: FLSession, call: str, track: int, slot: int) -> MixerEffect:
-    """THE lookup of one mixer slot's effect (fl.effect, fl.automate on an effect): the
+    """THE lookup of one mixer slot's effect (MixerTrack.effect, Pattern.automate on an effect): the
     effect FL has there, or a refusal naming the empty slot. Three reads (the track count,
     whether the slot holds a plugin, and its name), never a scan of the mixer."""
     require_effect(session, call, track, slot)
@@ -67,7 +67,7 @@ def require_effect(session: FLSession, call: str, track: int, slot: int) -> None
 
 def route_channel(session: FLSession, channel: int, mixer_track: int) -> ChannelRoute:
     """Send a channel's sound to ``mixer_track`` and return the track FL now routes it to."""
-    _require_mixer_track(session, "fl.route", mixer_track)
+    _require_mixer_track(session, "Channel.route", mixer_track)
     _live_write(session, "channels.setTargetFxTrack", [channel, mixer_track])
     confirmed = _live_int(session, "channels.getTargetFxTrack", [channel])
     if confirmed != mixer_track:
@@ -84,7 +84,7 @@ def set_send(
     """Turn the send from ``source`` to ``target`` on or off, optionally at
     ``level`` (normalized 0..1), and return FL's readback of that send."""
     for track in (source, target):
-        _require_mixer_track(session, "fl.send", track)
+        _require_mixer_track(session, "MixerTrack.send", track)
     _live_write(session, "mixer.setRouteTo", [source, target, on])
     _live_write(session, "mixer.afterRoutingChanged", [])
     if level is not None:
@@ -126,7 +126,7 @@ def set_mixer_levels(
 ) -> MixerLevels:
     """Set mixer track ``track``'s fader (``volume`` 0..1, 0.8 is 0 dB) and/or ``pan``
     (-1..1), and return FL's readback of both."""
-    _require_mixer_track(session, "fl.set_levels", track)
+    _require_mixer_track(session, "MixerChannel.set_levels", track)
     landed: list[str] = []
     for name, op, value in (("volume", "mixer.setTrackVolume", volume), ("pan", "mixer.setTrackPan", pan)):
         if value is None:

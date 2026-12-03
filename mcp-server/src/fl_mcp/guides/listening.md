@@ -25,8 +25,8 @@ Silence where a part should be playing means it is muted, has no notes there, or
 import numpy as np, pyloudnorm, scipy.signal, matplotlib.pyplot as plt
 
 # a few bars to listen to; in a session, the song you wrote
-fl.track("Kick").write(theory.drums("x...x...x...x..." * 4), mode="replace")
-fl.track("Bass").write([Note(45, b * 4, 3.5, 0.8) for b in range(4)], mode="replace")
+fl.pattern().track("Kick").write(theory.drums("x...x...x...x..." * 4), mode="replace")
+fl.pattern().track("Bass").write([Note(45, b * 4, 3.5, 0.8) for b in range(4)], mode="replace")
 wav = fl.render("mix.wav", bars=4)
 x, sr = fl.read_wav(wav)
 loudness = pyloudnorm.Meter(sr).integrated_loudness(x)

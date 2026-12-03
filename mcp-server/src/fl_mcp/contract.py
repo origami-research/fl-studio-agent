@@ -154,7 +154,7 @@ class SceneSummary(BaseModel):
     notes span, what the project's notes say it is for) and per mixer track in use
     (volume, effects, sends), then the automation. It is an object, not a string: read a
     part by its field (scene.channels, scene.mixer) rather than slicing printed text. An
-    object's detail is its own read: fl.track(channel).notes(), fl.playlist, fl.mixer."""
+    object's detail is its own read: fl.pattern(p).track(channel).notes(), fl.playlist, fl.mixer."""
 
     tempo: float
     key: str | None

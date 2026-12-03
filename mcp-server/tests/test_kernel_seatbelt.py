@@ -196,7 +196,7 @@ def test_fl_calls_reach_the_server_over_the_pipes_while_loopback_is_denied(host,
     """The Bridge path is the server's: a confined cell's fl calls still work end to end."""
     with _listener() as port:
         code = (
-            "bass = fl.track('Bass')\n"
+            "bass = fl.pattern().track('Bass')\n"
             "receipt = bass.write([Note(key='C4', start=0.0, length=1.0)])\n"
             "wav = fl.render('mix.wav')\n"
             "receipt.total, fl.set_tempo(128.0), fl.tempo, wav.read_bytes()[:4]"

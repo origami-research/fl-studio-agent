@@ -1,4 +1,4 @@
-"""fl.set_levels(mixer_track) against real FL: the fader and pan a render hears.
+"""fl.mixer[mixer_track].set_levels() against real FL: the fader and pan a render hears.
 
 Run deliberately with ``FL_E2E=1`` (see RUNBOOK_E2E.md). This starts FL through the
 dev-session owner, which also tears it down; it refuses to overlap another FL session.
@@ -40,19 +40,19 @@ from fl_mcp import theory
 
 kick = fl.channels[0]
 assert kick.mixer_track is not None, "FL reported no mixer track for the kick"
-fl.track(kick.index).write(theory.drums("x...x...x...x...", key="C1"), mode="replace")
+fl.pattern().track(kick.index).write(theory.drums("x...x...x...x...", key="C1"), mode="replace")
 
 def rms(name):
     audio, _ = fl.read_wav(fl.render(name, bars=1, solo=[kick.index]))
     return [float(np.sqrt(np.mean(audio[:, side] ** 2))) for side in (0, 1)]
 
-unity = fl.set_levels(kick.mixer_track, volume=0.8, pan=0.0)
+unity = fl.mixer[kick.mixer_track].set_levels(volume=0.8, pan=0.0)
 before = rms("unity.wav")
-moved = fl.set_levels(kick.mixer_track, volume=0.4, pan=-1.0)
+moved = fl.mixer[kick.mixer_track].set_levels(volume=0.4, pan=-1.0)
 after = rms("moved.wav")
-fl.set_levels(kick.mixer_track, pan=1.0)
+fl.mixer[kick.mixer_track].set_levels(pan=1.0)
 mirrored = rms("mirrored.wav")
-fl.set_levels(kick.mixer_track, pan=-1.0)
+fl.mixer[kick.mixer_track].set_levels(pan=-1.0)
 shown = next(t for t in fl.mixer if t.index == kick.mixer_track)
 print("RESULT=" + json.dumps({
     "unity": unity.model_dump(), "moved": moved.model_dump(),

@@ -18,8 +18,8 @@ The format, which ``parse`` enforces and CI checks for every guide:
   is context, not instructions: musical choices (genre recipes, song structure,
   lengths, loudness targets, workflow steps) are the brief's and the model's, so a
   guide does not make them (owner, 2026-11-15; docs/model-text-standard.md R7). It
-  names SDK methods (``fl.automate``) without restating their arguments or limits:
-  ``help(fl.automate)`` owns those. It points to another guide instead of copying it.
+  names SDK methods (``Pattern.automate``) without restating their arguments or limits:
+  ``help(fl.new_pattern("name").automate)`` owns those. It points to another guide instead of copying it.
   Its prose holds for any project, so it names no channel or mixer track of the
   engine's starting project (that project's notes describe them; the example may use
   them, since CI runs it there).

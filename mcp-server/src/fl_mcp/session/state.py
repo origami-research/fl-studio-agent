@@ -42,7 +42,7 @@ PYSCRIPT_NAME = "MCP Write Notes.pyscript"
 
 
 def channel_names(session: FLSession) -> list[Channel]:
-    """The channels names resolve against (``fl.track`` and every SDK method that
+    """The channels names resolve against (``fl.channel`` and every SDK method that
     takes a channel) and the labels results use: the snapshot's, live from FL. FL
     renames channels itself (loading a sample or a preset, stepping a preset, a
     person renaming one), and the saved song keeps the names it was saved with, so

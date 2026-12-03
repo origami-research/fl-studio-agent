@@ -81,7 +81,7 @@ It stays well under the client's limit because a run can still take a while past
   The server sends the interrupt only while no call is being served, so it lands between calls.
 - Once the budget is spent, the server refuses every further `fl` call with `run_budget_exceeded`, so FL does nothing more for the cell, including for a call the cell sent just as the interrupt went out.
 - A call that plays in real time knows how long it will play before it starts.
-  When that is more than the run has left, it is refused with `run_budget_exceeded` before FL changes anything: a render or a set of stems (per play: the span, its tail and a second to settle), `fl.automate` (it plays twice), and `fl.meters`.
+  When that is more than the run has left, it is refused with `run_budget_exceeded` before FL changes anything: a render or a set of stems (per play: the span, its tail and a second to settle), `Pattern.automate` (it plays twice), and `fl.meters`.
   The error says how long the call takes, how much time is left, and how to split the work: start the next run with it, or play fewer bars.
 - The interrupted result keeps the kernel and its variables, and `actions` lists what FL did before the budget ran out.
 - A run whose budget runs out before its cell can start, because it waited for another call or for the kernel to start, fails with `run_budget_exceeded`, and none of its code runs.
@@ -125,7 +125,7 @@ The server, not the kernel, writes there, and the kernel cannot write there, so 
 `fl.read_wav(path)` returns `(samples: numpy.ndarray, sample_rate: int)` and runs inside the kernel.
 `fl.render` returns the WAV's path with what played (`.span`), so model code marks bars itself; `bars=`/`start_bar=`, `solo=`/`mute=` and `stems=` choose what it records ([sdk-reference](sdk-reference.md)).
 
-A sample the code made (`fl.load_sample(ch, "chop.wav")`) reaches FL as the file's bytes over the wire, at most `wire.MAX_AUDIO_BYTES`, never as a path: the server does not open files in `work`.
+A sample the code made (`fl.channel(ch).load("chop.wav")`) reaches FL as the file's bytes over the wire, at most `wire.MAX_AUDIO_BYTES`, never as a path: the server does not open files in `work`.
 It decodes them and writes its own WAV under the engine's data folder (`samples/<content hash>/<name>.wav`), outside the kernel's reach, and FL loads that.
 
 FL's stock content is readable so the model can load a sample and listen to it before choosing it: `fl.sounds` searches the index on the server, and the kernel reads the file.
@@ -247,7 +247,7 @@ Windows has no such setting.
 - Writing outside `work` and listing `~` or `~/.ssh` raise `PermissionError`.
 - Reading another session's `work/secret.txt` raises `PermissionError`.
 - `socket.create_connection(...)` to a live local listener on `127.0.0.1`, `::1`, or the Mac's own network address raises `PermissionError`.
-- `fl.track(...).write(...)`, `fl.set_tempo(...)` and `fl.render(...)` work in the same kernel.
+- `fl.pattern().track(...).write(...)`, `fl.set_tempo(...)` and `fl.render(...)` work in the same kernel.
 - `%pip install six` then `import six` succeeds, and so does an HTTPS fetch (set `FLMCP_NETWORK_TESTS=1`).
 - A cell killed past its budget takes the processes it started with it.
 - A shell command from `run` (`subprocess`): `osascript -e 'tell application "Finder" to get version'`, `pbpaste` and `defaults read -g` print nothing.

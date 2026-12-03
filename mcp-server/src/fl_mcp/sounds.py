@@ -114,6 +114,12 @@ def is_library_path(path: str) -> bool:
     return bool(parts) and parts[0] in (PRESETS_DIR, *SAMPLE_TOPS)
 
 
+def is_preset_path(path: str) -> bool:
+    """Whether ``path`` is under the stock presets folder: loaded as a preset, any other as a sample."""
+    parts = PurePosixPath(path.replace("\\", "/")).parts
+    return bool(parts) and parts[0] == PRESETS_DIR
+
+
 @functools.lru_cache(maxsize=4)
 def listing(lib: Library) -> tuple[Sound, ...]:
     """Every stock preset and sample, and pack sample, read once per process, in folder order."""

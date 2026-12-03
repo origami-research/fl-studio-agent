@@ -3,7 +3,7 @@
 Hand-written copies of the SDK drifted: a harness prompt said fl could not add patterns
 long after fl.new_pattern shipped. And Claude Code cuts a tool description loaded upfront
 at 4,096 characters, so the 6,568-character description lost everything from
-fl.load_sample on. These tests keep the description whole, complete and true.
+Channel.load on. These tests keep the description whole, complete and true.
 """
 
 from __future__ import annotations
@@ -98,6 +98,7 @@ def test_every_public_sdk_member_is_in_the_index_once():
     }
     public = (
         _public(sdk.FL, "fl") | _public(sdk.Track, "Track") | _public(sdk.Pattern, "Pattern")
+        | _public(sdk.Channel, "Channel") | _public(sdk.MixerTrack, "MixerTrack")
         | _public(sdk.Effect, "Effect")
         | theory_functions | {"Note"}
     )

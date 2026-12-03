@@ -164,7 +164,7 @@ class StemsReceipt(BaseModel):
 
 
 class WriteResult(BaseModel):
-    """What one note write left in FL: the result of Track.write and Track.clear.
+    """What one note write left in FL: the result of Track.write and Pattern.clear.
 
     ``total`` is how many notes the track's pattern holds after the write, as
     confirmed: FL acknowledged the edit, and where FL can also save, the saved
@@ -300,7 +300,7 @@ class MixerSend(BaseModel):
 class ChannelPreset(BaseModel):
     """The preset a channel's plugin now has.
 
-    ``index`` is its place in ``fl.presets(channel)``; ``name`` is the
+    ``index`` is its place in ``Channel.presets()``; ``name`` is the
     channel's name now, which FL sets to the preset's name.
     """
 

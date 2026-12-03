@@ -454,9 +454,9 @@ def test_the_sdk_takes_fl_sounds_results_or_their_paths(live):
     cowbell = Sound(kind="sample", name="808 Cowbell", path=COWBELL)
     sytrus = Sound(kind="preset", name="3o3ish 2", plugin="Sytrus", path=SYTRUS)
 
-    assert fl.load_sample("808 Clap", cowbell).name == "808 Cowbell"
-    assert fl.load_sample(2, KICK).name == "808 Kick #2"
-    assert fl.load_preset("FLEX", sytrus).plugin == "Sytrus"
+    assert fl.channel("808 Clap").load(cowbell).name == "808 Cowbell"
+    assert fl.channel(2).load(KICK).name == "808 Kick #2"
+    assert fl.channel("FLEX").load(sytrus).plugin == "Sytrus"
 
 
 def test_the_sdk_sends_a_file_the_model_wrote_as_its_bytes(live, data_root, tmp_path, monkeypatch):
@@ -465,8 +465,8 @@ def test_the_sdk_sends_a_file_the_model_wrote_as_its_bytes(live, data_root, tmp_
     monkeypatch.chdir(tmp_path)
     Path("chop.wav").write_bytes(wav_bytes())
 
-    assert fl.load_sample("808 Clap", "chop.wav").name == "chop"
-    assert fl.load_sample(2, Path("chop.wav")).name == "chop #2"
+    assert fl.channel("808 Clap").load("chop.wav").name == "chop"
+    assert fl.channel(2).load(Path("chop.wav")).name == "chop #2"
     assert all(Path(sent["path"]).is_relative_to(data_root) for sent in loads(spool))
 
 
@@ -478,7 +478,7 @@ def test_the_sdk_refuses_a_missing_or_oversized_file_before_fl_is_asked(live, tm
 
     for sample, words in (("nothing.wav", "not a sample in the library or a file you wrote"), ("big.wav", "is over")):
         with pytest.raises(errors.ToolError, match=words):
-            fl.load_sample(1, sample)
+            fl.channel(1).load(sample)
     assert not touched_fl(control, spool)
 
 
@@ -504,11 +504,11 @@ def test_a_name_fl_just_gave_a_channel_finds_it_at_once(live):
     fl, _, _ = live
     cowbell = Sound(kind="sample", name="808 Cowbell", path=COWBELL)
 
-    assert fl.load_sample("808 Clap", cowbell).name == "808 Cowbell"
-    assert fl.load_preset("808 Cowbell", SYTRUS).name == "3o3ish 2"
-    assert fl.track("3o3ish 2").channel == 1
+    assert fl.channel("808 Clap").load(cowbell).name == "808 Cowbell"
+    assert fl.channel("808 Cowbell").load(SYTRUS).name == "3o3ish 2"
+    assert fl.pattern().track("3o3ish 2").channel == 1
     with pytest.raises(sdk.ChannelNotFound, match="1: 3o3ish 2"):
-        fl.track("808 Clap")
+        fl.pattern().track("808 Clap")
 
 
 def test_the_result_names_a_renamed_channel_by_its_new_name_afterwards():
@@ -526,10 +526,8 @@ def test_the_result_names_a_renamed_channel_by_its_new_name_afterwards():
 @pytest.mark.parametrize(
     "call",
     [
-        lambda fl: fl.load_sample(1, Sound(kind="preset", name="3o3ish 2", plugin="Sytrus", path=SYTRUS)),
-        lambda fl: fl.load_preset(1, Sound(kind="sample", name="808 Kick", path=KICK)),
-        lambda fl: fl.load_sample(1, ""),
-        lambda fl: fl.load_sample(1, 5),
+        lambda fl: fl.channel(1).load(""),
+        lambda fl: fl.channel(1).load(5),
     ],
 )
 def test_the_sdk_refuses_a_sound_of_the_wrong_kind_before_fl_is_asked(live, call):
@@ -538,6 +536,20 @@ def test_the_sdk_refuses_a_sound_of_the_wrong_kind_before_fl_is_asked(live, call
     with pytest.raises(errors.ToolError) as raised:
         call(fl)
     assert raised.value.category == "invalid_argument"
+    assert not touched_fl(control, spool)
+
+
+@pytest.mark.parametrize(
+    ("path", "taken_as"),
+    [(KICK.replace("Packs", "Plugin presets"), "preset"), (SYTRUS.replace("Plugin presets", "Packs"), "sample")],
+)
+def test_a_path_the_sdk_cannot_find_says_what_it_was_taken_as(live, path, taken_as):
+    fl, control, spool = live
+
+    with pytest.raises(errors.ToolError) as raised:
+        fl.channel(1).load(path)
+    assert raised.value.category == "invalid_argument"
+    assert f"taken as a {taken_as}" in raised.value.message
     assert not touched_fl(control, spool)
 
 
@@ -572,12 +584,12 @@ def test_each_load_reads_as_one_sentence_from_fls_readback():
 
 
 def test_a_guessed_sample_name_is_refused_with_the_real_ones(live):
-    """Live 2026-11-13: fl.load_sample("Sampler 1", "909 Kick") said only "no file at"; a name
+    """Live 2026-11-13: fl.channel("Sampler 1").load("909 Kick") said only "no file at"; a name
     that is no file is looked up in the library, which names the closest real sounds."""
     fl, control, spool = live
 
     with pytest.raises(errors.ToolError, match=r"Did you mean 'Packs/Drums/Kicks/808 Kick\.wav'"):
-        fl.load_sample(1, "808 Kick")
+        fl.channel(1).load("808 Kick")
     assert not touched_fl(control, spool)
 
 

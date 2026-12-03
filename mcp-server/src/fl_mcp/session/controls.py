@@ -230,7 +230,7 @@ def playing_notes(
     if session.project is None or not session.project.is_file():
         return None
     notes = session.all_notes()
-    # The song FL opened, plus the clips fl.place and fl.automate added since.
+    # The song FL opened, plus the clips Pattern.place and Pattern.automate added since.
     clips = [clip for clip in session.playlist() if clip.start < end and clip.start + clip.length > start]
     patterns = {clip.pattern for clip in clips if clip.pattern is not None}
     audio_clips = {clip.channel for clip in clips if clip.channel is not None}

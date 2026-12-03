@@ -158,7 +158,7 @@ def test_read_wav_reads_wavpack_and_flac_samples(tmp_path, codec):
 
 
 def test_decode_audio_reads_what_a_model_writes_and_a_stock_sample_it_passes_on():
-    """fl.load_sample sends a file the model made as its bytes, and the engine decodes them
+    """Channel.load sends a file the model made as its bytes, and the engine decodes them
     before FL sees anything: a float WAV soundfile wrote, FLAC, and a stock sample's Ogg-in-WAV."""
     import io
 
@@ -178,7 +178,7 @@ def test_decode_audio_reads_what_a_model_writes_and_a_stock_sample_it_passes_on(
 def test_a_phone_or_browser_recording_reads_and_loads(tmp_path, suffix, codec):
     """A user attaches what their phone or browser records: M4A from iOS, WebM or Ogg Opus
     from a browser. read_wav read them through FFmpeg while decode_audio, what
-    fl.load_sample decodes, refused M4A and WebM (libsndfile reads neither), so the model
+    Channel.load decodes, refused M4A and WebM (libsndfile reads neither), so the model
     could measure the file and not sample it. Both now read all three alike."""
     import av
 

@@ -404,11 +404,11 @@ def test_a_cell_reports_its_writes_and_keeps_them_past_a_mid_cell_error(host, se
         host,
         "fl.set_tempo(122)\n"
         "kick = theory.drums('x...x...x...x...' * 4)\n"
-        "fl.track('Kick').write(kick, mode='replace')\n"
-        "fl.track('Bass').set_levels(volume=0.6)\n"
-        "fl.track('Bass').set_param('Cutoff', 0.68)\n"
-        "fl.track('Lead').notes()\n"  # a read: no action
-        "fl.track('Nope')\n"  # raises: the cell stops here
+        "fl.pattern().track('Kick').write(kick, mode='replace')\n"
+        "fl.channel('Bass').set_levels(volume=0.6)\n"
+        "fl.channel('Bass').set_param('Cutoff', 0.68)\n"
+        "fl.pattern().track('Lead').notes()\n"  # a read: no action
+        "fl.pattern().track('Nope')\n"  # raises: the cell stops here
         "fl.set_tempo(90)\n",
     )
     assert result.outcome == "error" and "No channel matching 'Nope'" in result.traceback
@@ -427,17 +427,17 @@ def test_a_refused_call_is_not_an_action(host, session):
     result = run(
         host,
         "try:\n"
-        "    fl.track('Kick').write([Note(key=36, start=0, length=1)])\n"
+        "    fl.pattern().track('Kick').write([Note(key=36, start=0, length=1)])\n"
         "except Exception as exc:\n"
         "    print('refused')\n"
-        "fl.track('Kick').write([Note(key=36, start=0, length=1)])\n",
+        "fl.pattern().track('Kick').write([Note(key=36, start=0, length=1)])\n",
     )
     assert result.outcome == "ok" and result.stdout == "refused\n"
     assert result.actions == ["Wrote 1 note to Kick"]
 
 
 def test_a_cell_with_only_reads_or_no_fl_calls_has_no_actions(host):
-    assert run(host, "fl.tempo, fl.channels, fl.track('Bass').params()").actions == []
+    assert run(host, "fl.tempo, fl.channels, fl.channel('Bass').params()").actions == []
     assert run(host, "1 + 1").actions == []
 
 
@@ -447,7 +447,7 @@ def test_actions_belong_to_the_cell_that_made_them(host):
 
 
 def test_a_lost_kernel_still_reports_what_fl_already_has(host):
-    result = run(host, "fl.track('Kick').write([Note(key=36, start=0, length=1)])\nimport os\nos._exit(3)")
+    result = run(host, "fl.pattern().track('Kick').write([Note(key=36, start=0, length=1)])\nimport os\nos._exit(3)")
     assert result.outcome == "kernel_lost"
     assert result.actions == ["Wrote 1 note to Kick"]
 
@@ -459,7 +459,7 @@ def test_an_interrupted_cell_still_reports_what_fl_already_has(session, tmp_path
         )
     )
     try:
-        result = run(kernel, "fl.set_tempo(100)\nfl.track('Kick').write([Note(36, 0, 1)])\nwhile True:\n    pass")
+        result = run(kernel, "fl.set_tempo(100)\nfl.pattern().track('Kick').write([Note(36, 0, 1)])\nwhile True:\n    pass")
     finally:
         kernel.close()
     assert result.outcome == "interrupted"

@@ -240,7 +240,7 @@ def summarize(
     mixer track in use, the playlist's extent and the automation, from what the session
     read. A channel or pattern with no notes is listed too, so empty reads as empty, not
     missing. The digest says where things are and what they hold; each object's own
-    read (fl.track(...).notes(), fl.playlist, fl.mixer) has the rest."""
+    read (fl.pattern(p).track(channel).notes(), fl.playlist, fl.mixer) has the rest."""
     by_channel: dict[int, list[SceneRow]] = {}
     by_pattern: dict[int, list[SceneRow]] = {}
     for row in rows:

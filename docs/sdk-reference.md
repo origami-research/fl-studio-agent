@@ -29,8 +29,9 @@ FL's tempo now, in BPM.
 
 ### `fl.channels: Channels`
 
-The channels in FL now, each with what the project's notes say it is for (``about``;
-print(fl.scene()) shows it, a channel's printout leaves it out).
+The channels in FL now, each a Channel (act on one with its methods), with what the
+project's notes say it is for (``about``; print(fl.scene()) shows it, a channel's
+printout leaves it out).
 
 ### `fl.mixer: MixerTracks`
 
@@ -38,11 +39,12 @@ FL's mixer tracks in use now (0 is the master): index, name, volume, pan, muted,
 solo, effects (each an Effect: slot, plugin, params() and set_param()) and sends
 (target and level). A track is in use when a channel plays into it, it holds an
 effect, it was renamed, or a track in use sends to it; ``empty`` counts the others.
+fl.mixer[n] is mixer track n, in use or not: its levels, effects and sends are methods.
 
 ### `fl.playlist: list[PlaylistClip]`
 
 The playlist's clips, read as fl's own description says: those in the song FL
-opened, then those added this session with fl.place and fl.automate: track (None
+opened, then those added this session with Pattern.place and Pattern.automate: track (None
 when FL did not report it), start and length in beats, and the pattern (or audio
 channel) each plays.
 
@@ -53,11 +55,15 @@ pattern 1 already starts the song.
 
 ## Notes
 
-### `fl.track(name_or_index: str | int, pattern: int = 1) -> Track`
+### `fl.pattern(pattern: int | str | PatternInfo = 1) -> Pattern`
 
-A channel's piano roll in ``pattern``: by index, exact name, or a unique
-part of the name, as FL names it now. Raises ChannelNotFound listing the
-channels otherwise.
+One of FL's patterns, by number, name or PatternInfo (from fl.new_pattern or
+fl.patterns); pattern 1 by default: its notes, name, clips, clearing and automation
+are its methods.
+
+### `pattern.track(channel: str | int) -> Track`
+
+A channel's piano roll in this pattern: the channel as for fl.channel.
 
 ### `track.write(notes: Sequence[NoteInput], mode: NoteWriteMode = 'merge') -> WriteResult`
 
@@ -71,10 +77,6 @@ hear them with fl.render(). Raises if FL did not take the edit.
 
 The notes on this track's pattern, read as fl's own description says: those in
 the song FL opened, with this session's writes applied.
-
-### `track.clear() -> WriteResult`
-
-Remove every note from this track's pattern.
 
 ### `Note(key: int, start: float, length: float, velocity: float = 0.8, pan: float = 0.5, color: int = 0)`
 
@@ -151,19 +153,6 @@ Returns the Render (read it with fl.read_wav). Takes about the phrase's length i
 real time, plus loading the plugin. A sample needs no audition: fl.read_wav(sound).
 Do not fl.undo() after it: FL's undo would take back writing the notes back.
 
-### `fl.load_sample(channel: str | int, sample: Sound | str | Path) -> ChannelSound`
-
-Load a sample into a sampler channel: a Sound from ``fl.sounds(kind="sample")``
-or its path, or the path of any audio file in your workspace, such as one the user
-attached or a chop or stretched loop you made with numpy or librosa (WAV, FLAC,
-AIFF, MP3, Ogg, Opus, M4A or WebM). FL renames the channel after the file; returns
-the channel's name as FL now reports it. A plugin channel is refused (give it an
-instrument preset instead).
-
-A note plays the sample from its start, at its own pitch on C4 (MIDI 60) and
-resampled on other keys; some channels stop it when the note ends, so write the
-note as long as the sample. fl.guide("chops") makes one in Python.
-
 ### `fl.separate(audio: str | Path, output: str | Path | None = None) -> dict[str, Path]`
 
 Split a recording into four stems: vocals, drums, bass and other (everything
@@ -172,40 +161,56 @@ or a render. Each stem is written as a WAV to the renders folder, named after
 ``output``, a plain file name ending in .wav (by default after ``audio``):
 "song.wav" gives "song-vocals.wav", "song-drums.wav" and so on. Returns the
 stems' paths by name, {"vocals": Path, ...}, which fl.read_wav and
-fl.load_sample take. The stems add back up to the input. Takes about 20 s per
+Channel.load_sample take. The stems add back up to the input. Takes about 20 s per
 minute of audio; the first call can take about 40 s more while the model loads.
 The song is unchanged.
 
-### `fl.load_preset(channel: str | int, preset: Sound | str) -> ChannelSound`
+### `fl.channel(name_or_index: str | int) -> Channel`
 
-Load a stock preset into a channel: a Sound from ``fl.sounds(kind="preset")``,
-or its path. An instrument preset puts its plugin on the channel, replacing
-the instrument (a sampler too), and FL names the channel after the preset:
-the way to change a channel's instrument. An effect preset adds its effect to
-the next free slot of the mixer track the channel plays through: ``.effect``, an
-Effect whose params() and set_param() shape it.
-Returns the channel's name and instrument as FL now reports them.
+A channel: by index, exact name, or a unique part of the name, as FL names it now.
+Its sound, presets, parameters, levels and mixer routing are its methods. Raises
+ChannelNotFound listing the channels otherwise.
 
-### `fl.presets(channel: str | int) -> list[str]`
+### `channel.load(sound: Sound | str | Path) -> ChannelSound`
+
+Load a sound into this channel: a Sound from ``fl.sounds()``, its path, or the
+path of any audio file in your workspace, such as one the user attached or a chop
+or stretched loop you made with numpy or librosa (WAV, FLAC, AIFF, MP3, Ogg, Opus,
+M4A or WebM). A Sound is taken as its kind; a path under "Plugin presets/" as a
+preset, any other as a sample, and a refusal says which it was taken as.
+
+A sample goes into a sampler channel and FL renames the channel after the file; a
+plugin channel is refused (give it an instrument preset instead). A note plays the
+sample from its start, at its own pitch on C4 (MIDI 60) and resampled on other keys;
+some channels stop it when the note ends, so write the note as long as the sample.
+fl.guide("chops") makes one in Python.
+
+An instrument preset puts its plugin on the channel, replacing the instrument (a
+sampler too), and FL names the channel after the preset: the way to change a
+channel's instrument. An effect preset adds its effect to the next free slot of the
+mixer track the channel plays through: ``.effect``, an Effect whose params() and
+set_param() shape it. Returns the channel's name (and instrument) as FL now reports them.
+
+### `channel.presets() -> list[str]`
 
 The names of a plugin channel's presets, in FL's order: a preset's index is
 its place in this list. A sampler channel has none and raises.
 
-### `fl.set_preset(channel: str | int, preset: int | str) -> ChannelPreset`
+### `channel.set_preset(preset: int | str) -> ChannelPreset`
 
-Switch a plugin channel to a preset from ``fl.presets(channel)``: by index, by
+Switch a plugin channel to a preset from ``presets()``: by index, by
 name (any case), or by a unique part of a name. FL steps through its presets to
 get there and renames the channel to the preset; returns the preset FL now has.
 The preset replaces the plugin's sound, including earlier set_param changes.
 
-### `track.params(query: str | None = None, limit: int = 40) -> list[PluginParam]`
+### `channel.params(query: str | None = None, limit: int = 40) -> list[PluginParam]`
 
 The instrument's parameters with their current values (normalized 0..1).
 ``query`` filters by name substring; ``limit`` caps how many are listed. A sampler
 channel has no instrument plugin, so no parameters, and raises: shape a sample with
-Track.set_levels or an effect on its mixer track (fl.load_preset, then .effect).
+Channel.set_levels or an effect on its mixer track (Channel.load_preset, then .effect).
 
-### `track.set_param(param: int | str, value: float | str) -> PluginParam`
+### `channel.set_param(param: int | str, value: float | str) -> PluginParam`
 
 Set a parameter by index or name to a normalized value (0..1), or to a
 display/option string where the plugin's labels are known. Returns FL's
@@ -213,42 +218,42 @@ value, which may snap to the control's own steps.
 
 ## Mix
 
-### `track.set_levels(*, volume: float | None = None, pan: float | None = None, pitch: int | None = None) -> ChannelLevels`
+### `channel.set_levels(*, volume: float | None = None, pan: float | None = None, pitch: int | None = None) -> ChannelLevels`
 
 Set this channel's volume (0..1), pan (-1..1) and/or pitch (semitones); returns FL's values.
+A mixer track's own fader is fl.mixer[n].set_levels.
 
-### `fl.set_levels(mixer_track: int, *, volume: float | None = None, pan: float | None = None) -> MixerLevels`
+### `channel.route(mixer_track: int) -> ChannelRoute`
 
-Set mixer track ``mixer_track``'s fader (0 is the master): ``volume`` 0..1, where
-0.8 is 0 dB, and/or ``pan`` -1..1. Returns both as FL now has them. A channel's own
-levels are fl.track(ch).set_levels.
+Play this channel through ``mixer_track``, where 0 is the master. Returns the
+mixer track FL now routes it to.
 
-### `fl.route(channel: str | int, mixer_track: int) -> ChannelRoute`
+### `mixer[n].set_levels(*, volume: float | None = None, pan: float | None = None) -> MixerLevels`
 
-Play a channel (index, exact name, or a unique part of the name) through
-``mixer_track``, where 0 is the master. Returns the mixer track FL now routes it to.
+Set this mixer track's fader: ``volume`` 0..1, where 0.8 is 0 dB, and/or ``pan``
+-1..1. Returns both as FL now has them. A channel's own levels are
+Channel.set_levels.
 
-### `fl.send(src_track: int, dst_track: int, level: float | None = None, on: bool = True) -> MixerSend`
+### `mixer[n].send(dst_track: int, level: float | None = None, on: bool = True) -> MixerSend`
 
-Send mixer track ``src_track`` to mixer track ``dst_track`` (0 is the master),
-or stop sending with ``on=False``. ``level`` is 0..1 (FL's default send is 0.8);
-None keeps the send's level. Returns the send as FL now has it; a send that is
-off has level None.
+Send this mixer track to mixer track ``dst_track`` (0 is the master), or stop
+sending with ``on=False``. ``level`` is 0..1 (FL's default send is 0.8); None keeps
+the send's level. Returns the send as FL now has it; a send that is off has level None.
 
-### `fl.effect(mixer_track: int, slot: int) -> Effect`
+### `mixer[n].effect(slot: int) -> Effect`
 
-The effect in ``slot`` (0..9) of mixer track ``mixer_track`` (0 is the master),
-the same Effect fl.mixer and fl.load_preset(...).effect give: ``params()`` and
-``set_param()`` as for a track's instrument, with FL's own text for each value
-("-35.4dB", "20.0:1") in ``display``. Raises when the slot holds no effect::
+The effect in ``slot`` (0..9) of this mixer track, the same Effect fl.mixer and
+Channel.load_preset(...).effect give: ``params()`` and ``set_param()`` as for a
+channel's instrument, with FL's own text for each value ("-35.4dB", "20.0:1") in
+``display``. Raises when the slot holds no effect::
 
-    fx = fl.load_preset("Pad", "Plugin presets/Effects/Fruity Reeverb 2/Default.fst").effect
+    fx = fl.channel("Pad").load_preset("Plugin presets/Effects/Fruity Reeverb 2/Default.fst").effect
     fx.set_param("Decay time", 0.3)
-    fl.effect(fx.mixer_track, fx.slot).params("decay")
+    fl.mixer[fx.mixer_track].effect(fx.slot).params("decay")
 
 A compressor's sidechain input is not among its parameters: FL sets it only in the
 plugin's window, so code cannot key one effect from another track (fl.guide("sidechain")
-draws the ducking with fl.automate instead).
+draws the ducking with Pattern.automate instead).
 
 ### `effect.params(query: str | None = None, limit: int = 40) -> list[PluginParam]`
 
@@ -266,30 +271,26 @@ value, which may snap to the control's own steps.
 
 Set FL's tempo now; returns the tempo FL reports afterwards.
 
-### `fl.new_pattern(name: str, copy_of: int | str | PatternInfo | None = None) -> PatternInfo`
+### `fl.new_pattern(name: str, copy_of: int | str | PatternInfo | None = None) -> Pattern`
 
 Make a new pattern named ``name``: FL's next empty one, or a copy of the pattern
-``copy_of`` (number, name or PatternInfo) with its notes. Write notes to it with
-fl.track(channel, pattern=number); put it in the song with fl.place.
+``copy_of`` (number, name or PatternInfo) with its notes. Returns it as a Pattern:
+write notes with .track(channel), put it in the song with .place(bars), record
+automation into it with .automate(...); fl.patterns lists its name and length.
 
-### `fl.rename_pattern(pattern: int | str | PatternInfo, name: str) -> PatternInfo`
+### `pattern.rename(name: str) -> PatternInfo`
 
-Rename a pattern (by number or name); returns the name FL now shows.
-
-### `fl.pattern(pattern: int | str | PatternInfo = 1) -> Pattern`
-
-One of FL's patterns, by number, name or PatternInfo (from fl.new_pattern or
-fl.patterns); pattern 1 by default: what you do to a pattern is a call on it.
+Rename this pattern; returns the name FL now shows.
 
 ### `pattern.clear() -> list[WriteResult]`
 
-Clear the notes of every track in this pattern, as Track.clear does for one, so
+Clear the notes of every track in this pattern, as write([], mode="replace") does for one, so
 its clips play no notes. The clips and the pattern stay: fl cannot remove either.
-Automation that fl.automate recorded in the pattern stays too; to cancel it, automate
+Automation that Pattern.automate recorded in the pattern stays too; to cancel it, automate
 the same pattern and span again with the control's original value. Returns one
 WriteResult per track cleared.
 
-### `fl.place(pattern: int | str | PatternInfo, bars: int | Sequence[int]) -> list[PlacedClip]`
+### `pattern.place(bars: int | Sequence[int]) -> list[PlacedClip]`
 
 Put a pattern (number, name or PatternInfo) in the song at each of ``bars``: FL adds a clip
 of it there, on a playlist track it picks, and the song plays it from that bar.
@@ -301,22 +302,22 @@ plays the song. fl cannot move or remove a clip. Returns each clip with the trac
 FL newly reports playing at that bar; track None means FL reported none, so that
 clip is not confirmed (FL reports only some clips of notes).
 
-### `fl.automate(points: Sequence[AutomationPointInput], *, bar: int, param: int | str = 'volume', channel: str | int | None = None, mixer_track: int | None = None, slot: int | None = None, pattern: int | str | PatternInfo | None = None) -> AutomationTake`
+### `pattern.automate(points: Sequence[AutomationPointInput], *, bar: int, param: int | str = 'volume', channel: str | int | None = None, mixer_track: int | None = None, slot: int | None = None) -> AutomationTake`
 
 Move a control over time from ``bar``: a filter sweep, a volume ride, a riser.
 ``points`` are {"position": beats from bar, "value": 0..1} joined by straight
 lines, the first at beat 0; values span the control's range (pan: 0.5 centre).
 
-The control: ``channel`` (as for fl.track) with param "volume", "pan" or one of
-its instrument's parameters (index or name, see Track.params); or ``mixer_track``
+The control: ``channel`` (as for fl.channel) with param "volume", "pan" or one of
+its instrument's parameters (index or name, see Channel.params); or ``mixer_track``
 (0 is the master) with "volume" or "pan", or with ``slot`` for a parameter of the
 effect in that slot (see fl.mixer).
 
-FL records the moves into a new pattern named after the control and puts it in
-the song at ``bar``; to change them, automate again with ``pattern`` set to that
-pattern at the same bar, which replaces the moves over the beats you give; recording
-the same pattern and span with the control's original value cancels the effect. It
-plays in real time twice (recording, then playing back to check), so it takes
+FL records the moves into this pattern and puts it in the song at ``bar``: a first
+take is fl.new_pattern("Filter sweep").automate(...). To change the moves, automate the
+same pattern again at the same bar, which replaces them over the beats you give;
+recording the same pattern and span with the control's original value cancels the
+effect. It plays in real time twice (recording, then playing back to check), so it takes
 about twice as long as the automation. Returns FL's playback: ``points`` and
 ``max_error``, and the ``pattern``.
 
@@ -342,7 +343,7 @@ It plays in real time, so it takes about as long as what it records.
 
 ``bars``/``start_bar`` record only those bars (four beats a bar; the default is
 the whole song). ``solo`` channels are the only ones heard; ``mute`` channels
-are silenced; channels as for fl.track. FL's channel mutes are put back after.
+are silenced; channels as for fl.channel. FL's channel mutes are put back after.
 Returns a Render: the WAV's Path, so fl.read_wav(r) reads it, with r.span saying
 what played (start_bar, beats, tempo_bpm, seconds), r.solo, r.mute, and r.silent
 when it recorded silence (a solo or a range can: check before dividing by its
@@ -396,7 +397,7 @@ the playlist plays it, notes by channel), per channel (mixer track, volume, what
 notes span, what the project's notes say it is for) and per mixer track in use
 (volume, effects, sends), then the automation. It is an object, not a string: read a
 part by its field (scene.channels, scene.mixer) rather than slicing printed text. An
-object's detail is its own read: fl.track(channel).notes(), fl.playlist, fl.mixer.
+object's detail is its own read: fl.pattern(p).track(channel).notes(), fl.playlist, fl.mixer.
 
 Fields: tempo: float, key: str | None, key_confidence: str | None, note_count: int, project_notes: str | None, playlist: dict[str, Any], patterns: list[dict[str, Any]], channels: list[dict[str, Any]], mixer: list[dict[str, Any]], automations: list[dict[str, Any]].
 
@@ -412,6 +413,10 @@ fl.channels: a list of Channel, printed one per line.
 
 fl.mixer: the mixer tracks in use, printed one per line, and ``empty``: how many
 of FL's other mixer tracks are empty (no channel, effect, send or name of their own).
+``fl.mixer[n]`` is mixer track n (0 is the master), in use or not: a MixerTrack to act
+on, which asks FL nothing until you read one of its fields. A track not in use reads
+FL's defaults (name "Insert n", fader 0.8, centre, no effects) whatever its fader is;
+set_levels returns its real values.
 
 ### `PlaylistClip`
 
@@ -429,13 +434,17 @@ One of FL's patterns: its number, name and length in beats.
 
 Fields: number: int, name: str, beats: float.
 
+### `Pattern`
+
+One of FL's patterns: fl.pattern(number_or_name).
+
 ### `Track`
 
-One channel's piano roll.
+One channel's piano roll in one pattern: fl.pattern(p).track(channel).
 
 ### `WriteResult`
 
-What one note write left in FL: the result of Track.write and Track.clear.
+What one note write left in FL: the result of Track.write and Pattern.clear.
 
 ``total`` is how many notes the track's pattern holds after the write, as
 confirmed: FL acknowledged the edit, and where FL can also save, the saved
@@ -466,6 +475,14 @@ beats, tempo_bpm, seconds), the channels ``solo``-ed and ``mute``-d for it, and
 ``silent``: True when nothing in it reached -70 LUFS, as a note outside a sampled
 instrument's keys or a channel with nothing to play records.
 
+### `Channel`
+
+One channel, live: fl.channel(...), or an item of fl.channels. Its fields are as FL
+reported them when you got it; its methods change FL and return what FL now has. A
+channel is its index, exact name or a unique part of its name wherever fl takes one.
+
+Fields: index: int, name: str, volume: float, pan: float, muted: bool, mixer_track: int | None, about: str | None.
+
 ### `ChannelSound`
 
 What a channel plays after a stock sound was loaded into it, read back from FL.
@@ -481,7 +498,7 @@ Fields: channel: int, kind: Literal['preset', 'sample'], sound: str, name: str, 
 
 The preset a channel's plugin now has.
 
-``index`` is its place in ``fl.presets(channel)``; ``name`` is the
+``index`` is its place in ``Channel.presets()``; ``name`` is the
 channel's name now, which FL sets to the preset's name.
 
 Fields: channel: int, index: int, name: str.
@@ -500,6 +517,12 @@ A channel's mix state, in tool units (readback, post-write).
 
 Fields: channel: int, volume: float, pan: float, pitch_semitones: int.
 
+### `ChannelRoute`
+
+The mixer track a channel plays through, as FL reports it (0 is the master).
+
+Fields: channel: int, mixer_track: int.
+
 ### `MixerLevels`
 
 A mixer track's fader and pan, as FL reports them (0 is the master).
@@ -507,12 +530,6 @@ A mixer track's fader and pan, as FL reports them (0 is the master).
 ``volume`` is normalized 0..1, where 0.8 is 0 dB (unity); ``pan`` is -1..1, 0 centre.
 
 Fields: mixer_track: int, volume: float, pan: float.
-
-### `ChannelRoute`
-
-The mixer track a channel plays through, as FL reports it (0 is the master).
-
-Fields: channel: int, mixer_track: int.
 
 ### `MixerSend`
 
@@ -526,14 +543,10 @@ Fields: source: int, target: int, on: bool, level: float | None.
 ### `Effect`
 
 One mixer effect, live: where it is (``mixer_track``, ``slot``), its ``plugin``, and its
-parameters through ``params()`` and ``set_param()``. fl.effect, fl.mixer's ``effects`` and
-fl.load_preset(...).effect all give one.
+parameters through ``params()`` and ``set_param()``. fl.mixer[n].effect(slot), fl.mixer's ``effects`` and
+Channel.load_preset(...).effect all give one.
 
 Fields: mixer_track: int, slot: int, plugin: str.
-
-### `Pattern`
-
-One of FL's patterns: fl.pattern(number_or_name).
 
 ### `PlacedClip`
 
@@ -566,11 +579,11 @@ left out because they have no notes in the bars it played.
 
 Fields: channel: int, pattern: int, key: str, midi: int, start: float, length: float, velocity: float.
 
-### `Channel`
-
-Fields: index: int, name: str, volume: float, pan: float, muted: bool, mixer_track: int | None, about: str | None.
-
 ### `MixerTrack`
+
+One mixer track, live: fl.mixer[n] (0 is the master), or an item of fl.mixer. Its
+fields are as FL reported them when you got it; its methods change FL and return what
+FL now has.
 
 Fields: index: int, name: str, volume: float, pan: float, muted: bool, solo: bool, effects: list[MixerEffect], sends: list[MixerSend].
 

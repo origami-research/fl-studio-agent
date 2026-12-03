@@ -169,7 +169,7 @@ Until then the installer places scripts + `reg.xml` and marks the template step 
 
 **4. Merge the two branches (medium, high value).**
 `spool-first-control` has the live-verified transport and installer; `integrate/lanes-wave1` has the ~18-tool surface, the notebook kernel, records, and the action log.
-Merge them so the kernel's `fl.track("Bass")` calls ride `control_midi.py`, point the note tools at whichever note path is live (interim now, plugin later), reconcile with open PRs #12/#13, and land on main.
+Merge them so the kernel's `fl.pattern().track("Bass")` calls ride `control_midi.py`, point the note tools at whichever note path is live (interim now, plugin later), reconcile with open PRs #12/#13, and land on main.
 Result: one branch, one truth, full tool surface on a proven transport.
 
 **5. Defer-safe port ordering + doctor (small).**

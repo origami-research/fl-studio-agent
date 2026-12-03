@@ -97,7 +97,7 @@ def test_every_member_an_error_names_exists():
 
 def test_the_prose_check_catches_a_planted_name():
     names = {name for name, _ in STUDIO_CHANNELS}
-    planted = 'Set `fl.track("Pad").set_levels(...)` on the Pad.'
+    planted = 'Set `fl.channel("Pad").set_levels(...)` on the Pad.'
     assert any(re.search(rf"(?<![\w.]){re.escape(n)}(?!\w)", planted) for n in names)
 
 

@@ -12,8 +12,8 @@ A sound's name says little about how it sounds, so listening to a few candidates
 - Play a preset with `fl.audition`, which renders it alone and puts the song back.
 - Each Sound also carries measurements (`decay`, `brightness`, `low`, `high`, `pitch`) to compare without listening.
 
-Load a choice with `fl.load_sample` for a sample or `fl.load_preset` for an instrument preset.
-A Sound's `pitch` is its MIDI note, so on a sampler `60 + wanted - pitch` plays the note you want (`help(fl.load_sample)` says why); to change the sample itself, see `fl.guide("chops")`.
+Load a choice with `fl.channel(c).load` for a sample or `fl.channel(c).load` for an instrument preset.
+A Sound's `pitch` is its MIDI note, so on a sampler `60 + wanted - pitch` plays the note you want (`help(fl.channel(0).load)` says why); to change the sample itself, see `fl.guide("chops")`.
 
 ```python
 import numpy as np
@@ -25,10 +25,10 @@ def brightness(x, sr):
 pads = fl.sounds("warm pad with a slow attack", kind="preset", limit=3)
 heard = {p.path: brightness(*fl.read_wav(fl.audition(p))) for p in pads}
 warmest = min(pads, key=lambda p: heard[p.path])
-print(fl.load_preset("Pad", warmest).name)
+print(fl.channel("Pad").load(warmest).name)
 
 kicks = fl.sounds("punchy dry kick", kind="sample", limit=3)
 shortest = min(kicks, key=lambda k: k.decay if k.decay is not None else float("inf"))  # None: not measured
 x, sr = fl.read_wav(shortest)  # a sample needs no audition
-print(fl.load_sample("Kick", shortest).name, f"{len(x) / sr:.2f} s")
+print(fl.channel("Kick").load(shortest).name, f"{len(x) / sr:.2f} s")
 ```

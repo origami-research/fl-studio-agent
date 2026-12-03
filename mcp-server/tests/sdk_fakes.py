@@ -101,7 +101,7 @@ class FakeSession(FLSession):
             from fl_mcp import errors
 
             raise errors.invalid_argument(
-                "fl.effect", f"mixer track {mixer_track} has no effect in slot {slot}; fl.mixer lists each track's effects"
+                "MixerTrack.effect", f"mixer track {mixer_track} has no effect in slot {slot}; fl.mixer lists each track's effects"
             )
         return found
 
@@ -400,7 +400,7 @@ class StudioFake(FakeSession):
         if found is None:
             from fl_mcp import errors
 
-            raise errors.invalid_argument("fl.place", f"no pattern {ref!r}")
+            raise errors.invalid_argument("Pattern.place", f"no pattern {ref!r}")
         return found
 
     def new_pattern(self, name, copy_of=None):
@@ -434,7 +434,7 @@ class StudioFake(FakeSession):
         found = self._pattern(pattern)
         first = min((c.start for c in self._clips if c.pattern == found.number), default=None)
         if first is not None and min(bars) > first / 4 + 1:
-            raise errors.invalid_argument("fl.place", "FL adds a pattern's clip only before its first clip")
+            raise errors.invalid_argument("Pattern.place", "FL adds a pattern's clip only before its first clip")
         beats = found.beats or 16.0
         self._clips += [PlaylistClip(track=1, start=(b - 1) * 4.0, length=beats, pattern=found.number) for b in bars]
         return [PlacedClip(pattern=found.number, name=found.name, bar=b, beats=beats, track=1) for b in bars]
