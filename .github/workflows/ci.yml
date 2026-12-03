@@ -145,6 +145,9 @@ jobs:
   # what main becomes after the merge, so such a change fails its pull request instead of the release.
   public-head:
     runs-on: ubuntu-latest
+    # The check syncs the public tree; Python 3.12 has python-rtmidi wheels (see the quality job).
+    env:
+      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:

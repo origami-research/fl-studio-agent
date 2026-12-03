@@ -9,7 +9,7 @@ usage() {
   echo "usage: $0 [destination-bare-mirror]" >&2
   echo "       $0 --check-head" >&2
   echo "Set OSS_PRIVATE_REMOTE to override this checkout's origin URL." >&2
-  echo "--check-head runs only the build's first refusals (public HEAD carries no redacted line and no dead relative link) and writes" >&2
+  echo "--check-head runs only the build's first refusals (public HEAD carries no redacted line, no dead relative link, and tests that import) and writes" >&2
   echo "nothing; CI runs it on every pull request, so a change that would block the publish fails there." >&2
 }
 
@@ -115,8 +115,17 @@ if ! dead_links=$(python3 -I "$repo_dir/scripts/oss/public_docs.py" dead-links "
   printf '%s\n' "$dead_links" >&2
   exit 2
 fi
+# The public tree's tests must import only public files, as verify-public-mirror.sh runs them at
+# publish (2026-12-03: #389 moved code to fl_re/, outside the allowlist, and three published tests
+# still imported it; only the 0.1.27 publish run noticed).
+(cd "$work_dir/head" && uv sync -q --directory mcp-server && uv pip install -q --python mcp-server/.venv/bin/python -e .)
+if ! collected=$(uv run --directory "$work_dir/head/mcp-server" pytest -q --collect-only 2>&1); then
+  echo "refusing: public HEAD's tests do not import from the public tree alone; fix them on main:" >&2
+  printf '%s\n' "$collected" | grep -E '^E |^ERROR' >&2
+  exit 2
+fi
 if $check_head_only; then
-  echo "public HEAD carries no line docs/oss/private/history-redactions.txt removes, and no dead relative link"
+  echo "public HEAD carries no line docs/oss/private/history-redactions.txt removes, no dead relative link, and its tests import"
   exit 0
 fi
 filter_repo --force --replace-text "$repo_dir/docs/oss/private/content-replacements.txt"

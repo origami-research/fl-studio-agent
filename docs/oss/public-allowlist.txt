@@ -6,6 +6,7 @@
 contracts/
 CONTRIBUTING.md
 docs/
+fl_re/
 glama.json
 install.sh
 LICENSE
