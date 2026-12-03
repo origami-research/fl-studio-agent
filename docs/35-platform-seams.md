@@ -92,7 +92,7 @@ Lockfile wheel names are packaging metadata rather than platform behavior, and a
 | `mcp-server/tests/e2e/matrix.py:51-53,202-205` | Reads FL data from `Contents/Resources/FL/Data`. | FL discovery test fixture. |
 | `mcp-server/tests/test_plugin_state_corpus.py:16-32` and `mcp-server/tests/test_flp_corpus.py:38-52` | Resolve installed FL data through the macOS bundle layout. | FL discovery corpus fixture. |
 | `mcp-server/tests/test_scrape_rtti.py:3,25-28,288-290` | Hardcodes the installed Mach-O dylib under `/Applications`. | macOS ABI-scrape verification that must be explicitly macOS-only. |
-| `mcp-server/src/fl_mcp/discover.py:184-187` and `mcp-server/src/fl_mcp/scrape_rtti.py:418-420` | Default reverse-engineering input is `Contents/Libs/FLEngine_x64.dylib`. | macOS ABI discovery, deliberately unsupported on Windows. |
+| `fl_re/discover.py:184-187` and `fl_re/scrape_rtti.py:418-420` | Default reverse-engineering input is `Contents/Libs/FLEngine_x64.dylib`. | macOS ABI discovery, deliberately unsupported on Windows. |
 | `mcp-server/src/fl_mcp/profile.py:486-503` | Extracts installed FL version and build from macOS `Info.plist`. | FL discovery. |
 | `mcp-server/src/fl_mcp/make_agent_project.py:22-47` | Locates templates at `Contents/Resources/FL/Data/Templates`. | FL discovery. |
 | `mcp-server/src/fl_mcp/core/provenance.py:72` | Records `OsxFL -R` as the evidence source for full-mix render. | Render provenance that must become platform-specific evidence. |

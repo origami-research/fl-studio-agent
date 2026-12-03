@@ -2,7 +2,7 @@
 
 The sweep is the one risky pass - an undocumented id can crash or hang FL. It is
 kept small and safe by construction: its command carries ONLY
-:func:`~fl_mcp.passes.map_align.unknown_ids` (the handled, undocumented ids the
+:func:`~fl_re.passes.map_align.unknown_ids` (the handled, undocumented ids the
 profile cannot yet explain), and the Bridge skips every documented, ledger-fatal,
 or quarantined id inside that list anyway. When the unknown set is empty (a
 converged build) it issues nothing.
@@ -20,8 +20,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from fl_mcp.core.discovery import Command, Response
 from fl_mcp.profile import CapabilityProfile, UnsafeFact
+
+from fl_re.discovery import Command, Response
 
 from .map_align import unknown_ids
 

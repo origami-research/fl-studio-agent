@@ -17,8 +17,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from fl_mcp.core.discovery import Command, Response
 from fl_mcp.profile import CapabilityProfile
+
+from fl_re.discovery import Command, Response
 
 from .map_align import classify
 

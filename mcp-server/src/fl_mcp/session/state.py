@@ -189,7 +189,7 @@ def doctor(session: FLSession, *, clock: Callable[[], float] = time.time) -> Doc
         note_plane = PlaneStatus(
             connected=False,
             detail=profile_detail,
-            fix="Capture and review this build's profile with `python -m fl_mcp.discover`, then install the rebuilt Bridge.",
+            fix="Capture and review this build's profile with `python -m fl_re.discover`, then install the rebuilt Bridge.",
         )
     installed_for = installed_bridge_build()
     if installed_for is not None and supported and installed_for != profile_detail:

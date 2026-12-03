@@ -179,7 +179,7 @@ def test_profile_gate_requires_version_build_and_arch(monkeypatch):
     supported, detail = profile_gate()
     assert supported is False
     assert detail == (
-        "unsupported FL 26.1.5 build 5384 (x86_64); capture a profile with `python -m fl_mcp.discover`"
+        "unsupported FL 26.1.5 build 5384 (x86_64); capture a profile with `python -m fl_re.discover`"
     )
 
 

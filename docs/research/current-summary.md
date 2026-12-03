@@ -14,10 +14,10 @@ spent 2026-09-01 synthesis notes it replaces.
   `docs/29-generic-pipelines.md`,
   `docs/33-capability-acquisition-model.md`, and `docs/sdk-reference.md`.
 - Current code/test references: `mcp-server/src/fl_mcp/profile.py`,
-  `mcp-server/src/fl_mcp/gen_layout.py`,
-  `mcp-server/src/fl_mcp/scrape_rtti.py`,
-  `mcp-server/src/fl_mcp/discover.py`,
-  `mcp-server/src/fl_mcp/passes/plugins.py`,
+  `fl_re/gen_layout.py`,
+  `fl_re/scrape_rtti.py`,
+  `fl_re/discover.py`,
+  `mcp-server/src/fl_re/passes/plugins.py`,
   `mcp-server/tests/e2e/test_automation_create_minimal_pair.py`,
   `mcp-server/tests/e2e/test_mixer_minimal_pair.py`,
   `mcp-server/tests/e2e/test_plugin_state_minimal_pair.py`, and
@@ -30,7 +30,7 @@ spent 2026-09-01 synthesis notes it replaces.
 | `automation-create-flp-re-2026-08-31.md` | Active gate evidence | Keep. `docs/24` cites it for the automation new-clip/target-link `NONE` row, and the strict E2E gate requires a real FL-authored one-action pair before a creator exists. |
 | `mixer-routing-flp-re-2026-08-31.md` | Active gate evidence | Keep. `docs/24` cites it for mixer routing `NONE`; the xfailed E9 gate owns the missing baseline/changed FLP pair and rejects a public writer seam until evidence lands. |
 | `plugin-channel-state-flp-re-2026-08-31.md` | Active gate evidence | Keep. `docs/24` cites it for effect chains, instruments, and presets; it is the placement proof for opaque `201/212/213` tuples, not a mutation contract. |
-| `plugin-ui-action-trace-harness.md` | Current inert discovery handoff | Keep. It documents that `fl_mcp.passes.action_trace(profile)` observes only and issues no dispatcher command; tests pin that the trace command list is empty and fatal ids remain forbidden. |
+| `plugin-ui-action-trace-harness.md` | Current inert discovery handoff | Keep. It documents that `fl_re.passes.action_trace(profile)` observes only and issues no dispatcher command; tests pin that the trace command list is empty and fatal ids remain forbidden. |
 | `r1-architecture.md` | Current detail plan | Keep. `docs/26` and `docs/27` refer to the R1..R4 detail set; R1 carries the session split, flag-removal, router, breaker, and probe-deletion sequencing. |
 | `r2-ship-live.md` | Current detail plan | Keep. `docs/26` and `docs/27` depend on the R1..R4 detail set; R2 carries the bridge promotion, observer, live getter, and wire-retirement contracts. |
 | `r3-tier2-production.md` | Current detail plan | Keep. `docs/26` points Tier-2 production work at R3; it is the detailed experiment matrix for automation, mixer, effect chains, instruments, presets, and samples. |

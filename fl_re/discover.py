@@ -1,13 +1,13 @@
-"""One-command discovery: ``python -m fl_mcp.discover`` (docs/research r4 A3).
+"""One-command discovery: ``python -m fl_re.discover`` (docs/research r4 A3).
 
 Everything a fresh FL build's discovery needs, sequenced into one resumable
 driver, so a sightmesh task on the mac with FL wraps exactly this command.
 
     static scrape  ->  passes  ->  emit profile + diff
 
-The STATIC half needs no FL: :mod:`fl_mcp.scrape_rtti` reads struct layouts, the
+The STATIC half needs no FL: :mod:`fl_re.scrape_rtti` reads struct layouts, the
 VMT offset and the dispatcher bound straight from FLEngine's own RTTI, and
-:mod:`fl_mcp.passes.map_align` aligns that scraped jump table to the SDK command
+:mod:`fl_re.passes.map_align` aligns that scraped jump table to the SDK command
 map - so ``discover`` alone already answers "what changed on this build, and
 which ids are genuinely new" without a live pass. That report is printed every
 run; with ``--out`` it also writes the merged profile and diffs it against the
@@ -18,7 +18,7 @@ ORCHESTRATOR has already pointed at a running Bridge. This driver never launches
 or drives FL: FL is a GUI app, the sweep is expected to take it down, and the
 relaunch-on-crash supervision is a sightmesh job around this command, not code
 here. See native/bridge/RUNBOOK_DISCOVERY.md for the orchestrator's live loop. On ``--resume``,
-the :class:`~fl_mcp.core.discovery.FileLedger` replays finished passes and the
+the :class:`~fl_re.discovery.FileLedger` replays finished passes and the
 Bridge's own quarantine ledger skips the id a prior run crashed on, so a crash
 strictly advances discovery; ``sweep`` folds each newly-learned fatal into the
 profile's ``dispatcher.unsafe`` - no C++ edit for a new build's crashers.
@@ -32,10 +32,11 @@ import logging
 import sys
 from pathlib import Path
 
+from fl_mcp.profile import CapabilityProfile, load_profile, parse_profile, profile_to_dict
+
 from . import scrape_rtti
-from .core.discovery import FileLedger, discover
+from .discovery import FileLedger, discover
 from .passes import DEFAULT_PASSES, action_trace, classify, classify_plugins
-from .profile import CapabilityProfile, load_profile, parse_profile, profile_to_dict
 
 log = logging.getLogger(__name__)
 
@@ -166,8 +167,8 @@ def _build_transport():
     allocates ids - that is Transport's job (the #58 exactly-once id space) -
     so each discovery Command runs through transport.command() (validation +
     sequence id) before request()."""
-    from .core.carriers.spool import SpoolCarrier
-    from .core.transport import Transport
+    from fl_mcp.core.carriers.spool import SpoolCarrier
+    from fl_mcp.core.transport import Transport
 
     class _PassTransport:
         """The core.discovery.Transport Protocol over the concrete G2 one."""
@@ -182,7 +183,7 @@ def _build_transport():
 
 
 def _default_dylib() -> Path:
-    from .fl.paths import fl_app
+    from fl_mcp.fl.paths import fl_app
 
     return fl_app() / "Contents" / "Libs" / "FLEngine_x64.dylib"
 
@@ -190,7 +191,7 @@ def _default_dylib() -> Path:
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(
-        prog="python -m fl_mcp.discover",
+        prog="python -m fl_re.discover",
         description="Scrape FL's ABI, align the dispatcher, emit a capability profile + diff.",
     )
     parser.add_argument("--out", type=Path, default=None, help="write the merged profile here")

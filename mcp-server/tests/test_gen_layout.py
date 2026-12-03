@@ -11,9 +11,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from fl_re import gen_layout
+from fl_re.gen_layout import GenError, generate
 
-from fl_mcp import gen_layout
-from fl_mcp.gen_layout import GenError, generate
 from fl_mcp.profile import packaged_profiles
 
 PACKAGED_NAME = "fl-26.1.5-5384-arm64.json"

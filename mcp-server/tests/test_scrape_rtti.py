@@ -18,8 +18,8 @@ import struct
 from pathlib import Path
 
 import pytest
+from fl_re import scrape_rtti as S
 
-from fl_mcp import scrape_rtti as S
 from fl_mcp.profile import StructField, StructLayout, packaged_profiles, parse_profile
 
 FL_DYLIB = Path("/Applications/FL Studio 2026.app/Contents/Libs/FLEngine_x64.dylib")

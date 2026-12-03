@@ -30,8 +30,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from fl_mcp.core.discovery import Command, Response
 from fl_mcp.profile import CapabilityProfile
+
+from fl_re.discovery import Command, Response
 
 # The SDK's documented dispatcher command map (the plugin API's FHD_* constants). Its KEYS
 # are the documented id range - the boundary this build is aligned against; its

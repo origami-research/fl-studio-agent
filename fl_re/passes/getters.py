@@ -11,8 +11,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from fl_mcp.core.discovery import Command, Response
 from fl_mcp.profile import CapabilityProfile, GetterFact
+
+from fl_re.discovery import Command, Response
 
 # The Bridge reports each getter's calling convention under these names; map them
 # to the profile's convention vocabulary (docs/27 §4 GetterFact.convention).

@@ -1,21 +1,21 @@
 # RUNBOOK - one-command discovery (the orchestrator's live run)
 
-`python -m fl_mcp.discover` sequences the whole discovery pipeline (docs/29
+`python -m fl_re.discover` (from a repo checkout after `uv pip install -e ..`; `fl_re` is not in the wheel) sequences the whole discovery pipeline (docs/29
 Surface 4, r4 A3) into one resumable command:
 
 ```
 static scrape  ->  passes (map_align, plugins, getters, timing, target, sweep)  ->  emit profile + diff
 ```
 
-The passes are DATA (`fl_mcp/passes/`), run by ONE generic driver
-(`fl_mcp/core/discovery.py::discover`). The native Bridge (`wp_*` ops) stays the
+The passes are DATA (`fl_re/passes/`), run by ONE generic driver
+(`fl_re/discovery.py::discover`). The native Bridge (`wp_*` ops) stays the
 executor; this driver is pure orchestration and **never launches or drives FL**.
 FL is a GUI app, the sweep is expected to take it down, and the relaunch-on-crash
 loop is a sightmesh job around this command - the steps below.
 
 ## What runs without FL (every invocation)
 
-`python -m fl_mcp.discover [--out profile.json]`
+`python -m fl_re.discover [--out profile.json]`
 
 1. **Static scrape** (`scrape_rtti`): struct layouts, the VMT first-method
    offset, and the dispatcher bound, read straight from FLEngine's own RTTI.
@@ -47,7 +47,7 @@ FL + Bridge are already up; the orchestrator owns FL's lifecycle:
    then `osascript -e 'tell application "FL Studio 2026" to activate'` - the
    frontmost requirement (`profile.tick.frontmost_required`) is satisfied by the
    job, not a human.
-3. **Run**: `python -m fl_mcp.discover --live --out <profile.json> --resume`.
+3. **Run**: `python -m fl_re.discover --live --out <profile.json> --resume`.
    - plugins -> getters -> timing -> target -> sweep, folded into the profile in order.
    - `target` PLANTS notes but does not judge; the verdict
      (`capabilities.pattern_targeting_live` / `channel_targeting_live`) comes

@@ -12,8 +12,9 @@ by design - see the RUNBOOK's readback step.
 
 from __future__ import annotations
 
-from fl_mcp.core.discovery import Command, Response
 from fl_mcp.profile import CapabilityProfile
+
+from fl_re.discovery import Command, Response
 
 # The default targeting matrix: two patterns x two channels. Each step plants one
 # note; the readback tells us whether PatNum and ChanNum landed it where asked.

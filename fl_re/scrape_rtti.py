@@ -26,7 +26,7 @@ vmaddr is 0, so every pointer stored in the image is also a file offset into
 the arm64 slice - each one is validated in-range before use (fail closed,
 never guess).
 
-CLI: ``python -m fl_mcp.scrape_rtti --dylib <path> [--merge profile.json]``.
+CLI: ``python -m fl_re.scrape_rtti --dylib <path> [--merge profile.json]``.
 ``--merge`` updates only the scraper-owned blocks (meta hash/arch/sources,
 structs, dispatcher addresses/offsets/bound) and never the live-probe-owned
 ones (unsafe ids, getters, push_events, tick, capabilities) - the two sources
@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .profile import StructField, StructLayout, profile_to_dict
+from fl_mcp.profile import StructField, StructLayout, profile_to_dict
 
 TK_RECORD = 0x0D
 TK_ARRAY = 0x0C
@@ -415,14 +415,14 @@ def merge_scrape(doc: dict, result: ScrapeResult, generated: str) -> dict:
 
 
 def _default_dylib() -> Path:
-    from .fl.paths import fl_app
+    from fl_mcp.fl.paths import fl_app
 
     return fl_app() / "Contents" / "Libs" / "FLEngine_x64.dylib"
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="python -m fl_mcp.scrape_rtti",
+        prog="python -m fl_re.scrape_rtti",
         description="Scrape struct layouts, VMT facts and the dispatcher bound from FLEngine.",
     )
     parser.add_argument("--dylib", type=Path, default=None, help="FLEngine_x64.dylib (default: the installed FL app's)")
@@ -459,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # No profile to merge into: print the scraper-owned blocks as JSON.
-    from .profile import BUILTIN_FALLBACK
+    from fl_mcp.profile import BUILTIN_FALLBACK
 
     skeleton = profile_to_dict(BUILTIN_FALLBACK)
     print(json.dumps(merge_scrape(skeleton, result, generated), indent=2))

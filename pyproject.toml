@@ -1,7 +1,7 @@
 [project]
 name = "fl-mcp-repo"
 version = "0.1.0"
-description = "Repo-level package: the FL test/ops harness"
+description = "Repo-level packages: the FL test/ops harness and the reverse-engineering toolchain"
 requires-python = ">=3.11"
 
 [build-system]
@@ -13,8 +13,10 @@ build-backend = "hatchling.build"
 # sys.path.insert hacks (docs/19 root cause 2): `harness` becomes an ordinary
 # importable package in any venv that installs the repo. The controller wire
 # codec ships inside fl-studio-agent as `fl_mcp.fl_scripts.flmcp_codec`.
+# `fl_re` is the hand-run reverse-engineering toolchain (RTTI scrape, discovery
+# passes, native layout codegen): it imports `fl_mcp`, the wheel never imports it.
 [tool.hatch.build.targets.wheel]
-packages = ["harness"]
+packages = ["harness", "fl_re"]
 
 [tool.ruff]
 line-length = 110

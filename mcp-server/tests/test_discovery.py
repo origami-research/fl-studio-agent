@@ -16,13 +16,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fl_mcp.core.discovery import (
+from fl_re.discovery import (
     Command,
     FileLedger,
     NullLedger,
     discover,
 )
-from fl_mcp.passes import (
+from fl_re.passes import (
     Getters,
     MapAlign,
     Plugins,
@@ -34,7 +34,8 @@ from fl_mcp.passes import (
     classify_plugins,
     unknown_ids,
 )
-from fl_mcp.passes.map_align import DOCUMENTED_MAX_ID
+from fl_re.passes.map_align import DOCUMENTED_MAX_ID
+
 from fl_mcp.profile import BUILTIN_FALLBACK, GetterFact, UnsafeFact, parse_profile, profile_to_dict
 
 # --- fakes -------------------------------------------------------------------
@@ -304,7 +305,7 @@ def test_null_ledger_never_skips() -> None:
 
 
 def test_diff_report_names_the_field_that_moved() -> None:
-    from fl_mcp.discover import diff_report
+    from fl_re.discover import diff_report
 
     moved = _profile_with_dispatcher(handled_max_id=110)
     report = diff_report(BUILTIN_FALLBACK, moved)
@@ -313,7 +314,7 @@ def test_diff_report_names_the_field_that_moved() -> None:
 
 
 def test_alignment_report_states_matched_moved_new_and_the_sweep_input() -> None:
-    from fl_mcp.discover import alignment_report
+    from fl_re.discover import alignment_report
 
     report = alignment_report(_profile_with_dispatcher(handled_max_id=91, inert_in_range=(39,)))
     assert "matched" in report and "moved" in report and "new" in report
@@ -321,7 +322,7 @@ def test_alignment_report_states_matched_moved_new_and_the_sweep_input() -> None
 
 
 def test_plugin_report_names_all_operations_and_the_non_executable_boundary() -> None:
-    from fl_mcp.discover import plugin_report
+    from fl_re.discover import plugin_report
 
     report = plugin_report(_profile_with_dispatcher(handled_max_id=91, inert_in_range=()))
     assert "add instrument" in report and "add effect" in report and "load preset" in report
@@ -329,7 +330,7 @@ def test_plugin_report_names_all_operations_and_the_non_executable_boundary() ->
 
 
 def test_plugin_trace_report_names_observation_and_forbidden_ids() -> None:
-    from fl_mcp.discover import plugin_trace_report
+    from fl_re.discover import plugin_trace_report
 
     report = plugin_trace_report(_profile_with_dispatcher(handled_max_id=91, inert_in_range=()))
     assert "orchestrator-only; observation, never dispatch" in report
@@ -337,7 +338,7 @@ def test_plugin_trace_report_names_observation_and_forbidden_ids() -> None:
 
 
 def test_run_without_dylib_or_live_needs_no_transport() -> None:
-    from fl_mcp.discover import run
+    from fl_re.discover import run
 
     # dylib=None skips the scrape; live=False skips the passes; so no transport is
     # touched - the static alignment report is still printed as a side effect.
@@ -346,7 +347,7 @@ def test_run_without_dylib_or_live_needs_no_transport() -> None:
 
 
 def test_main_reports_the_profile_persisted_to_out(monkeypatch, tmp_path: Path, capsys) -> None:
-    from fl_mcp import discover as discover_cli
+    from fl_re import discover as discover_cli
 
     merged = _profile_with_dispatcher(handled_max_id=110)
     out = tmp_path / "profile.json"
@@ -359,7 +360,7 @@ def test_main_reports_the_profile_persisted_to_out(monkeypatch, tmp_path: Path, 
 
 
 def test_main_reports_out_readback_not_the_profile_it_requested(monkeypatch, tmp_path: Path, capsys) -> None:
-    from fl_mcp import discover as discover_cli
+    from fl_re import discover as discover_cli
 
     requested = _profile_with_dispatcher(handled_max_id=110)
     persisted = _profile_with_dispatcher(handled_max_id=111)
@@ -380,3 +381,18 @@ def test_main_reports_out_readback_not_the_profile_it_requested(monkeypatch, tmp
     err = capsys.readouterr().err
     assert f"persisted {out}: diff vs baseline:\n  dispatcher.handled_max_id: 109 -> 111" in err
     assert f"persisted {out}: diff vs baseline:\n  dispatcher.handled_max_id: 109 -> 110" not in err
+
+
+def test_shipped_package_never_imports_the_re_toolchain():
+    """fl_re is repo-only (not in the wheel): the runtime importing it would break installs."""
+    import pathlib
+
+    import fl_mcp
+
+    root = pathlib.Path(fl_mcp.__file__).parent
+    offenders = [
+        str(p.relative_to(root))
+        for p in root.rglob("*.py")
+        if any(line.lstrip().startswith(("import fl_re", "from fl_re")) for line in p.read_text().splitlines())
+    ]
+    assert offenders == []

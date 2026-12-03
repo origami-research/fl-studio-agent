@@ -10,8 +10,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from fl_mcp.core.discovery import Command, Response
 from fl_mcp.profile import CapabilityProfile
+
+from fl_re.discovery import Command, Response
 
 DEFAULT_ITERS = 200
 

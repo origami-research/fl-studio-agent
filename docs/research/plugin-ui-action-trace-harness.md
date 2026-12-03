@@ -5,10 +5,10 @@
 This is a design and an inert discovery artifact, not a live probe and not a
 plugin feature. Coverage stays `NONE` in [the coverage map](../24-coverage-map.md).
 
-The artifact is `fl_mcp.passes.action_trace(profile)`. The existing `Plugins`
+The artifact is `fl_re.passes.action_trace(profile)`. The existing `Plugins`
 pass remains in `DEFAULT_PASSES`, so the harness is derived from the same
 per-build dispatcher alignment and profile that the discovery pipeline owns.
-`python -m fl_mcp.discover` prints it, but it emits no `wp_*` command and does
+`python -m fl_re.discover` prints it, but it emits no `wp_*` command and does
 not install a hook, launch FL, drive the UI, or call a dispatcher id.
 
 ## Future orchestrator step

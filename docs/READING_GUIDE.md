@@ -13,7 +13,7 @@ How and when each capability was verified is not prose: it is a `CapabilityTag` 
 | Codec | `flpkit/codec.py` | locate -> decode/encode -> splice -> verify-by-readback |
 | Transport | `fl_mcp/core/transport.py` | frame -> send -> await/drain over the best live carrier |
 | Router | `fl_mcp/core/router.py` | operation + evidence -> first serving lane |
-| Discovery | `fl_mcp/core/discovery.py` | pass spec -> commands -> evidence -> profile update |
+| Discovery | `fl_re/discovery.py` | pass spec -> commands -> evidence -> profile update |
 | Provenance | `fl_mcp/core/provenance.py` | machine-readable verification tags |
 
 The OS/FL-coupled edge lives in `fl_mcp/fl/` (`paths.py`, `process.py`, `install.py`) so the generic pipelines stay portable.
@@ -29,7 +29,7 @@ The OS/FL-coupled edge lives in `fl_mcp/fl/` (`paths.py`, `process.py`, `install
 | Tempo | `flpkit/formats/tempo.py` + `fl_mcp/session/controls.py` | Codec / control wire |
 | Plugin parameters | `fl_mcp/ops/params.py` | Router + Transport |
 | Live bridge writes | `fl_mcp/session/notes.py` + `native/bridge/` executor | Router + Transport |
-| Discovery probes (`wp_*`) | one pass spec each in `fl_mcp/passes/` | Discovery |
+| Discovery probes (`wp_*`) | one pass spec each in `fl_re/passes/` | Discovery |
 | Scene analysis | `fl_mcp/scene.py` | Codec read side |
 | Render | `tests/e2e/test_matrix_render.py` | `fl_mcp/fl/` OS edge |
 | FL path/process/install | `fl_mcp/fl/paths.py`, `process.py`, `install.py` | `fl_mcp/fl/` OS edge |

@@ -79,7 +79,7 @@ Invariants to spot-check:
 - Id 14 (`FPD_SetTimeSig`) carries a POINTER in `value`; nothing may dereference it server-side.
 - A bridge note write causes a context/focus burst tagged in time right after the ack - that is the agent's own echo (L3 tags origin).
 
-## 4. wp_* discovery ops (the folded probe; fl_mcp.discover's native side)
+## 4. wp_* discovery ops (the folded probe; fl_re.discover's native side)
 
 The four probe passes are now ordinary v2 spool/UDP commands through the ONE executor - claimed once in the ledger, answered in `responses/<id>.json`, ack shape `{"id", "ok", "result": {...}, "backend": "bridge"}` (no `op` echo: `SpoolResponse.op` is a closed literal and wp ops ride the `result` field instead).
 

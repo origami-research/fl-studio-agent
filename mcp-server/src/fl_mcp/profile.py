@@ -606,7 +606,7 @@ def profile_gate() -> tuple[bool, str]:
     build = _normalise_build(detected)
     if _packaged_match(build) is not None:
         return True, build.label()
-    return False, f"unsupported {build.label()}; capture a profile with `python -m fl_mcp.discover`"
+    return False, f"unsupported {build.label()}; capture a profile with `python -m fl_re.discover`"
 
 
 # Written by fl-mcp-install --bridge beside the library; same text as profile_detail.

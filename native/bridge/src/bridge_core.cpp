@@ -736,7 +736,7 @@ ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
   if (!outcome.ok) json += ", \"err\": \"" + minijson::Escape(outcome.error) + "\"";
   json += ", \"backend\": \"bridge\"";
   // The discovery result is a JSON object built by bridge_discover; embed it
-  // verbatim (not escaped) so fl_mcp.discover reads structured data, not a
+  // verbatim (not escaped) so fl_re.discover reads structured data, not a
   // stringified blob. Only wp_* ops set it.
   if (!discover_result.empty()) json += ", \"result\": " + discover_result;
   if (op == "capture_start" || op == "capture_stop" || op == "stream_start" || op == "stream_stop") {

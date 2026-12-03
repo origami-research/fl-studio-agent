@@ -163,12 +163,12 @@ def test_doctor_names_an_unknown_fl_build_and_capture_command(tmp_path, monkeypa
     monkeypatch.setattr(
         state_mod,
         "profile_gate",
-        lambda: (False, "unsupported FL 99.0.0 build 1 (arm64); capture a profile with `python -m fl_mcp.discover`"),
+        lambda: (False, "unsupported FL 99.0.0 build 1 (arm64); capture a profile with `python -m fl_re.discover`"),
     )
     report = make_session()[0].doctor()
     assert report.status == "not_ready"
     assert report.note_plane.detail.startswith("unsupported FL 99.0.0")
-    assert "python -m fl_mcp.discover" in report.note_plane.fix
+    assert "python -m fl_re.discover" in report.note_plane.fix
 
 
 def test_doctor_reports_probe_failures_instead_of_raising(tmp_path):
