@@ -105,6 +105,17 @@ def test_a_sound_the_index_does_not_hold_matches_by_name_first(lib):
     assert sounds_mod.search(library, "big hall", kind="preset", limit=1)[0].path == HALL
 
 
+def test_a_sound_named_by_every_word_comes_before_closer_sounds(lib):
+    """"HouseGen CHat 13" ranked Downstream CHat 13 above it by sound, and "french horn" a fiddle
+    above the French Horn sample (2026-12-03): a model that names a sound means that one."""
+    library, _ = lib
+
+    # "909 snare" -> e2: the pad (1.0) and the clap (0.71) sound closer; the snare holds both words.
+    assert [s.path for s in sounds_mod.search(library, "909 snare", limit=3)] == [SNARE, PAD, CLAP]
+    # The query splits into words as a path does: "909-Snare" names it too.
+    assert sounds_mod.search(library, "909-Snare", limit=1)[0].path == SNARE
+
+
 def test_a_name_that_holds_the_words_lifts_a_sound_by_whole_words_only():
     """CLAP does not know "808"; FL's folders do. A word counts where it begins a word of the
     path, so "pad" names "Pads/Warm Pad" and not "Drumpad"."""

@@ -13,10 +13,13 @@ what the loaders and ``fl.read_wav`` take):
 A search ranks by sound: the sound index (sound_index.py) holds each sample's and
 each instrument preset's CLAP embedding, and a query is embedded with the same model
 (sound_model.py), from words ("punchy dry house kick") or from a reference sound
-("sounds like this file"). A sound's score is its cosine similarity to the query,
-plus up to NAME_WEIGHT when its path holds the query's words. A library file the index does not hold (an effect preset,
-a file newer than the index) can only match by name: every word of the query in its
-path; those come first, then the rest by sound.
+("sounds like this file"). A sound whose path holds every word of the query comes
+first: a model that names a sound ("HouseGen CHat 13", "french horn") means that one,
+and CLAP, which ranked such a sample 4th behind a fiddle and an alien SFX preset for
+"french horn", does not know names. A library file the index does not hold (an effect
+preset, a file newer than the index) can match only that way, so it leads them with no
+score. Then come the rest, by sound: a score is the cosine similarity to the query, plus
+up to NAME_WEIGHT for the share of the query's words its path holds.
 """
 
 from __future__ import annotations
@@ -133,7 +136,7 @@ def search(
     not run on) a query matches by name only and every score is None; ``like``
     needs them and raises ValueError.
     """
-    words = query.casefold().split()
+    words = _WORD.findall(query.casefold())
     wanted_plugin = plugin.casefold() if plugin is not None else None
     pool = [
         s for s in listing(lib)
@@ -153,7 +156,7 @@ def search(
             target = text if target is None else target + text
     if like is not None and index is None:
         raise ValueError("the sound index is not installed here, so nothing can be matched by sound; run fl-mcp-install")
-    named = [s for s in pool if words and all(w in s.path.casefold() for w in words)]
+    named = [s for s in pool if words and _named(words, s.path) == 1]
     if target is None:
         return [_described(s, index) for s in named[:limit]] if words else [_described(s, index) for s in pool[:limit]]
     assert index is not None
@@ -161,10 +164,10 @@ def search(
     out = [_described(s, index) for s in named if s.path not in index.row][:limit]
     if indexed and len(out) < limit:
         rows = np.fromiter((index.row[s.path] for s in indexed), dtype=np.int64, count=len(indexed))
-        scores = index.embeddings[rows] @ target
-        if words:
-            scores = scores + NAME_WEIGHT * np.fromiter((_named(words, s.path) for s in indexed), dtype=np.float32)
-        for i in np.argsort(-scores, kind="stable")[: limit - len(out)]:
+        share = np.fromiter((_named(words, s.path) if words else 0.0 for s in indexed), dtype=np.float32)
+        scores = index.embeddings[rows] @ target + NAME_WEIGHT * share
+        # Named by every word first, then by score; lexsort is stable and sorts by its last key first.
+        for i in np.lexsort((-scores, share < 1))[: limit - len(out)]:
             out.append(_described(indexed[i], index, round(float(scores[i]), 3)))
     return out
 

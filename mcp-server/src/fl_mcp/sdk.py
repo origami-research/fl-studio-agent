@@ -533,7 +533,8 @@ class FL:
         ``query`` describes the sound ("punchy dry kick", "warm pad with a slow
         attack"); ``like`` is a reference to match instead or as well: a Sound, a library
         path, or an audio file in your workspace (an fl.audition render, a chop, a file
-        the user attached). Each Sound has
+        the user attached). A sound whose path holds every word of ``query`` comes
+        first ("HouseGen CHat 13", "french horn"), so a name finds its sound. Each Sound has
         ``kind`` ("preset" or "sample"), ``name``, ``plugin``, ``path``, ``score`` (by
         sound, higher is closer; None when it matched by name only: an effect preset,
         which makes no sound alone, or a sound the index lacks; those come first, so
