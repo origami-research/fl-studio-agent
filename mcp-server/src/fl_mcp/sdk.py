@@ -599,7 +599,7 @@ class FL:
         ``output``, a plain file name ending in .wav (by default after ``audio``):
         "song.wav" gives "song-vocals.wav", "song-drums.wav" and so on. Returns the
         stems' paths by name, {"vocals": Path, ...}, which fl.read_wav and
-        Channel.load_sample take. The stems add back up to the input. Takes about 20 s per
+        Channel.load takes. The stems add back up to the input. Takes about 20 s per
         minute of audio; the first call can take about 40 s more while the model loads.
         The song is unchanged.
         """
@@ -730,7 +730,7 @@ class Channel(schemas.Channel):
         """The instrument's parameters with their current values (normalized 0..1).
         ``query`` filters by name substring; ``limit`` caps how many are listed. A sampler
         channel has no instrument plugin, so no parameters, and raises: shape a sample with
-        Channel.set_levels or an effect on its mixer track (Channel.load_preset, then .effect)."""
+        Channel.set_levels or an effect on its mixer track (Channel.load of an effect preset, then .effect)."""
         try:
             args = _ParamsArgs(query=query, limit=limit)
         except ValidationError as exc:
@@ -835,11 +835,11 @@ class MixerTrack(schemas.MixerTrack):
 
     def effect(self, slot: int) -> Effect:
         """The effect in ``slot`` (0..9) of this mixer track, the same Effect fl.mixer and
-        Channel.load_preset(...).effect give: ``params()`` and ``set_param()`` as for a
+        Channel.load(effect preset).effect give: ``params()`` and ``set_param()`` as for a
         channel's instrument, with FL's own text for each value ("-35.4dB", "20.0:1") in
         ``display``. Raises when the slot holds no effect::
 
-            fx = fl.channel("Pad").load_preset("Plugin presets/Effects/Fruity Reeverb 2/Default.fst").effect
+            fx = fl.channel("Pad").load("Plugin presets/Effects/Fruity Reeverb 2/Default.fst").effect
             fx.set_param("Decay time", 0.3)
             fl.mixer[fx.mixer_track].effect(fx.slot).params("decay")
 
@@ -982,7 +982,7 @@ class Track:
 class Effect(MixerEffect):
     """One mixer effect, live: where it is (``mixer_track``, ``slot``), its ``plugin``, and its
     parameters through ``params()`` and ``set_param()``. fl.mixer[n].effect(slot), fl.mixer's ``effects`` and
-    Channel.load_preset(...).effect all give one."""
+    Channel.load(effect preset).effect all give one."""
 
     _fl: FL = PrivateAttr()
 
