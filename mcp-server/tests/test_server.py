@@ -273,6 +273,22 @@ def test_main_logs_to_stderr_at_the_env_level(monkeypatch):
         root.setLevel(saved_level)
 
 
+def test_main_caches_numba_in_the_users_app_data(monkeypatch, tmp_path):
+    """librosa's numba caches beside its source unless told otherwise; the install may be
+    read-only to the user, and on Windows tempfile then retries without end."""
+    monkeypatch.setattr(server.MCPServer, "run", lambda self: None)
+    monkeypatch.setattr(server, "app_data_root", lambda: tmp_path)
+    monkeypatch.delenv("NUMBA_CACHE_DIR", raising=False)
+    root = logging.getLogger()
+    saved_handlers, saved_level = root.handlers[:], root.level
+    try:
+        server.main([])
+    finally:
+        root.handlers[:] = saved_handlers
+        root.setLevel(saved_level)
+    assert os.environ["NUMBA_CACHE_DIR"] == str(tmp_path / "numba")
+
+
 def test_version_flag_answers_without_starting_the_server(monkeypatch, capsys):
     """A person checking an install runs `fl-studio-agent --version`; it must print and
     exit, not start a stdio server that waits on the terminal forever."""

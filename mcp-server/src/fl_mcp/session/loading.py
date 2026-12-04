@@ -47,7 +47,6 @@ from fl_mcp.schemas import ChannelSound, LoadKind, MixerEffect, PlaylistClip
 from .controls import (
     BEATS_PER_BAR,
     FL_LOOP_MODE_SONG,
-    FL_SONGLENGTH_ABSTICKS,
     GENERATOR_SLOT,
     _live_int,
     _live_read,
@@ -314,19 +313,26 @@ def place_audio(session: FLSession, name: str, audio: bytes, bars: list[int]) ->
 
 
 def _place(session: FLSession, path: Path, bars: list[int]) -> list[PlaylistClip]:
-    """FL adds an audio clip where the playlist is positioned: move it to each bar, then load."""
+    """FL adds an audio clip where the playlist is selected: select each bar, then load."""
     _require_bridge(session)
     ppq = _live_int(session, "general.getRecPPQ")
     samples, rate = decode_audio(path.read_bytes())
     beats = len(samples) / rate * session.tempo() / 60.0
+    _stop_in_song_mode(session)
     clips = []
-    for bar in sorted(set(bars)):
-        start = (bar - 1) * BEATS_PER_BAR
-        _move_to(session, start * ppq, bar, ppq)
-        channel = _add_clip_channel(session, path, f"at bar {bar}")
-        clip = PlaylistClip(track=None, start=start, length=beats, channel=channel, arrangement=None)
-        session.record_audio_clip(clip)
-        clips.append(clip)
+    try:
+        for bar in sorted(set(bars)):
+            start = (bar - 1) * BEATS_PER_BAR
+            _select(session, start * ppq, (start + BEATS_PER_BAR) * ppq)
+            if _live_int(session, "arrangement.selectionStart") != start * ppq:
+                raise WriteRejected(f"FL Studio would not select the playlist from bar {bar}. {NOTHING_LOADED}", fix="Retry.")
+            channel = _add_clip_channel(session, path, f"at bar {bar}")
+            clip = PlaylistClip(track=None, start=start, length=beats, channel=channel, arrangement=None)
+            session.record_audio_clip(clip)
+            clips.append(clip)
+    finally:
+        # A selection left behind confines playback to it, and FL keeps the song position inside it.
+        _select(session, 0, 0)
     return clips
 
 
@@ -365,19 +371,19 @@ def add_channel(session: FLSession, sound: str) -> ChannelSound:
     return _load(session, channel, path, sound, "preset", "instrument", plugin)
 
 
-def _move_to(session: FLSession, tick: int, bar: int, ppq: int) -> None:
-    """Stop FL and select the playlist from ``tick``, where FL adds an audio clip.
-    The plugin API has no selection setter: a time marker at the bar, jumped to with select, is one."""
+def _stop_in_song_mode(session: FLSession) -> None:
+    """FL adds an audio clip to the playlist in song mode, with the transport stopped."""
     if _live_int(session, "transport.getLoopMode") != FL_LOOP_MODE_SONG:
         _live_write(session, "transport.setLoopMode", [])
     if _live_read(session, "transport.isPlaying", []):
         _live_write(session, "transport.stop", [])
-    _live_write(session, "arrangement.addAutoTimeMarker", [tick, "Audio clip"])
-    _live_write(session, "arrangement.addAutoTimeMarker", [tick + 4 * ppq, "Audio clip end"])
-    _live_write(session, "transport.setSongPos", [tick + 1, FL_SONGLENGTH_ABSTICKS])
-    _live_write(session, "arrangement.jumpToMarker", [0, True])
-    if _live_int(session, "arrangement.selectionStart") != tick:
-        raise WriteRejected(f"FL Studio would not select the playlist from bar {bar}. {NOTHING_LOADED}", fix="Retry.")
+
+
+def _select(session: FLSession, start: int, end: int) -> None:
+    """Select the playlist from ``start`` to ``end`` ticks, where FL adds an audio clip; equal ticks clear it.
+    arrangement.liveSelection sets the start, then the end (live 2026-12-04, past the song's end too)."""
+    _live_write(session, "arrangement.liveSelection", [start, False])
+    _live_write(session, "arrangement.liveSelection", [end, True])
 
 
 def name_channel(session: FLSession, channel: int, name: str) -> str:

@@ -184,13 +184,13 @@ class LoadingSpool(FakeSpool):
 def box(tmp_path, monkeypatch, patches):
     """A session on the template song with a live FL MCP Bridge and the fake FL
     behind it; the saved song keeps the template's names, whatever FL renames."""
-    live_untargeted_bridge(monkeypatch, tmp_path)
+    stamp = live_untargeted_bridge(monkeypatch, tmp_path)
     project = tmp_path / "agent.flp"
     shutil.copyfile(template_path(), project)
     fl = FakeFL()
     control = FakeControl(hello=HELLO, handlers=fl.handlers())
     spool = LoadingSpool(fl)
-    session, _ = make_session(control=control, transport=spool, project=project)
+    session, _ = make_session(control=control, transport=spool, project=project, clock=lambda: stamp)
     return session, fl, control, spool
 
 
@@ -611,20 +611,29 @@ def test_a_plugin_fl_names_with_an_extra_word_is_the_folders_plugin():
 
 
 def _clip_placer(box):
-    """The session with FL answering a marker-selected audio clip like FL 2026, and the spool that records it."""
+    """The session with FL selecting the playlist and adding an audio clip like FL 2026, and the spool
+    that records it. arrangement.liveSelection(t, False) starts a selection at t and (t, True) ends it
+    there; an end at its start clears it (live 2026-12-04)."""
     session, fl, control, spool = box
-    state = {"mode": 0, "select": -1, "pos": 0}
+    state = {"mode": 0, "select": -1, "start": -1}
+
+    def live_selection(args):
+        time, stop = args
+        if not stop:
+            state.update(start=time, select=-1)
+        else:
+            state.update(select=state["start"] if time > state["start"] else -1)
+
     fl.handlers_extra = {
         "general.getRecPPQ": lambda args: 48,
         "mixer.getCurrentTempo": lambda args: 120000,
         "transport.getLoopMode": lambda args: state["mode"],
         "transport.setLoopMode": lambda args: state.update(mode=1),
         "transport.isPlaying": lambda args: 0,
-        "arrangement.addAutoTimeMarker": lambda args: None,
-        "transport.setSongPos": lambda args: state.update(pos=args[0]),
-        "arrangement.jumpToMarker": lambda args: state.update(select=state["pos"] - 1),
+        "arrangement.liveSelection": live_selection,
         "arrangement.selectionStart": lambda args: state["select"],
     }
+    fl.selection = state
     control.handlers.update(fl.handlers_extra)
     original = spool.await_response
 
@@ -639,10 +648,9 @@ def _clip_placer(box):
     return session, spool
 
 
-def test_an_audio_clip_is_placed_from_a_marker_selection_and_listed_in_the_playlist(box, patches):
-    """FL adds an audio clip at the playlist selection, which only a time marker jumped to with
-    select can set (live 2026-12-03): the clip lands where the selection starts, and its new channel
-    is the readback."""
+def test_an_audio_clip_is_placed_at_the_selected_bar_and_listed_in_the_playlist(box, patches):
+    """FL adds an audio clip where the playlist selection starts (live 2026-12-04: a render from bar 8
+    heard clips placed at bars 9 and 11 at 2 s and 6 s); its new channel is the readback."""
     soundfile.write(patches / COWBELL, np.zeros(44100, dtype="float32"), 44100, format="WAV")
     session, spool = _clip_placer(box)
 
@@ -651,6 +659,20 @@ def test_an_audio_clip_is_placed_from_a_marker_selection_and_listed_in_the_playl
     assert spool.sent_clip == (2 * 4 * 48, str(patches / COWBELL)), "the clip is sent with bar 3 selected"
     assert [(c.start, c.channel) for c in clips] == [(8.0, 5)]
     assert clips[0] in session.playlist()
+
+
+def test_a_place_leaves_no_selection_so_the_next_one_lands_at_its_own_bar(box, patches):
+    """A selection left behind confines playback to it and keeps FL's song position inside it, so the
+    next place re-selected the first bar and was refused (0.1.28 on the arena box)."""
+    soundfile.write(patches / COWBELL, np.zeros(44100, dtype="float32"), 44100, format="WAV")
+    session, spool = _clip_placer(box)
+
+    session.place_sound(COWBELL, [13])
+    assert spool.fl.selection["select"] == -1
+    session.place_sound(COWBELL, [21])
+
+    assert spool.sent_clip[0] == 20 * 4 * 48
+    assert spool.fl.selection["select"] == -1
 
 
 def test_a_loop_with_a_known_tempo_is_stretched_to_the_songs_before_it_is_placed(box, patches, data_root):
@@ -679,7 +701,7 @@ def test_a_loop_with_a_known_tempo_is_stretched_to_the_songs_before_it_is_placed
 
 def test_add_starts_a_channel_with_a_silent_clip_and_turns_it_into_the_preset(live, data_root):
     """FL's one way to a new channel is an audio clip, which gets a channel of its own; the preset loaded into
-    it makes it an instrument (live 2026-12-03). The clip is the engine's silent WAV, and no time marker or
+    it makes it an instrument (live 2026-12-03). The clip is the engine's silent WAV, and no selection or
     transport move is needed to add it."""
     fl, control, spool = live
 

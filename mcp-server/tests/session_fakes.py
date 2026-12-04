@@ -235,13 +235,17 @@ def make_session(
     return session, store
 
 
-def live_untargeted_bridge(monkeypatch, root: Path) -> None:
+def live_untargeted_bridge(monkeypatch, root: Path) -> int:
     """A live Bridge (fresh, compatible heartbeat under ``root``) whose target channel
     the wire cannot verify, so note writes meet the Bridge requirement and the file
-    lane serves them: how the file lane's own tests reach it."""
+    lane serves them: how the file lane's own tests reach it. Returns the heartbeat's
+    stamp: FL re-stamps it every second and this one never does, so a session that must
+    see it fresh through a slow step (numba compiling a stretch) runs on this clock."""
     monkeypatch.setattr(detect_mod, "spool_roots", lambda: [root])
-    heartbeat = f"unix_time={int(time.time())}\nproto={detect_mod.BRIDGE_PROTO}\nabi=ok\npat=-1\nchan=-1\n"
+    stamp = int(time.time())
+    heartbeat = f"unix_time={stamp}\nproto={detect_mod.BRIDGE_PROTO}\nabi=ok\npat=-1\nchan=-1\n"
     (root / detect_mod.BRIDGE_HEARTBEAT_FILE).write_text(heartbeat, encoding="utf-8")
+    return stamp
 
 
 def isolate_spool(monkeypatch) -> None:
