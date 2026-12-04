@@ -117,14 +117,15 @@ jobs:
     steps:
       - uses: astral-sh/setup-uv@v5
       - name: The PyPI release exists
+        # On the simple index uv resolves from: the JSON API serves a version before it does (v0.1.28: JSON
+        # answered, then uvx found no 0.1.28 13 s later).
         run: |
           version=${TAG#v}
           for _ in $(seq 1 30); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/fl-studio-agent/$version/json")
-            [ "$code" = 200 ] && exit 0
+            curl -fsS https://pypi.org/simple/fl-studio-agent/ | grep -q "fl_studio_agent-$version-py3" && exit 0
             sleep 10
           done
-          echo "fl-studio-agent $version is not on PyPI"; exit 1
+          echo "fl-studio-agent $version is not on PyPI's simple index"; exit 1
       - name: uvx runs the released version
         run: |
           out=$(uvx --python 3.12 "fl-studio-agent@${TAG#v}" --version)
