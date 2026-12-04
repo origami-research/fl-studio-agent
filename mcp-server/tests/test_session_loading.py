@@ -37,7 +37,8 @@ from session_fakes import (
 from fl_mcp import errors, sdk
 from fl_mcp import sounds as sounds_mod
 from fl_mcp.actions import ActionLog
-from fl_mcp.fl.install import warm_stretch
+from fl_mcp.fl.install import warm
+from fl_mcp.fl.paths import fl_patches_dir
 from fl_mcp.kernel import wire
 from fl_mcp.schemas import (
     ChannelRoute,
@@ -744,11 +745,21 @@ def test_add_refuses_what_is_not_an_instrument_preset_before_fl_is_asked(live, s
     assert len(fl.channels) == 5
 
 
-def test_the_installer_compiles_the_stretch_place_runs(tmp_path):
-    """fl-mcp-install leaves the server's numba cache holding every function place()'s stretch compiles, so
-    a stretch in a fresh process (the server's first place() of a loop at another tempo) compiles nothing."""
+def test_warming_runs_a_sessions_first_calls_so_the_servers_first_place_compiles_nothing(tmp_path, monkeypatch):
+    """warm() searches the library and stretches the loop it finds in a fresh process, leaving the server's
+    numba cache holding every function place()'s stretch compiles: a stretch in another fresh process (the
+    server's first place() of a loop at another tempo) compiles nothing."""
+    fl = tmp_path / "FL"
+    monkeypatch.setenv("FL_APP", str(fl))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    patches = fl_patches_dir()
+    (patches / "Packs" / "Loops").mkdir(parents=True)
+    soundfile.write(patches / "Packs" / "Loops" / "Drum Loop 120.wav", np.random.default_rng(0).uniform(-0.5, 0.5, (44100, 2)), 44100)
     cache = tmp_path / "numba"
-    assert warm_stretch(cache).status == "OK"
+
+    step = warm(cache)
+
+    assert step.status == "OK", step.detail
     warmed = sorted(p.relative_to(cache) for p in cache.rglob("*") if p.is_file())
     assert any("overlap_add" in p.name for p in warmed)
 

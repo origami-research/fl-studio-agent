@@ -64,7 +64,7 @@ def _no_real_sound_folders(tmp_path_factory, monkeypatch):
 
     monkeypatch.setattr(sound_packs, "download", offline)
     monkeypatch.setattr(sound_search, "download", offline)
-    monkeypatch.setattr(install, "warm_stretch", lambda: InstallStep(status="OK", detail="not in tests"))
+    monkeypatch.setattr(install, "warm", lambda: InstallStep(status="OK", detail="not in tests"))
 
 
 @pytest.fixture

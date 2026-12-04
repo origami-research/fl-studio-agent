@@ -306,7 +306,7 @@ def place_sound(session: FLSession, sound: str, bars: list[int]) -> list[Playlis
 
 def stretched(samples: np.ndarray, rate: float) -> np.ndarray:
     """``samples`` (frames, channels last, as decode_audio returns them) played ``rate`` times as fast, pitch kept.
-    fl-mcp-install compiles this once into the server's numba cache (fl/install.py warm_stretch)."""
+    fl-mcp-install compiles this once into the server's numba cache (fl/install.py warm)."""
     import librosa
 
     return librosa.effects.time_stretch(samples.T, rate=rate).T

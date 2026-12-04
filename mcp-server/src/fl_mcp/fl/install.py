@@ -42,6 +42,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from importlib.resources import files
 from pathlib import Path
@@ -452,20 +453,38 @@ def check_midi_ports() -> InstallStep:
 
 
 # The stretch place() runs on a stereo sound (session/loading.py stretched); mono reads as the same 2-D float32.
-STRETCH = "import numpy; from fl_mcp.session.loading import stretched; stretched(numpy.zeros((22050, 2), numpy.float32), 1.25)"
+# A session's first calls, without FL: the modules the engine imports on first use, a sound search (the
+# library listing, the index and the text model) and a loop's decode and stretch (numba's compiled code).
+WARM = """
+import av, scipy.signal
+import fl_mcp.server
+from fl_mcp import sounds
+from fl_mcp.audio import decode_audio
+from fl_mcp.session.loading import stretched
+lib = sounds.library()
+hits = sounds.search(lib, "drum loop", kind="sample", limit=1)
+if not hits:
+    raise SystemExit(f"no drum loop in the sound library ({lib.stock}, {lib.packs})")
+stretched(decode_audio(sounds.resolve(lib, hits[0].path, "sample").read_bytes())[0], 1.25)
+"""
 
 
-def warm_stretch(cache: Path | None = None) -> InstallStep:
-    """Compile librosa's time stretch into the server's numba cache (``cache``, numba_cache_dir() by
-    default), so the first place() of a loop at another tempo does not wait for numba. A fresh process,
+def warm(cache: Path | None = None) -> InstallStep:
+    """Run a session's first calls once (WARM), so the server's first ones do not wait: numba compiles
+    place()'s stretch into the server's numba cache (``cache``, numba_cache_dir() by default), and the files
+    those calls read are read. fl-mcp-install runs it, and so does a host whose disk is fresh at every boot
+    (a cloud box restored from a snapshot reads each block from storage the first time). A fresh process,
     because numba reads NUMBA_CACHE_DIR once, when it is first imported."""
     cache = numba_cache_dir() if cache is None else cache
     env = {**os.environ, "NUMBA_CACHE_DIR": str(cache)}
-    done = subprocess.run([sys.executable, "-c", STRETCH], env=env, capture_output=True, text=True, check=False)
+    started = time.monotonic()
+    done = subprocess.run([sys.executable, "-c", WARM], env=env, capture_output=True, text=True, check=False)
     if done.returncode != 0:
         last = (done.stderr.strip().splitlines() or [f"exit {done.returncode}"])[-1]
-        return InstallStep(status="FAIL", detail=f"librosa's time stretch failed: {last}")
-    return InstallStep(status="OK", detail=f"librosa's time stretch compiled into {cache}")
+        return InstallStep(status="FAIL", detail=f"a session's first calls failed: {last}")
+    return InstallStep(
+        status="OK", detail=f"a session's first calls ran in {time.monotonic() - started:.0f} s; stretch compiled into {cache}"
+    )
 
 
 def install_all(bridge_library: Path | None = None, *, with_bridge: bool = True) -> dict[str, InstallStep]:
@@ -489,7 +508,7 @@ def install_all(bridge_library: Path | None = None, *, with_bridge: bool = True)
         results["bridge"] = bridge.install_release()
     results["sound_packs"] = sound_packs.install()
     results["sound_search"] = sound_search.install()
-    results["stretch"] = warm_stretch()
+    results["warm"] = warm()
     return results
 
 
