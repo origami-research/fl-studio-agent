@@ -32,7 +32,7 @@ So the engine's record of applied writes is the source of truth for the notes it
   Tempo is read live from FL whenever FL is connected.
   So are channel names, which `fl.channel` and every method that takes a channel resolve against: FL renames channels itself (loading a sample or a preset, stepping a preset), and the project keeps the names it was saved with.
 - **Unknown.** A merge onto a track whose earlier notes the session never saw (no project to read) has no knowable total: the result says `total=None` and nothing is recorded.
-- **Undo.** `fl.undo()` restores the note record and the placed-clip lists to what they were before the call it takes back.
+- **Undo.** `fl.undo()` restores the note record and the placed-clip lists to what they were before the call it takes back. A value write is taken back by writing the value it replaced.
 
 Model-facing text (tool descriptions, results, error messages and fixes, SDK docstrings) never names these internals; `tests/test_clean_traces.py` replays the live runs that motivated this and scans every such string.
 

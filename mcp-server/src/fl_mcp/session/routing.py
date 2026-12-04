@@ -68,6 +68,9 @@ def require_effect(session: FLSession, call: str, track: int, slot: int) -> None
 def route_channel(session: FLSession, channel: int, mixer_track: int) -> ChannelRoute:
     """Send a channel's sound to ``mixer_track`` and return the track FL now routes it to."""
     _require_mixer_track(session, "Channel.route", mixer_track)
+    session._history.take_back(
+        "channels.setTargetFxTrack", [channel, _live_int(session, "channels.getTargetFxTrack", [channel])]
+    )
     _live_write(session, "channels.setTargetFxTrack", [channel, mixer_track])
     confirmed = _live_int(session, "channels.getTargetFxTrack", [channel])
     if confirmed != mixer_track:
@@ -85,6 +88,13 @@ def set_send(
     ``level`` (normalized 0..1), and return FL's readback of that send."""
     for track in (source, target):
         _require_mixer_track(session, "MixerTrack.send", track)
+    was_on = bool(_live_read(session, "mixer.getRouteSendActive", [source, target]))
+    if was_on:  # undo runs these last to first: the send on, FL told, then its level
+        session._history.take_back(
+            "mixer.setRouteToLevel", [source, target, _live_read(session, "mixer.getRouteToLevel", [source, target])]
+        )
+    session._history.take_back("mixer.afterRoutingChanged", [])
+    session._history.take_back("mixer.setRouteTo", [source, target, was_on])
     _live_write(session, "mixer.setRouteTo", [source, target, on])
     _live_write(session, "mixer.afterRoutingChanged", [])
     if level is not None:
@@ -128,9 +138,13 @@ def set_mixer_levels(
     (-1..1), and return FL's readback of both."""
     _require_mixer_track(session, "MixerChannel.set_levels", track)
     landed: list[str] = []
-    for name, op, value in (("volume", "mixer.setTrackVolume", volume), ("pan", "mixer.setTrackPan", pan)):
+    for name, op, get, value in (
+        ("volume", "mixer.setTrackVolume", "mixer.getTrackVolume", volume),
+        ("pan", "mixer.setTrackPan", "mixer.getTrackPan", pan),
+    ):
         if value is None:
             continue
+        session._history.take_back(op, [track, _live_read(session, get, [track]), PICKUP_NONE])
         try:
             _live_write(session, op, [track, value, PICKUP_NONE])
         except errors.ToolError as exc:

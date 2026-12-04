@@ -346,7 +346,14 @@ def test_save_project_requires_control_plane():
 
 
 def test_set_tempo_live_unconfirmed_raises():
-    control = FakeControl(hello=HELLO, handlers={"mixer.setCurrentTempo": lambda args: True})
+    reads = iter([120000])  # the value the write replaces; the readback after it is refused
+    control = FakeControl(
+        hello=HELLO,
+        handlers={
+            "mixer.setCurrentTempo": lambda args: True,
+            "mixer.getCurrentTempo": lambda args: next(reads, ControlResponse(id=1, ok=False, err="no")),
+        },
+    )
     session, _ = make_session(control=control)
 
     with pytest.raises(WriteRejected, match="did not report it back"):
@@ -371,7 +378,10 @@ def test_set_tempo_unsafe_refusal_never_falls_through(monkeypatch, tmp_path, no_
     """The warm-up window after _reload_fl (A6): degrade to the file backend
     here and you have rebuilt the v1 cascade bug."""
     monkeypatch.setattr(flp, "set_tempo", lambda *a: pytest.fail("must not fall through to the file backend"))
-    control = FakeControl(hello=HELLO, handlers={"mixer.setCurrentTempo": lambda args: UNSAFE})
+    control = FakeControl(
+        hello=HELLO,
+        handlers={"mixer.getCurrentTempo": lambda args: 120000, "mixer.setCurrentTempo": lambda args: UNSAFE},
+    )
     session, _ = make_session(control=control, project=tmp_path / "agent.flp")
 
     with pytest.raises(errors.ToolError) as excinfo:
@@ -414,7 +424,14 @@ def test_levels_live_partial_failure_raises_and_never_falls_through(monkeypatch,
         "set_channel_levels",
         lambda *a, **k: pytest.fail("must not fall through to the file backend"),
     )
-    control = FakeControl(hello=HELLO, handlers={"channels.setChannelVolume": lambda args: True})
+    control = FakeControl(
+        hello=HELLO,
+        handlers={
+            "channels.getChannelVolume": lambda args: 0.8,
+            "channels.getChannelPan": lambda args: 0.0,
+            "channels.setChannelVolume": lambda args: True,
+        },
+    )
     session, _ = make_session(control=control, project=tmp_path / "agent.flp")
 
     with pytest.raises(WriteRejected, match="KEPT: volume"):
@@ -811,3 +828,41 @@ def test_session_reload_refuses_without_touching_lifecycle(monkeypatch, tmp_path
 
     assert excinfo.value.category == "file_lane_requires_reload"
     assert reloads == []
+
+
+def test_undo_writes_back_the_tempo_and_levels_a_write_replaced():
+    """Each value write reads what it replaces and undo writes it back (FL's undo leaves values)."""
+    state = {"history_pos": 0, "history_count": 0, "history_last": 0, "history_hint": ""}
+    values = {"tempo": 120000, "volume": 0.8, "pan": 0.1}
+
+    def put(key, step=1):
+        def handler(args):
+            values[key] = args[0] if key == "tempo" else args[1]
+            state["history_pos"] += step
+            return True
+
+        return handler
+
+    control = FakeControl(
+        hello=HELLO,
+        handlers={
+            "state.undo_probe": lambda args: state,
+            "mixer.getCurrentTempo": lambda args: values["tempo"],
+            "mixer.setCurrentTempo": lambda args: put("tempo")([int(args[0] * 1000)]),
+            "channels.getChannelVolume": lambda args: values["volume"],
+            "channels.setChannelVolume": put("volume"),
+            "channels.getChannelPan": lambda args: values["pan"],
+            "channels.setChannelPan": put("pan"),
+            "channels.getChannelPitch": lambda args: 0,
+            "general.undoUp": lambda args: state.update(history_last=state["history_last"] + 1),
+        },
+    )
+    session, _ = make_session(control=control)
+    mark = session.undo_mark()
+
+    session.set_tempo(90.0)
+    session.set_channel_levels(2, volume=0.3, pan=-0.5)
+    assert values == {"tempo": 90000, "volume": 0.3, "pan": -0.5}
+
+    assert session.undo(to=mark) == 2
+    assert values == {"tempo": 120000, "volume": 0.8, "pan": 0.1}

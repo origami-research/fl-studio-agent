@@ -377,12 +377,13 @@ windows. A trial FL Studio cannot save.
 
 ### `fl.undo() -> None`
 
-Take back your last change to the song, with FL's own undo: one fl call, however
-many steps FL made for it, and again for the one before. It takes back note writes,
-a cleared track, a placed audio clip, and a sound loaded into a channel. FL's undo
-does not revert a placed pattern clip, an added channel, levels, routing, sends,
-effects, the tempo or a new pattern: fl.undo raises and changes nothing when one is in
-the way, so set those back with the call that made them. Renders and checks changed
+Take back your last change to the song: one fl call, however many steps FL made for
+it, and again for the one before. Note writes, a cleared track, a placed audio clip and a
+loaded sound go back through FL's own undo; levels, routing, sends, the tempo and plugin
+parameters are written back to the value they replaced. FL has no undo for a placed
+pattern clip, an added channel, an added effect or a new pattern: fl.undo raises and
+changes nothing when one of the first three is in the way (a new pattern leaves no step
+for fl to see, so undo leaves it), so set those back yourself. Renders and checks changed
 nothing, so undo goes past them. FL keeps 100 steps, and a solo render uses dozens. Raises
 when you have changed nothing, or when someone edited in FL's own windows since.
 
@@ -397,10 +398,10 @@ Try changes and take them back when the block ends, unless you keep them::
         if good:
             d.keep()
 
-Every change made inside is undone with FL's own undo, as fl.undo takes back each,
-also when the block raises; ``d.keep()`` keeps them all. Renders inside the block
-play the draft. It raises on exit, taking back nothing, when the block made a change
-fl.undo cannot revert.
+Every change made inside is taken back as fl.undo takes back each, also when the
+block raises; ``d.keep()`` keeps them all. Renders inside the block play the draft.
+It raises on exit, taking back nothing, when the block made a change fl.undo cannot
+revert.
 
 ## Guides
 

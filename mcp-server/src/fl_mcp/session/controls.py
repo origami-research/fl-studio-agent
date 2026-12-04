@@ -563,6 +563,7 @@ def set_tempo(session: FLSession, bpm: float) -> float:
     which would need FL killed and reopened and would lose its unsaved work."""
     if session._ensure_hello() is None or session.control is None:
         raise session.not_answering("mixer.setCurrentTempo", LIVE_ANSWER_SECONDS, "the tempo was not changed")
+    session._history.take_back("mixer.setCurrentTempo", [_live_int(session, "mixer.getCurrentTempo") / 1000.0, 1])
     resp = session.link.request("mixer.setCurrentTempo", [bpm, 1], timeout=LIVE_ANSWER_SECONDS)
     if not resp.ok:
         # Unsafe-at-current-time means busy (warm-up window after a
@@ -580,6 +581,13 @@ def set_tempo(session: FLSession, bpm: float) -> float:
             fix="Read fl.tempo, and set the tempo again if it is not what you want.",
         )
     return float(readback.ret) / 1000.0
+
+
+_CHANNEL_LEVEL_READS = (
+    ("volume", "channels.getChannelVolume", lambda channel: [channel, False]),  # 0..1, not dB
+    ("pan", "channels.getChannelPan", lambda channel: [channel]),
+    ("pitch_semitones", "channels.getChannelPitch", lambda channel: [channel, PITCH_SEMITONES]),
+)
 
 
 def set_channel_levels(
@@ -604,9 +612,11 @@ def set_channel_levels(
         ("pitch_semitones", "channels.setChannelPitch", [channel, pitch_semitones, PITCH_SEMITONES, PICKUP_NONE]),
     ]
     applied: list[str] = []
-    for field_name, op, args in requested:
+    for (field_name, op, args), (_, get, get_args) in zip(requested, _CHANNEL_LEVEL_READS):
         if args[1] is None:
             continue
+        put = [channel, _live_read(session, get, get_args(channel)), *args[2:]]
+        session._history.take_back(op, put)
         resp = session.link.request(op, args, timeout=LIVE_ANSWER_SECONDS)
         if not resp.ok:
             if errors.is_operation_unsafe(resp.err or ""):
@@ -619,12 +629,8 @@ def set_channel_levels(
         applied.append(field_name)
 
     readbacks = {}
-    for field_name, op, args in (
-        ("volume", "channels.getChannelVolume", [channel, False]),  # 0..1, not dB
-        ("pan", "channels.getChannelPan", [channel]),
-        ("pitch_semitones", "channels.getChannelPitch", [channel, PITCH_SEMITONES]),
-    ):
-        resp = session.link.request(op, args, timeout=LIVE_ANSWER_SECONDS)
+    for field_name, op, get_args in _CHANNEL_LEVEL_READS:
+        resp = session.link.request(op, get_args(channel), timeout=LIVE_ANSWER_SECONDS)
         if not resp.ok or resp.ret is None:
             raise WriteRejected(
                 f"FL Studio took the levels but did not report {op} back ({resp.err}).",
@@ -835,6 +841,10 @@ def set_plugin_param(
     name = str(_live_read(session, "plugins.getParamName", [index, channel, slot]))
     requested = _resolve_value(value, _spec(model, index, name))
 
+    session._history.take_back(
+        "plugins.setParamValue",
+        [float(_live_read(session, "plugins.getParamValue", [index, channel, slot])), index, channel, slot, PICKUP_NONE],
+    )
     # FL's generic plugin API is positional: value first, then the index
     # advertised by getParamCount/getParamName/getParamValue.
     session.link.call(

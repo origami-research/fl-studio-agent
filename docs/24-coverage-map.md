@@ -59,7 +59,7 @@ Capability acquisition is governed by the [capability acquisition model](33-capa
 | Mixer read (tracks, effects, sends) | live wire | T3 | 2026-11-03: `fl.mixer`, one composite controller read (`state.mixer`, controller 0.2.2) of the tracks in use: the master, tracks a channel plays into, tracks with an effect or a new name, and tracks those send to; sends are scanned only from tracks in use. LIVE-UNVERIFIED until the PR's box run. |
 | Playlist and patterns read | file / live wire | T2 | 2026-11-03: `fl.playlist` is the clips of the song FL opened; since 2026-11-09 followed by the clips `Pattern.place` and `Pattern.automate` added this session (FL has no clip getter). `fl.patterns` reads number, name and length live. |
 | Scene analysis (key/digest) | file | T2 | covered (get_scene) |
-| Undo / redo control | `fl.undo()`, `with fl.draft()` (2026-12-03) | T3 | take back note writes, clear, placed audio clips and loaded sounds; refuse the rest ([measured](research/undo-live-2026-12-03.md)); redo unbuilt |
+| Undo / redo control | `fl.undo()`, `with fl.draft()` (2026-12-03) | T3 | take back note writes, clear, placed audio clips and loaded sounds through FL's undo, and levels, routing, sends, tempo and plugin params by writing the old value back; refuse added channels, pattern clips and effects ([measured](research/undo-live-2026-12-03.md)); redo unbuilt |
 
 ## Enablers (T4) - not features, but they gate scale/safety
 

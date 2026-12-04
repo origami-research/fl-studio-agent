@@ -201,6 +201,24 @@ def test_a_send_applies_its_routing_change_then_its_level_and_reads_both_back():
     ]
 
 
+def test_a_send_notes_the_writes_that_put_back_the_send_it_replaced():
+    """Undo runs them last to first: the send on, FL told, then its level."""
+    mixer = FakeMixer()
+    mixer.sends[(2, 5)] = True
+    mixer.levels[(2, 5)] = 0.3
+    session, _ = session_with(mixer)
+
+    with session._history.record("set_send"):
+        session.set_send(2, 5, on=False)
+        noted = list(session._history._inverse)
+
+    assert noted == [
+        ("mixer.setRouteToLevel", [2, 5, 0.3]),
+        ("mixer.afterRoutingChanged", []),
+        ("mixer.setRouteTo", [2, 5, True]),
+    ]
+
+
 def test_a_send_without_a_level_keeps_fls_level():
     session, control = session_with(FakeMixer())
 
@@ -253,7 +271,14 @@ def test_a_mixer_tracks_volume_and_pan_are_set_then_both_read_back():
     session, control = session_with(mixer)
 
     assert session.set_mixer_levels(4, volume=0.7, pan=-0.25) == MixerLevels(mixer_track=4, volume=0.7, pan=-0.25)
-    assert ops(control)[-4:] == ["mixer.setTrackVolume", "mixer.setTrackPan", "mixer.getTrackVolume", "mixer.getTrackPan"]
+    assert ops(control)[-6:] == [
+        "mixer.getTrackVolume",
+        "mixer.setTrackVolume",
+        "mixer.getTrackPan",
+        "mixer.setTrackPan",
+        "mixer.getTrackVolume",
+        "mixer.getTrackPan",
+    ]
 
 
 def test_a_volume_alone_leaves_the_pan_and_reports_fls():

@@ -6,10 +6,17 @@ reports where the ring points (``history_pos``) and how many steps are undone (`
 so the position is the pointer less the undone steps, modulo 100, and ``general.undoUp`` moves one
 step back (``general.undo`` toggles, so a second one redoes). The ledger holds each call's position
 before and after it and the session's caches before it, so undoing to a position puts FL and those
-caches back together. Only some writes are steps FL's undo reverts (docs/research/undo-live-2026-12-03.md):
-the ledger refuses to undo past one that is not, and steps over a render. When FL's position is not
-where the ledger's last call left it, someone edited in FL's own windows, and fl cannot tell which
-steps are its own: the ledger is dropped and an undo is refused rather than guessed.
+caches back together. Only some writes are steps FL's undo reverts (docs/research/undo-live-2026-12-03.md).
+A value write (levels, routing, a send, the tempo, a plugin parameter) is not: FL records its step
+and undoing the step leaves the value, so the write reads the value it replaces and hands it to
+``take_back`` as the controller write that puts it back, and undo runs those writes itself, back to
+front among the calls' ``undoUp`` steps. Every inverse write appends steps and drops FL's undone
+ones, so a call weighs its steps twice when it has an inverse: the ledger keeps only calls whose
+steps and inverse steps together fit the ring, so undo's last ``undoUp`` run always lands on the
+position it was asked for. The ledger refuses to undo past a write that is neither, and steps over a
+render. When FL's position is not where the ledger's last call left it, someone edited in FL's own
+windows, and fl cannot tell which steps are its own: the ledger is dropped and an undo is refused
+rather than guessed.
 """
 
 from __future__ import annotations
@@ -34,7 +41,7 @@ RING = 100  # FL's undo history length
 RENDERS = frozenset({"render_wav", "check", "audition"})
 
 # The writes whose FL steps `general.undoUp` reverts, measured live on FL 2026 (the research note).
-# Every other write's steps leave FL as it is when undone, so undo refuses to go past one.
+# A write outside it has to leave an inverse (``History.take_back``), or undo refuses to go past it.
 REVERTS = frozenset({"write_notes", "clear_notes", "place_sound", "load_sound"})
 
 
@@ -44,12 +51,25 @@ def _nothing() -> errors.ToolError:
     )
 
 
+Write = tuple[str, list[Any]]  # a controller op and its arguments
+
+
 @dataclass(frozen=True)
 class _Call:
     before: int
     after: int
     action: str
     caches: Any
+    inverse: tuple[Write, ...] = ()  # the writes that put back what the call replaced, in call order
+
+    @property
+    def undoable(self) -> bool:
+        return self.action in REVERTS or bool(self.inverse)
+
+    @property
+    def weight(self) -> int:
+        """FL ring slots undoing the call can use: its steps, and again for its inverse writes."""
+        return (self.after - self.before) % RING * (2 if self.inverse else 1)
 
     @property
     def changes_song(self) -> bool:
@@ -62,11 +82,17 @@ class History:
         self._snapshot = snapshot
         self._restore = restore
         self._calls: list[_Call] = []
+        self._inverse: list[Write] = []
 
     def position(self) -> int:
         """FL's undo position: the steps in its history, less those undone."""
         read = self._link.call("state.undo_probe")
         return (int(read["history_pos"]) - int(read["history_last"])) % RING
+
+    def take_back(self, op: str, args: list[Any]) -> None:
+        """Note, before the write inside the current call, the controller write that puts back the
+        value it replaces."""
+        self._inverse.append((op, args))
 
     @contextmanager
     def record(self, action: str) -> Iterator[None]:
@@ -81,13 +107,14 @@ class History:
         if self._calls and self._calls[-1].after != before:
             self._calls.clear()
         caches = self._snapshot()
+        self._inverse = []
         try:
             yield
         finally:
             after = self.position()
             if after != before:
-                self._calls.append(_Call(before, after, action, caches))
-                while sum((c.after - c.before) % RING for c in self._calls) >= RING:
+                self._calls.append(_Call(before, after, action, caches, tuple(self._inverse)))
+                while sum(c.weight for c in self._calls) >= RING:
                     del self._calls[0]  # the oldest steps have left FL's ring
 
     def mark(self) -> int:
@@ -117,15 +144,19 @@ class History:
         if start is None:
             raise errors.invalid_argument("fl.undo", "that position is not one fl's calls left FL at")
         taken = self._calls[start:]
-        stuck = next((c.action for c in taken if c.changes_song and c.action not in REVERTS), None)
+        stuck = next((c.action for c in taken if c.changes_song and not c.undoable), None)
         if stuck:
             raise errors.ToolError(
                 "fl_api_error",
                 f"FL's undo does not revert {stuck}, and nothing was undone.",
                 "Set it back with the call that made it.",
             )
-        for _ in range((now - to) % RING):
-            self._link.command("general.undoUp")
+        for call in reversed(taken):
+            if call.action in REVERTS:
+                self._step_back_to(call.before)
+            for op, args in reversed(call.inverse):
+                self._link.command(op, args)
+        self._step_back_to(to)
         if (landed := self.position()) != to:
             raise errors.ToolError(
                 "fl_api_error", f"FL's undo moved to step {landed}, not {to}.", "Read FL's state before changing anything."
@@ -133,3 +164,7 @@ class History:
         self._restore(taken[0].caches)
         del self._calls[start:]
         return sum(c.changes_song for c in taken)
+
+    def _step_back_to(self, target: int) -> None:
+        for _ in range((self.position() - target) % RING):
+            self._link.command("general.undoUp")

@@ -14,16 +14,22 @@ class Ring:
     def __init__(self) -> None:
         self.pos = 0
         self.last = 0
+        self.values: dict[str, float] = {}
 
     def step(self, n: int = 1) -> None:
-        self.pos = (self.pos + n) % RING
+        """A new write: FL drops the undone steps, then appends its own."""
+        self.pos = (self.pos - self.last + n) % RING
         self.last = 0
 
     def call(self, op: str):
         assert op == "state.undo_probe"
         return {"history_pos": self.pos, "history_count": min(self.pos, RING), "history_last": self.last}
 
-    def command(self, op: str) -> None:
+    def command(self, op: str, args=None) -> None:
+        if op == "set":  # a value write: one step FL's undo does not revert
+            self.values[args[0]] = args[1]
+            self.step()
+            return
         assert op == "general.undoUp"
         self.last += 1
 
@@ -97,7 +103,74 @@ def test_undo_refuses_when_fl_was_edited_elsewhere(history, ring, cache):
         history.undo(None)  # the ledger is dropped, not guessed
 
 
-@pytest.mark.parametrize("action", ["set_channel_levels", "add_channel", "set_tempo", "route_channel", "place"])
+def set_value(history, ring, key, value, action="set_tempo"):
+    with history.record(action):
+        history.take_back("set", [key, ring.values.get(key)])
+        ring.command("set", [key, value])
+
+
+def test_undo_after_a_value_write_puts_the_old_value_back(history, ring):
+    ring.values["level"] = 0.8
+    set_value(history, ring, "level", 0.2, "set_channel_levels")
+
+    assert history.undo(None) == 1
+    assert ring.values["level"] == 0.8
+    assert history.position() == 0
+
+
+def test_a_draft_over_a_note_write_and_a_tempo_change_restores_both(history, ring, cache):
+    ring.values["tempo"] = 120
+    mark = history.mark()
+    write(history, ring, cache)
+    set_value(history, ring, "tempo", 90)
+
+    assert history.undo(mark) == 2
+    assert ring.values["tempo"] == 120
+    assert cache == {"notes": 0}
+    assert history.position() == mark
+
+
+def test_inverses_run_back_to_front_among_the_undo_steps(history, ring, cache):
+    ring.values["tempo"] = 120
+    set_value(history, ring, "tempo", 100)
+    write(history, ring, cache)
+    set_value(history, ring, "tempo", 90)
+    seen = []
+    command = ring.command
+    ring.command = lambda op, args=None: (seen.append((op, args)), command(op, args))[1]
+
+    history.undo(0)
+
+    undo = ("general.undoUp", None)
+    assert seen == [("set", ["tempo", 100]), undo, undo, undo, ("set", ["tempo", 120]), undo, undo]
+    assert ring.values["tempo"] == 120
+
+
+def test_an_earlier_note_write_is_still_undone_after_a_value_undo(history, ring, cache):
+    write(history, ring, cache)
+    set_value(history, ring, "level", 0.2, "set_channel_levels")
+
+    assert history.undo(None) == 1
+    assert history.undo(None) == 1
+    assert cache == {"notes": 0}
+    assert history.position() == 0
+
+
+def test_an_inverse_write_never_pushes_the_calls_it_undoes_out_of_the_ring(history, ring, cache):
+    start = history.mark()
+    write(history, ring, cache, steps=40)
+    set_value(history, ring, "level", 1, "set_channel_levels")  # 40 + 2 x 1 steps
+    set_value(history, ring, "level", 2, "set_channel_levels")
+    write(history, ring, cache, steps=30)
+    for _ in range(20):
+        set_value(history, ring, "level", 3, "set_channel_levels")  # weight 2 each: the first calls leave the ledger
+
+    with pytest.raises(errors.ToolError, match="not one"):
+        history.undo(start)
+    assert history.undo(None) == 1
+
+
+@pytest.mark.parametrize("action", ["add_channel", "place"])
 def test_undo_refuses_a_write_fl_does_not_revert_and_moves_nothing(history, ring, cache, action):
     write(history, ring, cache)
     write(history, ring, cache, action)
