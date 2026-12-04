@@ -142,9 +142,12 @@ class _PatternArgs(BaseModel):
     pattern: SdkPatternRef
 
 
-class _PlaceArgs(BaseModel):
-    pattern: SdkPatternRef
+class _BarsArgs(BaseModel):
     bars: SdkBar | Annotated[list[SdkBar], Field(min_length=1)]
+
+
+class _PlaceArgs(_BarsArgs):
+    pattern: SdkPatternRef
 
 
 class _AutomateArgs(BaseModel):
@@ -249,6 +252,51 @@ class Stems(list[Render]):
         return f"Stems({list.__repr__(self)}, skipped={getattr(self, 'skipped', ())!r})"
 
 
+def _workspace_audio(sound: Sound | str | Path, call: str) -> Path | None:
+    """The sound as an audio file in the workspace, or None when it is a library sound."""
+    if isinstance(sound, Sound) or not Path(sound).is_file():
+        return None
+    file = Path(sound)
+    if file.stat().st_size > MAX_AUDIO_BYTES:
+        raise errors.invalid_argument(call, f"{file.name} is over {MAX_AUDIO_BYTES >> 20} MB; use a shorter or smaller file")
+    return file
+
+
+class Playlist(list[PlaylistClip]):
+    """The playlist's clips (see fl.playlist), and the way to add audio to it."""
+
+    def __init__(self, fl: FL) -> None:
+        super().__init__(fl._session.playlist())
+        self._fl = fl
+
+    def place(self, sound: Sound | str | Path, bars: int | Sequence[int]) -> list[PlaylistClip]:
+        """Put an audio file in the song at each of ``bars`` as an audio clip: a Sound from
+        ``fl.sounds()`` (a sample, such as a stock loop or vocal), its path, or the path of any
+        audio file in your workspace, such as a chop, a stretched loop or a stem from
+        fl.separate (WAV, FLAC, AIFF, MP3, Ogg, Opus, M4A or WebM). It plays from the bar,
+        on a playlist track FL picks, and a render plays it. Adds a clip each time, so give
+        every bar in one call and place a file once per bar. fl cannot move or remove a
+        clip. Returns each clip with its start and length in beats; track is None, FL does
+        not report an audio clip's track.
+        """
+        try:
+            args = _BarsArgs(bars=bars if isinstance(bars, int) else list(bars))
+        except ValidationError as exc:
+            raise errors.invalid_argument("Playlist.place", str(exc)) from None
+        bars_list = [args.bars] if isinstance(args.bars, int) else args.bars
+        if not isinstance(sound, Sound | str | Path):
+            raise errors.invalid_argument(
+                "Playlist.place", f"pass a Sound from fl.sounds(), its path, or an audio file's path, not {sound!r}"
+            )
+        if (file := _workspace_audio(sound, "Playlist.place")) is not None:
+            return self._fl._session.place_audio(file.name, file.read_bytes(), bars_list)
+        try:
+            path = _LoadArgs(sound=sound if isinstance(sound, Sound) else str(sound)).path
+        except ValidationError as exc:
+            raise errors.invalid_argument("Playlist.place", str(exc)) from None
+        return self._fl._session.place_sound(path, bars_list)
+
+
 class Channels(list["Channel"]):
     """fl.channels: a list of Channel, printed one per line."""
 
@@ -340,12 +388,13 @@ class FL:
         return MixerTracks(self)
 
     @property
-    def playlist(self) -> list[PlaylistClip]:
+    def playlist(self) -> Playlist:
         """The playlist's clips, read as fl's own description says: those in the song FL
-        opened, then those added this session with Pattern.place and Pattern.automate: track (None
-        when FL did not report it), start and length in beats, and the pattern (or audio
-        channel) each plays."""
-        return self._session.playlist()
+        opened, then those added this session with Pattern.place, Pattern.automate and
+        fl.playlist.place: track (None when FL did not report it), start and length in beats,
+        and the pattern (or audio channel) each plays. fl.playlist.place(sound, bars) adds an
+        audio file as a clip."""
+        return Playlist(self)
 
     @property
     def patterns(self) -> list[PatternInfo]:
@@ -694,12 +743,7 @@ class Channel(schemas.Channel):
         kind: LoadKind = sound.kind if isinstance(sound, Sound) else "preset" if is_preset_path(path) else "sample"
         # Anything that is not a file in the workspace is a library sound: a guessed name
         # ("909 Kick") is refused by the engine naming the closest real ones.
-        if kind == "sample" and not isinstance(sound, Sound) and Path(path).is_file():
-            file = Path(path)
-            if file.stat().st_size > MAX_AUDIO_BYTES:
-                raise errors.invalid_argument(
-                    "Channel.load", f"{file.name} is over {MAX_AUDIO_BYTES >> 20} MB; load a shorter or smaller file"
-                )
+        if kind == "sample" and (file := _workspace_audio(sound, "Channel.load")) is not None:
             return self._fl._session.load_audio(self.index, file.name, file.read_bytes())
         try:
             args = _LoadArgs(sound=path)

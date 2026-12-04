@@ -881,11 +881,28 @@ int main() {
     if (host.loaded_names.size() == 1) CHECK(host.loaded_names[0] == sample);  // FL reads the path verbatim
     CHECK(Contains(loaded.ack_json, "via FHD_LoadInChannel"));
 
+    // load_audio_clip is the same hand-off through FHD_LoadAudioClip (playlist audio clip).
+    MockHost clip_host;
+    bridge_core::ExecResult clipped = bridge_core::ExecuteCommand(
+        clip_host.as_host(), 7, roots, bridge_core::kDefaultPPQ,
+        "{\"proto\":2,\"id\":305,\"op\":\"load_audio_clip\",\"args\":{\"path\":\"" + minijson::Escape(sample) + "\"}}",
+        nullptr);
+    CHECK(clipped.outcome.ok);
+    CHECK(Contains(clipped.ack_json, "\"op\": \"load_audio_clip\""));
+    CHECK(Contains(clipped.ack_json, "via FHD_LoadAudioClip"));
+    CHECK(clip_host.calls.size() == 2);  // FHD_LoadAudioClip, then FHD_SetDirty
+    if (clip_host.calls.size() == 2) {
+      CHECK(clip_host.calls[0].id == FHD_LoadAudioClip);
+      CHECK(clip_host.calls[0].index == 0);
+    }
+    CHECK(clip_host.loaded_names.size() == 1);
+
     // A missing file, a missing path, or a non-string path never reaches FL.
     const char *refused[] = {
         "{\"proto\":2,\"id\":302,\"op\":\"load_in_channel\",\"args\":{\"path\":\"/no/such/file.wav\"}}",
         "{\"proto\":2,\"id\":303,\"op\":\"load_in_channel\",\"args\":{}}",
         "{\"proto\":2,\"id\":304,\"op\":\"load_in_channel\",\"args\":{\"path\":5}}",
+        "{\"proto\":2,\"id\":306,\"op\":\"load_audio_clip\",\"args\":{\"path\":\"/no/such/file.wav\"}}",
     };
     for (const char *command : refused) {
       MockHost untouched;

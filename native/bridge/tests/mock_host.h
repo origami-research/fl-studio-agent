@@ -70,7 +70,7 @@ class MockHost : public fl_mock::FpcHost {
       c.count = p->Count;
       for (int i = 0; i < p->Count; ++i) c.notes.push_back(p->NoteParams[i]);
       chords.push_back(std::move(c));
-    } else if (id == FHD_LoadInChannel && value != 0) {
+    } else if ((id == FHD_LoadInChannel || id == FHD_LoadAudioClip) && value != 0) {
       // Read as FL reads it: bytes up to the first zero (a one-byte scan on both platforms).
       const char *name = reinterpret_cast<const char *>(value);
       loaded_names.emplace_back(name);

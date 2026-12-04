@@ -116,7 +116,7 @@ bool Contains(const std::vector<int> &ids, int id) {
 // would fail the server's validation, so anything else is reported as op-less.
 bool IsKnownOp(const std::string &op) {
   return op == "add_notes" || op == "clear_notes" || op == "ping" || op == "load_in_channel" ||
-         op == "capture_start" || op == "capture_stop" || op == "stream_start" || op == "stream_stop";
+         op == "load_audio_clip" || op == "capture_start" || op == "capture_stop" || op == "stream_start" || op == "stream_stop";
 }
 
 // A regular file at a UTF-8 path. FL may raise a dialog for a name it cannot
@@ -691,13 +691,17 @@ ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
         }
       }
     }
-  } else if (op == "load_in_channel") {
+  } else if (op == "load_in_channel" || op == "load_audio_clip") {
+    // FHD_LoadAudioClip (id 42) sends the file to the playlist at its selection; both take the file name as
+    // FL reads it, in Value.
+    const bool clip = op == "load_audio_clip";
+    const int host_call = clip ? FHD_LoadAudioClip : FHD_LoadInChannel;
     const minijson::Value *args = command.Get("args");
     const minijson::Value *path = args != nullptr ? args->Get("path") : nullptr;
     if (host == nullptr) {
       outcome.error = "no plugin host";
     } else if (path == nullptr || path->type != minijson::Type::String) {
-      outcome.error = "load_in_channel requires a file path";
+      outcome.error = op + " requires a file path";
     } else {
       // Owned here and alive until FL returns: FL reads the name during the call.
       // Built first: the file check below needs valid UTF-8 (MSVC's u8path throws on bad input).
@@ -707,17 +711,16 @@ ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
       } else if (!IsRegularFile(path->text)) {
         outcome.error = "no file at " + path->text;
       } else {
-        Trace("FHD_LoadInChannel:enter", id, 0);
+        Trace(clip ? "FHD_LoadAudioClip:enter" : "FHD_LoadInChannel:enter", id, 0);
         // Index 0: FL's handler never reads it (decoded on both platforms; 0, 1,
         // 2 and -1 loaded alike live on Windows).
-        fl_abi::HostDispatch(host, host_tag, FHD_LoadInChannel, 0,
-                             reinterpret_cast<std::intptr_t>(name.bytes.data()));
-        Trace("FHD_LoadInChannel:return", id, 0);
+        fl_abi::HostDispatch(host, host_tag, host_call, 0, reinterpret_cast<std::intptr_t>(name.bytes.data()));
+        Trace(clip ? "FHD_LoadAudioClip:return" : "FHD_LoadInChannel:return", id, 0);
         fl_abi::HostDispatch(host, host_tag, FHD_SetDirty, 0, 0);
         outcome.ok = true;
-        // FL returns nothing and loads into every selected channel; the server
-        // selects one channel first and reads the result back itself.
-        summary = "sent " + path->text + " to the selected channel via FHD_LoadInChannel";
+        // FL returns nothing; the server selects the channel (or playlist position) first and reads
+        // the result back itself.
+        summary = "sent " + path->text + " via " + (clip ? "FHD_LoadAudioClip" : "FHD_LoadInChannel");
       }
     }
   } else {

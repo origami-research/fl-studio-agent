@@ -600,3 +600,43 @@ def test_a_plugin_fl_names_with_an_extra_word_is_the_folders_plugin():
     assert not loading_mod._same_plugin("SimSynth", "SimSynth Live")
     assert not loading_mod._same_plugin("Sytrus", "Sy")
     assert not loading_mod._same_plugin(None, "Sytrus")
+
+
+# -- playlist audio clips ---------------------------------------------------------------
+
+
+def test_an_audio_clip_is_placed_from_a_marker_selection_and_listed_in_the_playlist(box, patches):
+    """FL adds an audio clip at the playlist selection, which only a time marker jumped to with
+    select can set (live 2026-12-03): the clip lands where the selection starts, and its new channel
+    is the readback."""
+    session, fl, control, spool = box
+    soundfile.write(patches / COWBELL, np.zeros(44100, dtype="float32"), 44100, format="WAV")
+    state = {"mode": 0, "select": -1, "pos": 0}
+    fl.handlers_extra = {
+        "general.getRecPPQ": lambda args: 48,
+        "mixer.getCurrentTempo": lambda args: 120000,
+        "transport.getLoopMode": lambda args: state["mode"],
+        "transport.setLoopMode": lambda args: state.update(mode=1),
+        "transport.isPlaying": lambda args: 0,
+        "arrangement.addAutoTimeMarker": lambda args: None,
+        "transport.setSongPos": lambda args: state.update(pos=args[0]),
+        "arrangement.jumpToMarker": lambda args: state.update(select=state["pos"] - 1),
+        "arrangement.selectionStart": lambda args: state["select"],
+    }
+    control.handlers.update(fl.handlers_extra)
+    original = spool.await_response
+
+    def respond(command, timeout):
+        if command.op != "load_audio_clip":
+            return original(command, timeout)
+        spool.sent_clip = (state["select"], spool.sent[-1][1]["path"])
+        fl.channels.append({"name": "808 Cowbell", "type": 4, "plugin": None, "fx": 0})
+        return SpoolResponse(id=command.id, ok=True, op="load_audio_clip")
+
+    spool.await_response = respond
+
+    clips = session.place_sound(COWBELL, [3])
+
+    assert spool.sent_clip == (2 * 4 * 48, str(patches / COWBELL)), "the clip is sent with bar 3 selected"
+    assert [(c.start, c.channel) for c in clips] == [(8.0, 5)]
+    assert clips[0] in session.playlist()

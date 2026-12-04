@@ -41,12 +41,13 @@ solo, effects (each an Effect: slot, plugin, params() and set_param()) and sends
 effect, it was renamed, or a track in use sends to it; ``empty`` counts the others.
 fl.mixer[n] is mixer track n, in use or not: its levels, effects and sends are methods.
 
-### `fl.playlist: list[PlaylistClip]`
+### `fl.playlist: Playlist`
 
 The playlist's clips, read as fl's own description says: those in the song FL
-opened, then those added this session with Pattern.place and Pattern.automate: track (None
-when FL did not report it), start and length in beats, and the pattern (or audio
-channel) each plays.
+opened, then those added this session with Pattern.place, Pattern.automate and
+fl.playlist.place: track (None when FL did not report it), start and length in beats,
+and the pattern (or audio channel) each plays. fl.playlist.place(sound, bars) adds an
+audio file as a clip.
 
 ### `fl.patterns: list[PatternInfo]`
 
@@ -419,15 +420,9 @@ on, which asks FL nothing until you read one of its fields. A track not in use r
 FL's defaults (name "Insert n", fader 0.8, centre, no effects) whatever its fader is;
 set_levels returns its real values.
 
-### `PlaylistClip`
+### `Playlist`
 
-One playlist clip: on ``track``, from ``start`` for ``length`` beats, playing
-``pattern`` or, for an audio or automation clip, ``channel``, in FL's arrangement
-number ``arrangement``. A clip added this session has track None when FL did not
-report it, and arrangement None: FL adds it to the arrangement it shows and does
-not say which.
-
-Fields: track: int | None, start: float, length: float, pattern: int | None, channel: int | None, arrangement: int | None.
+The playlist's clips (see fl.playlist), and the way to add audio to it.
 
 ### `PatternInfo`
 
@@ -587,6 +582,16 @@ fields are as FL reported them when you got it; its methods change FL and return
 FL now has.
 
 Fields: index: int, name: str, volume: float, pan: float, muted: bool, solo: bool, effects: list[MixerEffect], sends: list[MixerSend].
+
+### `PlaylistClip`
+
+One playlist clip: on ``track``, from ``start`` for ``length`` beats, playing
+``pattern`` or, for an audio or automation clip, ``channel``, in FL's arrangement
+number ``arrangement``. A clip added this session has track None when FL did not
+report it, and arrangement None: FL adds it to the arrangement it shows and does
+not say which.
+
+Fields: track: int | None, start: float, length: float, pattern: int | None, channel: int | None, arrangement: int | None.
 
 ### `MixerEffect`
 

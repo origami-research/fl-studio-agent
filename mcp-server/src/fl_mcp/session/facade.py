@@ -248,6 +248,7 @@ class FLSession:
         # Clips FL added to the playlist this session (Pattern.place, Pattern.automate): FL has no
         # clip getter, so the playlist reads the song FL opened plus these.
         self._placed: list[PlacedClip] = []
+        self._audio_clips: list[PlaylistClip] = []
         self._audio_stream_stop = threading.Event()
         self._audio_stream_thread: threading.Thread | None = None
         self._audio_endpoint: AudioEndpoint | None = None
@@ -595,6 +596,9 @@ class FLSession:
     def record_clip(self, clip: PlacedClip) -> None:
         self._placed.append(clip)
 
+    def record_audio_clip(self, clip: PlaylistClip) -> None:
+        self._audio_clips.append(clip)
+
     def copy_pattern_notes(self, source: int, dest: int) -> None:
         """A pattern FL copied reads as the source's notes: record them for the copy."""
         for (pattern, channel), notes in self.all_notes().items():
@@ -616,6 +620,15 @@ class FLSession:
         """Load an audio file's bytes (``name`` is its file name) into a sampler channel."""
         with self._write_guard("load_sound"):
             return loading.load_audio(self, channel, name, audio)
+
+    def place_sound(self, sound: str, bars: list[int]) -> list[PlaylistClip]:
+        with self._write_guard("place_sound"):
+            return loading.place_sound(self, sound, bars)
+
+    def place_audio(self, name: str, audio: AudioBytes, bars: list[int]) -> list[PlaylistClip]:
+        """Add an audio file's bytes (``name`` is its file name) to the playlist at each of ``bars``."""
+        with self._write_guard("place_sound"):
+            return loading.place_audio(self, name, audio, bars)
 
     def audition(self, preset: str, output: Path, notes: list[Note] | None = None) -> Audition:
         """Play an instrument preset alone on the Audition channel and record it (preview.py)."""
@@ -757,7 +770,7 @@ class FLSession:
             for c in self._placed
         ]
         # A save of FL's song holds the added clips too; list each clip once.
-        return opened + [c for c in added if (c.pattern, c.start) not in known]
+        return opened + [c for c in added if (c.pattern, c.start) not in known] + self._audio_clips
 
     def patterns(self) -> list[PatternInfo]:
         """FL's patterns now, read live."""

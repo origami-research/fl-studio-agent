@@ -40,6 +40,8 @@ SessionMethod = Literal[
     "pattern_number",
     "patterns",
     "place",
+    "place_audio",
+    "place_sound",
     "playlist",
     "plugin_params",
     "presets",

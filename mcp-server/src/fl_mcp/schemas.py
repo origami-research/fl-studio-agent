@@ -398,7 +398,8 @@ class StreamStopArgs(BaseModel):
 
 
 class LoadInChannelArgs(BaseModel):
-    """One file for FL to load into its selected channels (FHD_LoadInChannel).
+    """One file for FL to load into its selected channels (FHD_LoadInChannel), or, as
+    load_audio_clip, to add to the playlist at its selection (FHD_LoadAudioClip).
 
     The engine selects exactly one channel over the control wire first, and
     reads back what FL loaded; the Bridge refuses a path with no file.
@@ -441,6 +442,7 @@ SpoolOp = Literal[
     "stream_start",
     "stream_stop",
     "load_in_channel",
+    "load_audio_clip",
     "wp_getters",
     "wp_timing",
     "wp_target",
@@ -456,6 +458,7 @@ OP_ARGS: dict[str, type[BaseModel]] = {
     "stream_start": StreamStartArgs,
     "stream_stop": StreamStopArgs,
     "load_in_channel": LoadInChannelArgs,
+    "load_audio_clip": LoadInChannelArgs,
     "wp_getters": WpGettersArgs,
     "wp_timing": WpTimingArgs,
     "wp_target": WpTargetArgs,

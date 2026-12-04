@@ -42,9 +42,17 @@ from fl_mcp.audio import decode_audio
 from fl_mcp.errors import WriteRejected
 from fl_mcp.fl.paths import app_data_root
 from fl_mcp.fl.process import fl_process_running
-from fl_mcp.schemas import ChannelSound, LoadKind, MixerEffect
+from fl_mcp.schemas import ChannelSound, LoadKind, MixerEffect, PlaylistClip
 
-from .controls import GENERATOR_SLOT, _live_int, _live_read, _live_write
+from .controls import (
+    BEATS_PER_BAR,
+    FL_LOOP_MODE_SONG,
+    FL_SONGLENGTH_ABSTICKS,
+    GENERATOR_SLOT,
+    _live_int,
+    _live_read,
+    _live_write,
+)
 from .notes import select_only
 from .routing import MIXER_SLOTS
 
@@ -58,8 +66,6 @@ NOTHING_LOADED = "Nothing was loaded."
 CT_SAMPLER = 0
 # FL acknowledges after it loaded the file; a plugin took up to 3.2 s live.
 LOAD_RESPONSE_TIMEOUT_SECONDS = 30.0
-# What a Bridge built before load_in_channel answers it with (bridge_core.cpp, the unknown-op refusal).
-OUTDATED_PLUGIN = "unknown op: load_in_channel"
 
 # A file name FL can name a channel after, on any OS: no folders, drive or stream
 # separators, wildcards or control characters, and not a Windows device name.
@@ -120,23 +126,23 @@ def _effects(session: FLSession, track: int) -> list[str | None]:
     ]
 
 
-def _send_load(session: FLSession, path: Path, channel: int) -> None:
-    """One load_in_channel command; a refusal or a timeout raises, and the breaker learns either way."""
+def _send_load(session: FLSession, path: Path, op: str, where: str) -> None:
+    """One load_in_channel or load_audio_clip command; a refusal or a timeout raises, and the breaker learns either way."""
     with session._transport_use():
-        command = session.transport.send("load_in_channel", path=str(path))
+        command = session.transport.send(op, path=str(path))
         try:
             response = session.transport.await_response(command, timeout=LOAD_RESPONSE_TIMEOUT_SECONDS)
         except errors.ToolError:
             if fl_process_running():
                 session.breaker.record_soft_failure()
             else:
-                session.breaker.record_hard_failure(f"load_in_channel command {command.id} unacked; FL not running")
+                session.breaker.record_hard_failure(f"{op} command {command.id} unacked; FL not running")
             raise
     if not response.ok:
         session.breaker.record_soft_failure()
         # The Bridge's own words stay in the log: they name internals the model cannot act on.
-        log.warning("the Bridge refused load_in_channel %d: %s", command.id, response.err)
-        if OUTDATED_PLUGIN in (response.err or ""):
+        log.warning("the Bridge refused %s %d: %s", op, command.id, response.err)
+        if f"unknown op: {op}" in (response.err or ""):
             raise WriteRejected(
                 f"FL Studio could not load {path.name}: the FL plugin this tool installs is older than this "
                 f"tool, so it cannot load sounds. {NOTHING_LOADED}",
@@ -144,7 +150,7 @@ def _send_load(session: FLSession, path: Path, channel: int) -> None:
                 retryable=False,
             )
         raise WriteRejected(
-            f"FL Studio refused to load {path.name} into channel {channel}. {NOTHING_LOADED}",
+            f"FL Studio refused to load {path.name} {where}. {NOTHING_LOADED}",
             fix="Retry; if it refuses again, pick another sound from fl.sounds().",
         )
     session.breaker.record_success()
@@ -274,12 +280,65 @@ def _load(
     _require_bridge(session)
     effect_track = _ready(session, channel, role)
     select_only(session, channel, unchanged=NOTHING_LOADED)
-    _send_load(session, path, channel)
+    _send_load(session, path, "load_in_channel", f"into channel {channel}")
     name, instrument, sampler = _instrument(session, channel)
     loaded = ChannelSound(channel=channel, kind=kind, sound=sound, name=name, plugin=instrument)
     loaded = _confirm(session, loaded, path, role, plugin, effect_track, sampler)
     log.info("loaded %s into channel %d: %s", PurePosixPath(sound).name, channel, loaded)
     return loaded
+
+
+def place_sound(session: FLSession, sound: str, bars: list[int]) -> list[PlaylistClip]:
+    """Add the library ``sound`` (a sample path from fl.sounds()) to the playlist at each of ``bars``."""
+    path, _, _ = _library_file(sound, "sample")
+    return _place(session, path, bars)
+
+
+def place_audio(session: FLSession, name: str, audio: bytes, bars: list[int]) -> list[PlaylistClip]:
+    """Add ``audio``, an audio file's bytes named ``name``, to the playlist at each of ``bars``."""
+    return _place(session, _imported_sample(name, audio), bars)
+
+
+def _place(session: FLSession, path: Path, bars: list[int]) -> list[PlaylistClip]:
+    """FL adds an audio clip where the playlist is positioned: move it to each bar, then load."""
+    _require_bridge(session)
+    ppq = _live_int(session, "general.getRecPPQ")
+    samples, rate = decode_audio(path.read_bytes())
+    beats = len(samples) / rate * session.tempo() / 60.0
+    clips = []
+    for bar in sorted(set(bars)):
+        start = (bar - 1) * BEATS_PER_BAR
+        _move_to(session, start * ppq, bar, ppq)
+        before = {c.index for c in session.live_channels()}
+        _send_load(session, path, "load_audio_clip", f"at bar {bar}")
+        # FL gives each audio clip a channel of its own, named after the file: the readback.
+        added = [c for c in session.live_channels() if c.index not in before]
+        if len(added) != 1 or not _named_after(added[0].name, path.stem):
+            raise WriteRejected(
+                f"FL Studio did not confirm an audio clip of {path.name} at bar {bar} (new channels: "
+                f"{[c.name for c in added]}).",
+                fix="Check fl.channels before placing it again.",
+                retryable=False,
+            )
+        clip = PlaylistClip(track=None, start=start, length=beats, channel=added[0].index, arrangement=None)
+        session.record_audio_clip(clip)
+        clips.append(clip)
+    return clips
+
+
+def _move_to(session: FLSession, tick: int, bar: int, ppq: int) -> None:
+    """Stop FL and select the playlist from ``tick``, where FL adds an audio clip.
+    The plugin API has no selection setter: a time marker at the bar, jumped to with select, is one."""
+    if _live_int(session, "transport.getLoopMode") != FL_LOOP_MODE_SONG:
+        _live_write(session, "transport.setLoopMode", [])
+    if _live_read(session, "transport.isPlaying", []):
+        _live_write(session, "transport.stop", [])
+    _live_write(session, "arrangement.addAutoTimeMarker", [tick, "Audio clip"])
+    _live_write(session, "arrangement.addAutoTimeMarker", [tick + 4 * ppq, "Audio clip end"])
+    _live_write(session, "transport.setSongPos", [tick + 1, FL_SONGLENGTH_ABSTICKS])
+    _live_write(session, "arrangement.jumpToMarker", [0, True])
+    if _live_int(session, "arrangement.selectionStart") != tick:
+        raise WriteRejected(f"FL Studio would not select the playlist from bar {bar}. {NOTHING_LOADED}", fix="Retry.")
 
 
 def name_channel(session: FLSession, channel: int, name: str) -> str:
