@@ -191,6 +191,29 @@ def test_a_name_that_means_the_query_lifts_a_sound_no_word_names(tmp_path, monke
     assert [(s.path, s.score) for s in found] == [(church, 0.25 * 0.6), (fiddle, 0.0)]
 
 
+def test_a_tempo_in_the_query_lists_the_sounds_at_it_first(tmp_path, monkeypatch):
+    """"drum loop 120 bpm" on FL 26.1.6.5639 with the demo songs' stems indexed listed demo drums
+    at 174 bpm, or of no known tempo, before the 120 bpm loops in Packs (2026-12-03): a model
+    that asks for a tempo means a sound at it, and a loop far off it stretches badly."""
+    dubby, fai, kit = "Packs/Loops/DL Dubby.wav", f"{sounds_mod.DEMO_DIR}/Raubana - LIFE/FAI_174_DrumLoop_14.wav", "Packs/Drums/Kits/Drum Loop.wav"
+    library = sounds_mod.Library(stock=tmp_path / "Patches", packs=tmp_path / "sounds", search=tmp_path / "search")
+    for path in (dubby, fai, kit):
+        (library.stock / path).parent.mkdir(parents=True, exist_ok=True)
+        (library.stock / path).write_bytes(b"")
+    library.search.mkdir()
+    rows = [
+        (dubby, unit(2) * 0.5, MEASURES | {"seconds": 8.0}),  # 120 bpm by its length, sounds least like the query
+        (fai, unit(2), MEASURES | {"seconds": 11.034}),  # 174 bpm by its name, sounds closest
+        (kit, unit(2) * 0.8, MEASURES | {"seconds": None}),  # named by every word, no tempo known
+    ]
+    sound_index.write(library.search / sound_index.INDEX_FILE, rows, {}, lambda p: unit(3))
+    monkeypatch.setattr(sound_model, "encoder", lambda folder: FakeEncoder())
+
+    assert [s.path for s in sounds_mod.search(library, "drum loop", limit=3)] == [kit, fai, dubby]
+    assert [(s.path, s.bpm) for s in sounds_mod.search(library, "drum loop 120 bpm", limit=3)] == [(dubby, 120.0), (kit, None), (fai, 174.0)]
+    assert [s.path for s in sounds_mod.search(library, "174bpm", by="name")] == [fai]
+
+
 def test_kind_and_plugin_keep_one_kind_of_sound(lib):
     library, _ = lib
 

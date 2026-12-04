@@ -26,7 +26,8 @@ each instrument preset's CLAP embedding, and a query is embedded with the same m
   (the cosine similarity of its audio to the query), its words (up to NAME_WEIGHT for the
   share of the query's words its path holds, "CrunchKick" holding "crunch" and "kick") and
   what its name means (MEANING_WEIGHT times the similarity of the query's text to its
-  name's, so "gospel organ" finds "Church organ").
+  name's, so "gospel organ" finds "Church organ"). A tempo the query asks for ("drum loop
+  120 bpm") ranks the sounds at it (loop_bpm) before the rest, each part in that order.
 - "name": the sounds whose path holds the query's words, most of the words first, in
   folder order, indexed or not, with no score. Without the index or the model this is
   how every query is answered.
@@ -76,6 +77,8 @@ _WORD = re.compile(r"[a-z0-9#]+")
 # A tempo a file's name states: "FLS_Scratch hit 120bpm.wav", or a number just before a key as
 # producer packs name stems ("Runnin_Away_Vocal_128_Cmaj_Dry.wav").
 _BPM = re.compile(r"(\d{2,3}(?:\.\d+)?)\s*bpm|(\d{2,3})[ _-](?-i:[A-G][#b]?(?:maj|min|m))(?![a-z])", re.IGNORECASE)
+# A tempo a query asks for: "drum loop 120 bpm", "120bpm".
+_QUERY_BPM = re.compile(r"\b(\d{2,3}(?:\.\d+)?)\s*bpm\b", re.IGNORECASE)
 # A loop's tempo is read in this octave: a whole number of 4/4 bars has one tempo in it.
 LOOP_BPM_LOW = 90.0
 # Where a name's words split: "CrunchKick", "OHat", "Kick20".
@@ -173,7 +176,9 @@ def search(
     not run on) a "both" query matches by name only and every score is None; ``like``
     and ``by="sound"`` need them and raise ValueError, as ``like`` with ``by="name"`` does.
     """
-    words = _WORD.findall(query.casefold())
+    asked = _QUERY_BPM.search(query)
+    tempo = None if asked is None else float(asked[1])
+    words = _WORD.findall((query if asked is None else query[: asked.start()] + query[asked.end() :]).casefold())
     wanted_plugin = plugin.casefold() if plugin is not None else None
     pool = [
         s for s in listing(lib)
@@ -196,12 +201,12 @@ def search(
             text = None
         if text is not None:
             target = text if target is None else target + text
-    if not words and target is None:
+    if not words and tempo is None and target is None:
         return [_described(s, index) for s in pool[:limit]]
     if target is None:
         if by == "sound":
             raise ValueError("the sound model or index is not installed here, so by='sound' cannot rank; run fl-mcp-install, or search by='name'")
-        return _by_name(pool, words, index, limit)
+        return _by_name(pool, words, tempo, index, limit)
     assert index is not None
     indexed = [s for s in pool if s.path in index.row]
     rows = np.fromiter((index.row[s.path] for s in indexed), dtype=np.int64, count=len(indexed))
@@ -212,19 +217,25 @@ def search(
     scores += NAME_WEIGHT * share
     if text is not None:
         scores += MEANING_WEIGHT * (index.names[rows] @ text)
-    # Named by every word first, then by score; lexsort is stable and sorts by its last key first.
-    ranked = [_described(indexed[i], index, round(float(scores[i]), 3)) for i in np.lexsort((-scores, share < 1))[:limit]]
-    named = int(np.count_nonzero(share == 1))
+    at = np.fromiter((_at(tempo, s.path, index) for s in indexed), dtype=bool, count=len(indexed))
+    # At the tempo asked first, then named by every word, then by score; lexsort is stable and sorts by its last key first.
+    ranked = [_described(indexed[i], index, round(float(scores[i]), 3)) for i in np.lexsort((-scores, share < 1, ~at))[:limit]]
+    named = int(np.count_nonzero(at & (share == 1)))
     # A named sound the index lacks follows the named ones it holds: "kick" means a kick before the EQ preset "Kick".
-    unranked = [_described(s, index) for s in pool if words and s.path not in index.row and _named(words, s.path) == 1]
+    unranked = [
+        _described(s, index)
+        for s in pool
+        if words and s.path not in index.row and _named(words, s.path) == 1 and _at(tempo, s.path, index)
+    ]
     return (ranked[:named] + unranked + ranked[named:])[:limit]
 
 
-def _by_name(pool: list[Sound], words: list[str], index: sound_index.SoundIndex | None, limit: int) -> list[Sound]:
-    """The sounds whose path holds some of ``words``, most of them first, in folder order."""
-    shares = [(_named(words, s.path), s) for s in pool]
-    hits = sorted((pair for pair in shares if pair[0] > 0), key=lambda pair: -pair[0])
-    return [_described(s, index) for _, s in hits[:limit]]
+def _by_name(pool: list[Sound], words: list[str], tempo: float | None, index: sound_index.SoundIndex | None, limit: int) -> list[Sound]:
+    """The sounds whose path holds some of ``words`` or that play at ``tempo``: those at it first,
+    then the most words, in folder order."""
+    keyed = [(not _at(tempo, s.path, index), -_named(words, s.path) if words else 0.0, s) for s in pool]
+    hits = sorted((key for key in keyed if key[1] < 0 or (tempo is not None and not key[0])), key=lambda key: key[:2])
+    return [_described(s, index) for _, _, s in hits[:limit]]
 
 
 def name_text(path: str) -> str:
@@ -239,6 +250,17 @@ def _named(words: list[str], path: str) -> float:
     and "CrunchKick.wav", "pad" does not name "Drumpad")."""
     line = _words_of(path)
     return sum(f" {w}" in line for w in words) / len(words)
+
+
+def _at(tempo: float | None, path: str, index: sound_index.SoundIndex | None) -> bool:
+    """Whether a sound plays at the ``tempo`` a query asks for (loop_bpm, a loop's length read
+    from ``index``); every sound is when it asks for none."""
+    if tempo is None:
+        return True
+    row = None if index is None else index.row.get(path)
+    seconds = None if row is None else float(index.measures["seconds"][row])
+    bpm = loop_bpm(path, None if seconds is None or np.isnan(seconds) else seconds)
+    return bpm is not None and round(bpm) == round(tempo)
 
 
 @functools.lru_cache(maxsize=1 << 15)

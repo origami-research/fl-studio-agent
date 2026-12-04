@@ -127,7 +127,8 @@ a chop, a file the user attached). ``by`` picks how they rank:
 - "both" (the default): a sound whose path holds every word of ``query`` comes
   first ("HouseGen CHat 13", "french horn"), so a name finds its sound; the rest
   rank by how they sound, with a lift for a name that holds some of the words or
-  means the same ("gospel organ" finds "Church Organ").
+  means the same ("gospel organ" finds "Church Organ"). A tempo in ``query``
+  ("drum loop 120 bpm") lists the sounds at that ``bpm`` first, each part in this order.
 - "name": only sounds whose path holds the query's words, most of them first;
   the way to find an effect preset ("Fruity Parametric EQ 2 kick") or a file by
   its name.
