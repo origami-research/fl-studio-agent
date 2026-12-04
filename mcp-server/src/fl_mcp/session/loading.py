@@ -299,12 +299,17 @@ def place_sound(session: FLSession, sound: str, bars: list[int]) -> list[Playlis
     samples, rate = decode_audio(path.read_bytes())
     bpm, tempo = stock_sounds.loop_bpm(sound, len(samples) / rate), session.tempo()
     if bpm is not None and bpm != tempo:
-        import librosa
-
         key = hashlib.sha256(f"{sound}@{tempo}".encode()).hexdigest()[:24]
-        stretched = librosa.effects.time_stretch(samples.T, rate=tempo / bpm).T
-        path = _written_wav(app_data_root() / "samples" / key, path.stem, stretched, rate)
+        path = _written_wav(app_data_root() / "samples" / key, path.stem, stretched(samples, tempo / bpm), rate)
     return _place(session, path, bars)
+
+
+def stretched(samples: np.ndarray, rate: float) -> np.ndarray:
+    """``samples`` (frames, channels last, as decode_audio returns them) played ``rate`` times as fast, pitch kept.
+    fl-mcp-install compiles this once into the server's numba cache (fl/install.py warm_stretch)."""
+    import librosa
+
+    return librosa.effects.time_stretch(samples.T, rate=rate).T
 
 
 def place_audio(session: FLSession, name: str, audio: bytes, bars: list[int]) -> list[PlaylistClip]:

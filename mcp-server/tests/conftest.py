@@ -13,7 +13,8 @@ import pytest
 from sdk_fakes import DEFAULT_CHANNELS, FakeControl, FakeSession
 
 from fl_mcp import sounds
-from fl_mcp.fl import sound_packs, sound_search
+from fl_mcp.fl import install, sound_packs, sound_search
+from fl_mcp.fl.steps import InstallStep
 from fl_mcp.store import Store
 
 
@@ -50,7 +51,8 @@ def _no_real_sound_folders(tmp_path_factory, monkeypatch):
     """fl-mcp-install's sound steps must never reach the network or a real sound
     folder from a test: an install_all test would otherwise download 360 MB, and
     the steps remove files their manifests do not list. A search never reads this
-    machine's real sound index either."""
+    machine's real sound index either. Nor does an install_all test compile librosa's
+    stretch into this machine's numba cache (test_session_loading tests that step itself)."""
     root = tmp_path_factory.mktemp("sounds")
     search = tmp_path_factory.mktemp("sound-search")
     monkeypatch.setattr(sound_packs, "sound_library_dir", lambda: root)
@@ -62,6 +64,7 @@ def _no_real_sound_folders(tmp_path_factory, monkeypatch):
 
     monkeypatch.setattr(sound_packs, "download", offline)
     monkeypatch.setattr(sound_search, "download", offline)
+    monkeypatch.setattr(install, "warm_stretch", lambda: InstallStep(status="OK", detail="not in tests"))
 
 
 @pytest.fixture

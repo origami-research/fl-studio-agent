@@ -41,7 +41,7 @@ from fl_mcp.contract import (
     server_description,
 )
 from fl_mcp.errors import ToolError
-from fl_mcp.fl.paths import app_data_root
+from fl_mcp.fl.paths import numba_cache_dir
 from fl_mcp.kernel.display import ShownImage
 from fl_mcp.kernel.host import RUN_BUDGET_SECONDS, KernelHost, run_budget_from_env
 from fl_mcp.kernel.launch import Workspace
@@ -251,7 +251,5 @@ def main(argv: Sequence[str] | None = None) -> None:
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
         force=True,  # stdout is the JSON-RPC wire; no prior handler may hold it
     )
-    # numba (librosa's stretch) caches compiled code beside its source by default: an install the
-    # user cannot write, where Windows' tempfile retries forever (arena box, 0.1.28: place() hung).
-    os.environ["NUMBA_CACHE_DIR"] = str(app_data_root() / "numba")
+    os.environ["NUMBA_CACHE_DIR"] = str(numba_cache_dir())
     create_server(workspace_only=args.workspace_only).run()

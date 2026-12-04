@@ -175,6 +175,13 @@ def app_data_root() -> Path:
     return home / ".local" / "share" / "FLMCP"
 
 
+def numba_cache_dir() -> Path:
+    """Where numba keeps the code it compiles for the server (librosa's stretch). Its default, beside the
+    source, is an install the user may not write, where Windows' tempfile retries forever (arena box,
+    0.1.28: place() hung)."""
+    return app_data_root() / "numba"
+
+
 def sound_library_dir() -> Path:
     """The CC0 sample packs fl-mcp-install downloads (sound_packs.py): ``CC0/<pack>/...``.
     The run kernel may read it, like FL's stock folder (docs/38)."""

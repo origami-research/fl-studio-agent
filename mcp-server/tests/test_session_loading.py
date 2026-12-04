@@ -13,8 +13,11 @@ selected when the file is sent, and every result is FL's readback.
 from __future__ import annotations
 
 import io
+import os
 import re
 import shutil
+import subprocess
+import sys
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -34,6 +37,7 @@ from session_fakes import (
 from fl_mcp import errors, sdk
 from fl_mcp import sounds as sounds_mod
 from fl_mcp.actions import ActionLog
+from fl_mcp.fl.install import warm_stretch
 from fl_mcp.kernel import wire
 from fl_mcp.schemas import (
     ChannelRoute,
@@ -738,3 +742,22 @@ def test_add_refuses_what_is_not_an_instrument_preset_before_fl_is_asked(live, s
         fl.channels.add(sound)
     assert not touched_fl(control, spool)
     assert len(fl.channels) == 5
+
+
+def test_the_installer_compiles_the_stretch_place_runs(tmp_path):
+    """fl-mcp-install leaves the server's numba cache holding every function place()'s stretch compiles, so
+    a stretch in a fresh process (the server's first place() of a loop at another tempo) compiles nothing."""
+    cache = tmp_path / "numba"
+    assert warm_stretch(cache).status == "OK"
+    warmed = sorted(p.relative_to(cache) for p in cache.rglob("*") if p.is_file())
+    assert any("overlap_add" in p.name for p in warmed)
+
+    wav = tmp_path / "loop.wav"
+    soundfile.write(wav, np.zeros(44100, dtype=np.int16), 44100)  # mono 16-bit, as most loops are
+    place = (
+        "import sys; from fl_mcp.audio import decode_audio; from fl_mcp.session.loading import stretched; "
+        "stretched(decode_audio(open(sys.argv[1], 'rb').read())[0], 0.8)"
+    )
+    subprocess.run([sys.executable, "-c", place, str(wav)], env={**os.environ, "NUMBA_CACHE_DIR": str(cache)}, check=True)
+
+    assert sorted(p.relative_to(cache) for p in cache.rglob("*") if p.is_file()) == warmed

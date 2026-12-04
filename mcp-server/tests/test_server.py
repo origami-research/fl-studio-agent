@@ -23,6 +23,7 @@ from mcp.types import CallToolResult
 
 from fl_mcp import __version__, server
 from fl_mcp.contract import build_version
+from fl_mcp.fl import paths as flpaths
 from fl_mcp.kernel.host import ENV_RUN_BUDGET, RUN_BUDGET_SECONDS, KernelHost
 from fl_mcp.kernel.launch import PosixLauncher, Workspace
 from fl_mcp.platform import MacPlatform
@@ -277,7 +278,7 @@ def test_main_caches_numba_in_the_users_app_data(monkeypatch, tmp_path):
     """librosa's numba caches beside its source unless told otherwise; the install may be
     read-only to the user, and on Windows tempfile then retries without end."""
     monkeypatch.setattr(server.MCPServer, "run", lambda self: None)
-    monkeypatch.setattr(server, "app_data_root", lambda: tmp_path)
+    monkeypatch.setattr(flpaths, "app_data_root", lambda: tmp_path)
     monkeypatch.delenv("NUMBA_CACHE_DIR", raising=False)
     root = logging.getLogger()
     saved_handlers, saved_level = root.handlers[:], root.level

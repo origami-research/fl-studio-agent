@@ -36,8 +36,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 from collections.abc import Mapping
 from importlib.resources import files
@@ -47,7 +49,7 @@ from typing import Protocol
 from fl_mcp.controller_version import controller_script_bytes
 
 from . import bridge, sound_packs, sound_search
-from .paths import bridge_binary_name, fl_settings_dirs, piano_roll_scripts_dir, reg_xml_path
+from .paths import bridge_binary_name, fl_settings_dirs, numba_cache_dir, piano_roll_scripts_dir, reg_xml_path
 from .process import fl_process_running
 from .steps import InstallStep
 
@@ -378,6 +380,23 @@ def check_midi_ports() -> InstallStep:
     return InstallStep(status="OK", detail=f"loopMIDI ports '{REQ_PORT_NAME}' and '{RES_PORT_NAME}' open")
 
 
+# The stretch place() runs on a stereo sound (session/loading.py stretched); mono reads as the same 2-D float32.
+STRETCH = "import numpy; from fl_mcp.session.loading import stretched; stretched(numpy.zeros((22050, 2), numpy.float32), 1.25)"
+
+
+def warm_stretch(cache: Path | None = None) -> InstallStep:
+    """Compile librosa's time stretch into the server's numba cache (``cache``, numba_cache_dir() by
+    default), so the first place() of a loop at another tempo does not wait for numba. A fresh process,
+    because numba reads NUMBA_CACHE_DIR once, when it is first imported."""
+    cache = numba_cache_dir() if cache is None else cache
+    env = {**os.environ, "NUMBA_CACHE_DIR": str(cache)}
+    done = subprocess.run([sys.executable, "-c", STRETCH], env=env, capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        last = (done.stderr.strip().splitlines() or [f"exit {done.returncode}"])[-1]
+        return InstallStep(status="FAIL", detail=f"librosa's time stretch failed: {last}")
+    return InstallStep(status="OK", detail=f"librosa's time stretch compiled into {cache}")
+
+
 def install_all(bridge_library: Path | None = None, *, with_bridge: bool = True) -> dict[str, InstallStep]:
     """Full FL-side install, each step independent: one failing never skips the rest."""
     results: dict[str, InstallStep] = {}
@@ -399,6 +418,7 @@ def install_all(bridge_library: Path | None = None, *, with_bridge: bool = True)
         results["bridge"] = bridge.install_release()
     results["sound_packs"] = sound_packs.install()
     results["sound_search"] = sound_search.install()
+    results["stretch"] = warm_stretch()
     return results
 
 
