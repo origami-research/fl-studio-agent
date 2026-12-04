@@ -409,7 +409,7 @@ Fields: notes: list[SceneNote].
 
 ### `Channels`
 
-fl.channels: a list of Channel, printed one per line.
+fl.channels: a list of Channel, printed one per line, and ``add``.
 
 ### `MixerTracks`
 

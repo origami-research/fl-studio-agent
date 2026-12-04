@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import itertools
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal, overload
 
@@ -298,7 +298,30 @@ class Playlist(list[PlaylistClip]):
 
 
 class Channels(list["Channel"]):
-    """fl.channels: a list of Channel, printed one per line."""
+    """fl.channels: a list of Channel, printed one per line, and ``add``."""
+
+    def __init__(self, fl: FL, channels: Iterable[Channel]) -> None:
+        super().__init__(channels)
+        self._fl = fl
+
+    def add(self, preset: Sound | str | Path) -> Channel:
+        """Add a channel playing an instrument preset: a Sound from ``fl.sounds()`` of kind
+        "preset" under Generators, or its path ("Plugin presets/Generators/..."); returns the new
+        Channel, named after the preset. Write its notes with fl.pattern(p).track(channel).write.
+        A sample, an effect preset or a VST preset is refused. FL starts the channel from an
+        audio clip, so a silent 10 ms clip stays in the playlist: it plays nothing (renders
+        stay silent without notes) and fl.playlist does not list it; fl cannot remove it.
+        """
+        if not isinstance(preset, Sound | str | Path):
+            raise errors.invalid_argument(
+                "Channels.add", f"pass an instrument Sound from fl.sounds(), or its path, not {preset!r}"
+            )
+        try:
+            args = _LoadArgs(sound=preset if isinstance(preset, Sound) else str(preset))
+        except ValidationError as exc:
+            raise errors.invalid_argument("Channels.add", str(exc)) from None
+        loaded = self._fl._session.add_channel(args.path)
+        return self._fl.channel(loaded.channel)
 
     def __repr__(self) -> str:
         lines = [f"  {c._text()}" for c in self]
@@ -376,7 +399,7 @@ class FL:
         """The channels in FL now, each a Channel (act on one with its methods), with what the
         project's notes say it is for (``about``; print(fl.scene()) shows it, a channel's
         printout leaves it out)."""
-        return Channels(Channel._bound(self, c) for c in self._session.live_channels())
+        return Channels(self, (Channel._bound(self, c) for c in self._session.live_channels()))
 
     @property
     def mixer(self) -> MixerTracks:

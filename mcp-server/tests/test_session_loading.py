@@ -167,6 +167,11 @@ class LoadingSpool(FakeSpool):
         self.refuse: str | None = None
 
     def await_response(self, command: SpoolCommand, timeout: float) -> SpoolResponse:
+        if command.op == "load_audio_clip":
+            # FL gives an audio clip a channel of its own (type 4), named after the file, at the end of the rack.
+            path = self.sent[-1][1]["path"]
+            self.fl.channels.append({"name": PurePosixPath(path).stem, "type": 4, "plugin": None, "fx": 0})
+            return SpoolResponse(id=command.id, ok=True, op="load_audio_clip")
         if command.op != "load_in_channel":
             return super().await_response(command, timeout)
         if self.refuse is not None:
@@ -194,7 +199,7 @@ def loads(spool: LoadingSpool) -> list[dict[str, Any]]:
 
 
 def touched_fl(control: FakeControl, spool: LoadingSpool) -> bool:
-    return any(op == "select_channels" for op, _ in control.calls) or bool(loads(spool))
+    return any(op == "select_channels" for op, _ in control.calls) or any(op != "ping" for op, _ in spool.sent)
 
 
 # -- samples ---------------------------------------------------------------------------
@@ -640,3 +645,47 @@ def test_an_audio_clip_is_placed_from_a_marker_selection_and_listed_in_the_playl
     assert spool.sent_clip == (2 * 4 * 48, str(patches / COWBELL)), "the clip is sent with bar 3 selected"
     assert [(c.start, c.channel) for c in clips] == [(8.0, 5)]
     assert clips[0] in session.playlist()
+
+
+# -- fl.channels.add --------------------------------------------------------------------
+
+
+def test_add_starts_a_channel_with_a_silent_clip_and_turns_it_into_the_preset(live, data_root):
+    """FL's one way to a new channel is an audio clip, which gets a channel of its own; the preset loaded into
+    it makes it an instrument (live 2026-12-03). The clip is the engine's silent WAV, and no time marker or
+    transport move is needed to add it."""
+    fl, control, spool = live
+
+    added = fl.channels.add(SYTRUS)
+
+    assert (added.index, added.name) == (5, "3o3ish 2")
+    assert spool.fl.channels[5]["plugin"] == "Sytrus"
+    sent = [(op, args) for op, args in spool.sent if op != "ping"]
+    assert [op for op, _ in sent] == ["load_audio_clip", "load_in_channel"]
+    clip = Path(sent[0][1]["path"])
+    assert clip.is_relative_to(data_root)
+    samples, _ = soundfile.read(clip)
+    assert not samples.any()
+    assert [op for op, _ in control.calls if op.startswith(("arrangement.", "transport."))] == []
+
+
+def test_add_takes_a_sound_and_returns_a_bound_channel(live):
+    fl, _, spool = live
+
+    added = fl.channels.add(Sound(kind="preset", name="Default", plugin="3x Osc", path=OSC))
+
+    assert spool.fl.channels[added.index]["plugin"] == "3x Osc"
+    assert added.load(SYTRUS).plugin == "Sytrus"
+
+
+@pytest.mark.parametrize(
+    ("sound", "match"),
+    [(KICK, "is a sample, not an instrument preset"), (REEVERB, "effect preset; pass an instrument preset"), (VST, "VST presets")],
+)
+def test_add_refuses_what_is_not_an_instrument_preset_before_fl_is_asked(live, sound, match):
+    fl, control, spool = live
+
+    with pytest.raises(errors.ToolError, match=match):
+        fl.channels.add(sound)
+    assert not touched_fl(control, spool)
+    assert len(fl.channels) == 5

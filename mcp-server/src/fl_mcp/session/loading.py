@@ -57,6 +57,8 @@ from .notes import select_only
 from .routing import MIXER_SLOTS
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from .facade import FLSession
 
 log = logging.getLogger(__name__)
@@ -77,7 +79,7 @@ _WINDOWS_DEVICES = frozenset(
 Role = Literal["sample", "instrument", "effect"]
 
 
-def _library_file(sound: str, kind: LoadKind) -> tuple[Path, Role, str | None]:
+def _library_file(sound: str, kind: LoadKind, call: str = "Channel.load") -> tuple[Path, Role, str | None]:
     """The library file, what loading it does, and its plugin; checked before FL is touched."""
     lib = stock_sounds.library()
     if not lib.stock.is_dir():
@@ -89,7 +91,7 @@ def _library_file(sound: str, kind: LoadKind) -> tuple[Path, Role, str | None]:
         role, plugin = stock_sounds.preset_role(sound)
     except ValueError as exc:
         taken = f"taken as a {kind} (a path under 'Plugin presets/' is a preset, any other a sample)"
-        raise errors.invalid_argument("Channel.load", f"{taken}: {exc}") from None
+        raise errors.invalid_argument(call, f"{taken}: {exc}") from None
     return path, role, plugin
 
 
@@ -261,14 +263,17 @@ def _imported_sample(name: str, audio: bytes) -> Path:
         samples, rate = decode_audio(audio)
     except ValueError as exc:
         raise errors.invalid_argument("Channel.load", f"{name}: {exc}") from None
-    folder = app_data_root() / "samples" / hashlib.sha256(audio).hexdigest()[:24]
+    return _written_wav(app_data_root() / "samples" / hashlib.sha256(audio).hexdigest()[:24], stem, samples, rate)
+
+
+def _written_wav(folder: Path, stem: str, samples: np.ndarray, rate: int) -> Path:
+    """``folder/stem.wav``, written once; float keeps whatever level the caller wrote, and FL reads 32-bit float WAVs."""
     path = folder / f"{stem}.wav"
     if not path.is_file():
         import soundfile
 
         folder.mkdir(parents=True, exist_ok=True)
         partial = folder / f".{stem}.{os.getpid()}.partial"
-        # Float keeps whatever level the model wrote; FL reads 32-bit float WAVs.
         soundfile.write(partial, samples, rate, subtype="FLOAT", format="WAV")
         partial.replace(path)
     return path
@@ -309,21 +314,46 @@ def _place(session: FLSession, path: Path, bars: list[int]) -> list[PlaylistClip
     for bar in sorted(set(bars)):
         start = (bar - 1) * BEATS_PER_BAR
         _move_to(session, start * ppq, bar, ppq)
-        before = {c.index for c in session.live_channels()}
-        _send_load(session, path, "load_audio_clip", f"at bar {bar}")
-        # FL gives each audio clip a channel of its own, named after the file: the readback.
-        added = [c for c in session.live_channels() if c.index not in before]
-        if len(added) != 1 or not _named_after(added[0].name, path.stem):
-            raise WriteRejected(
-                f"FL Studio did not confirm an audio clip of {path.name} at bar {bar} (new channels: "
-                f"{[c.name for c in added]}).",
-                fix="Check fl.channels before placing it again.",
-                retryable=False,
-            )
-        clip = PlaylistClip(track=None, start=start, length=beats, channel=added[0].index, arrangement=None)
+        channel = _add_clip_channel(session, path, f"at bar {bar}")
+        clip = PlaylistClip(track=None, start=start, length=beats, channel=channel, arrangement=None)
         session.record_audio_clip(clip)
         clips.append(clip)
     return clips
+
+
+def _add_clip_channel(session: FLSession, path: Path, where: str) -> int:
+    """FL adds an audio clip, and a channel of its own named after the file: the new channel is the readback."""
+    before = {c.index for c in session.live_channels()}
+    _send_load(session, path, "load_audio_clip", where)
+    added = [c for c in session.live_channels() if c.index not in before]
+    if len(added) != 1 or not _named_after(added[0].name, path.stem):
+        raise WriteRejected(
+            f"FL Studio did not confirm an audio clip of {path.name} {where} (new channels: {[c.name for c in added]}).",
+            fix="Check fl.channels before adding it again.",
+            retryable=False,
+        )
+    return added[0].index
+
+
+def _silence() -> Path:
+    """The engine's own 10 ms silent WAV: the clip that starts a channel has nothing to play."""
+    import numpy as np
+
+    return _written_wav(app_data_root() / "samples" / "silence", "silence", np.zeros(441, dtype="float32"), 44100)
+
+
+def add_channel(session: FLSession, sound: str) -> ChannelSound:
+    """Add a channel playing the instrument preset ``sound``: FL's one way to a new channel is an audio
+    clip, which gets a channel of its own, and an instrument preset loaded into that channel replaces its clip."""
+    instrument = "pass an instrument preset: a Sound of kind 'preset' from fl.sounds(), under Plugin presets/Generators/"
+    if not stock_sounds.is_preset_path(sound):
+        raise errors.invalid_argument("Channels.add", f"{sound} is a sample, not an instrument preset; {instrument}")
+    path, role, plugin = _library_file(sound, "preset", "Channels.add")
+    if role != "instrument":
+        raise errors.invalid_argument("Channels.add", f"{sound} is an {role} preset; {instrument}")
+    _require_bridge(session)
+    channel = _add_clip_channel(session, _silence(), "to start a channel")
+    return _load(session, channel, path, sound, "preset", "instrument", plugin)
 
 
 def _move_to(session: FLSession, tick: int, bar: int, ppq: int) -> None:

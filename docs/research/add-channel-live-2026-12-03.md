@@ -8,7 +8,8 @@ Result: none of these adds a channel; the one that does is `FHD_LoadAudioClip` (
 `FHD_LoadAudioClip` with a stock WAV (`808 Kick.wav`) sent to the playlist makes a new audio-clip channel (type 4) at the end of the rack, named after the file, twice in a row (29 to 30 channels).
 Then `Channel.load` of `Plugin presets/Generators/Sytrus/X Olbaid/Percussion/Snare 80s.fst` into it turned it into a generator (type 2) named "Snare 80s" playing Sytrus.
 `fl.pattern(1).track(new).write(...)` wrote 4 notes (read back: 4) and a render with only that channel soloed had RMS 0.149, against 0.0 before the notes.
-Not checked: that the clip the load leaves in the playlist (the SDK lists only pattern clips) is harmless in an arrangement render; a sampler with a sample (the clip channel is not a sampler, so `Channel.load` of a sample into it is refused); deleting the channel.
+Checked after (`fl.channels.add`, same day): the op adds the channel with no time marker or playlist selection; the clip is inert once the channel is an instrument (a stock kick clip soloed rendered RMS 0.2916 before the preset load and 0.0 after), and the engine now loads its own 10 ms silent WAV, so a render of bars 1 to 8 stays silent (0.0 every bar) and the channel's notes at bar 12 render at RMS 0.1326.
+Not checked: a sampler with a sample (the clip channel is not a sampler, so `Channel.load` of a sample into it is refused); deleting the channel.
 Run with PR #398's Bridge DLL on the box and the op sent past the engine's op list (the engine does not know `load_audio_clip` yet).
 
 ## Routes that add nothing
