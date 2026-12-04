@@ -69,6 +69,10 @@ SAMPLE_TOPS = (SAMPLES_DIR, PACKS_DIR)
 NAME_WEIGHT = 0.2
 MEANING_WEIGHT = 0.25
 _WORD = re.compile(r"[a-z0-9#]+")
+# A tempo a file's name states ("FLS_Scratch hit 120bpm.wav").
+_BPM = re.compile(r"(\d{2,3}(?:\.\d+)?)\s*bpm", re.IGNORECASE)
+# A loop's tempo is read in this octave: a whole number of 4/4 bars has one tempo in it.
+LOOP_BPM_LOW = 90.0
 # Where a name's words split: "CrunchKick", "OHat", "Kick20".
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])")
 # Folders that say where a sound is kept, not what it is.
@@ -244,9 +248,35 @@ def _words_of(path: str) -> str:
 def _described(sound: Sound, index: sound_index.SoundIndex | None, score: float | None = None) -> Sound:
     """``sound`` with its index measurements and its search score."""
     row = None if index is None else index.row.get(sound.path)
-    if row is None:
-        return sound if score is None else sound.model_copy(update={"score": score})
-    return sound.model_copy(update={"score": score, **index.measures_of(row)})
+    update: dict[str, float | None] = {"score": score} if row is None else {"score": score, **index.measures_of(row)}
+    loop = is_loop(sound.path)
+    if loop:
+        update["pitch"] = None  # a loop's "steady pitch" is whatever its bass note does: not a note to play it at
+    if (bpm := loop_bpm(sound.path, update.get("seconds") if loop else None)) is not None:
+        update["bpm"] = bpm
+    return sound.model_copy(update=update)
+
+
+def is_loop(path: str) -> bool:
+    """Whether a sample is a loop: its folder or its name says so ("Packs/Loops/DL Dubby.wav")."""
+    parts = PurePosixPath(path).with_suffix("").parts
+    return not is_preset_path(path) and any(w.startswith("loop") for part in parts for w in _WORD.findall(part.casefold()))
+
+
+def loop_bpm(path: str, seconds: float | None) -> float | None:
+    """The tempo a sample plays at: the one its name states, else for a loop the one that makes
+    its length whole 4/4 bars, folded into LOOP_BPM_LOW..2x (a 4.0 s loop is 120, not 60 or
+    240). None when neither says."""
+    if (named := _BPM.search(path)) is not None:
+        return float(named[1])
+    if not is_loop(path) or not seconds:
+        return None
+    bpm = 240 / seconds
+    while bpm < LOOP_BPM_LOW:
+        bpm *= 2
+    while bpm >= 2 * LOOP_BPM_LOW:
+        bpm /= 2
+    return round(bpm, 1)
 
 
 def reference_embedding(lib: Library, path: str | None = None, audio: tuple[np.ndarray, int] | None = None) -> np.ndarray:

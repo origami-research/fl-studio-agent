@@ -489,3 +489,15 @@ def test_the_model_says_why_it_cannot_run(tmp_path, monkeypatch):
     assert "cannot run on this machine" in encoder.unavailable()
     with pytest.raises(sound_model.ModelMissing, match="cannot run"):
         encoder.text("kick")
+
+
+def test_a_loop_says_its_tempo_from_its_length_in_bars_and_a_name_from_its_name():
+    """Measured on the 36 loops in FL 26.1.6.5639 (4.0 s, 8.0 s and one of 2.4 s; the beat
+    tracker read 117.5, 123 and 80 for the same 120 BPM ones)."""
+    assert sounds_mod.loop_bpm("Packs/Legacy/Loops/DL_Drumroom.wav", 4.0) == 120.0
+    assert sounds_mod.loop_bpm("Packs/Loops/DL Dubby.wav", 8.0) == 120.0
+    assert sounds_mod.loop_bpm("Packs/Legacy/Loops/DL_DudaFunk.wav", 2.4) == 100.0
+    assert sounds_mod.loop_bpm("Packs/Legacy/FX/FLS_Scratch hit 80bpm.wav", 1.5) == 80.0
+    assert sounds_mod.loop_bpm(KICK, 0.5) is None  # a one-shot has no tempo
+    found = sounds_mod._described(Sound(kind="sample", name="DL Dubby", path="Packs/Loops/DL Dubby.wav"), None)
+    assert found.bpm is None  # no length known: not guessed

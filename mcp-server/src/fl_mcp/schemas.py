@@ -607,6 +607,7 @@ class Sound(BaseModel):
     brightness: float | None = None  # spectral centroid, Hz
     low: float | None = None  # share of its energy below 150 Hz
     high: float | None = None  # share of its energy above 5 kHz
+    bpm: float | None = None  # a sound's tempo: its name's, or a loop's from its length in whole bars
 
 
 class MixerEffect(BaseModel):

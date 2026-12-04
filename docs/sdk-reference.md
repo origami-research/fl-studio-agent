@@ -136,7 +136,8 @@ Each Sound has ``kind`` ("preset" or "sample"), ``name``, ``plugin``, ``path``,
 ``score`` (higher is closer; None when it matched by name only: by "name", an
 effect preset, which makes no sound alone, or a sound the index lacks; check for
 None before rounding or sorting by score) and measurements:
-``seconds``, ``pitch`` (a sample's MIDI note, None when unpitched), ``decay``
+``seconds``, ``pitch`` (a sample's MIDI note, None when unpitched or a loop), ``bpm`` (a loop's
+tempo from its length in whole 4/4 bars, or the one its name states; None when unknown), ``decay``
 (seconds to 30 dB down), ``brightness`` (Hz), ``low`` and ``high`` (energy share
 below 150 Hz, above 5 kHz). A preset is measured by its preview, the default
 fl.audition phrase. ``kind`` keeps one kind; ``plugin`` that plugin's presets;
@@ -465,7 +466,7 @@ it matched by name only: an effect preset, or no sound index here). The
 measurements are None where the index has none; a preset's are of its preview
 (fl.audition's default phrase).
 
-Fields: kind: Literal['preset', 'sample'], name: str, plugin: str | None, path: str, score: float | None, seconds: float | None, pitch: float | None, decay: float | None, brightness: float | None, low: float | None, high: float | None.
+Fields: kind: Literal['preset', 'sample'], name: str, plugin: str | None, path: str, score: float | None, seconds: float | None, pitch: float | None, decay: float | None, brightness: float | None, low: float | None, high: float | None, bpm: float | None.
 
 ### `Render`
 
