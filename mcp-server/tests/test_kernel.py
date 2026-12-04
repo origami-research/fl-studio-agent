@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import ast
 import inspect
+import logging
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -491,7 +493,8 @@ def test_a_kernel_claiming_confinement_must_pass_the_boundary_probe(session, wor
 # -- the fl wire ---------------------------------------------------------------------
 
 
-def test_fl_calls_round_trip_to_the_server_session(host, session):
+def test_fl_calls_round_trip_to_the_server_session(host, session, caplog):
+    caplog.set_level(logging.INFO, logger="fl_mcp.kernel.host")
     code = (
         "bass = fl.pattern().track('Bass')\n"
         "receipt = bass.write([Note(key='C4', start=0.0, length=1.0), Note(key=64, start=1.0, length=0.5)])\n"
@@ -499,9 +502,13 @@ def test_fl_calls_round_trip_to_the_server_session(host, session):
     )
     assert host.run(code).result == "(2, [60, 64], 128.0, 128.0)"
     assert [n.key for n in session.read_notes(Target(pattern=1, channel=1))] == [60, 64]
+    # The engine log times every FL call, so a slow step in a trace shows which call it waited on.
+    assert re.search(r"fl\.write_notes took \d+\.\d s", caplog.text)
+    assert re.search(r"fl\.set_tempo took \d+\.\d s", caplog.text)
 
 
-def test_session_errors_reach_the_cell_as_catchable_tool_errors(host, session):
+def test_session_errors_reach_the_cell_as_catchable_tool_errors(host, session, caplog):
+    caplog.set_level(logging.INFO, logger="fl_mcp.kernel.host")
     session.fail_next_write = errors.ToolError("note_plane_unavailable", "bridge asleep", "open the mixer")
     code = (
         "from fl_mcp.errors import ToolError\n"
@@ -512,6 +519,7 @@ def test_session_errors_reach_the_cell_as_catchable_tool_errors(host, session):
         "caught"
     )
     assert host.run(code).result == "('note_plane_unavailable', 'bridge asleep')"
+    assert re.search(r"fl\.write_notes refused after \d+\.\d s: note_plane_unavailable", caplog.text)
 
 
 def test_an_uncaught_tool_error_shows_its_fix_in_the_traceback(host, session):

@@ -290,11 +290,13 @@ class BridgeLane:
         session = self._session
         target, notes, mode = op.target, list(data), op.mode
         before = known_notes(session, target)
+        if not notes and mode == "merge":
+            return before  # nothing to add: FL is not touched
         self._select_target_channel(target.channel)
         close_piano_roll(session)
-        if op.kind == "write_notes":
-            # add_notes is the bridge wire's write vocabulary; clear_notes is
-            # its own wire op (the consumer replaces with empty).
+        # The wire writes notes with add_notes and empties a track with clear_notes, so a
+        # replace with no notes is a clear, as it is on the file lane.
+        if notes:
             command_id = self._send("add_notes", target=target, notes=notes, mode=mode, ppq=self._ppq())
         else:
             command_id = self._send("clear_notes", target=target)

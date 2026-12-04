@@ -190,6 +190,26 @@ def test_bridge_clear_spools_clear_notes(monkeypatch, tmp_path, bridge_env, no_r
     assert no_reload == []
 
 
+def test_a_write_with_no_notes_clears_on_replace_and_touches_nothing_on_merge(
+    monkeypatch, tmp_path, bridge_env, no_reload
+):
+    """Track.write([], mode="replace") is how the SDK empties a track; the Bridge's add_notes
+    takes at least one note, so it used to fail as an internal error (arena trace, 2026-12-04)."""
+    project = project_flp(monkeypatch, tmp_path, file_notes=0)
+    spool = FakeSpool(
+        responses={
+            "ping": PING_OK,
+            "clear_notes": SpoolResponse(id=0, ok=True, op="clear_notes", notes_written=0),
+        }
+    )
+    session, _ = make_session(control=selected_channel_control(0), transport=spool, project=project)
+
+    assert session.write_notes(TARGET, [], "replace").total == 0
+    assert session.write_notes(TARGET, [], "merge").total == 0
+
+    assert spool.sent == [("ping", {}), ("clear_notes", {"target": TARGET})]
+
+
 def assert_refused_without_writing(session: FLSession, spool: FakeSpool, writes: list, no_reload: list) -> None:
     """The Bridge is required for notes: with none live a write refuses plainly and
     touches nothing (it used to save FL's open song, rewrite the file, and relaunch FL)."""

@@ -393,12 +393,14 @@ class KernelHost:
     # -- the fl surface ---------------------------------------------------------------
 
     def _serve_call(self, call: wire.Call, cell: _Cell) -> wire.Reply:
+        started = time.monotonic()
         try:
             value = self._dispatch(call, cell)
         except ToolError as exc:
+            log.info("fl.%s refused after %.1f s: %s", call.method, time.monotonic() - started, exc.category)
             return wire.Reply(id=call.id, error=wire.WireError.from_tool_error(exc))
         except Exception as exc:  # the RPC boundary: logged here, reported to the cell as its error
-            log.exception("kernel call %s failed", call.method)
+            log.exception("kernel call %s failed after %.1f s", call.method, time.monotonic() - started)
             return wire.Reply(
                 id=call.id,
                 error=wire.WireError(
@@ -407,6 +409,7 @@ class KernelHost:
                     fix="Report this; the engine kept running.",
                 ),
             )
+        log.info("fl.%s took %.1f s", call.method, time.monotonic() - started)
         return wire.Reply(id=call.id, value=value)
 
     def _dispatch(self, call: wire.Call, cell: _Cell) -> Any:
