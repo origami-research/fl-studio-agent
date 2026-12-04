@@ -66,6 +66,7 @@ SessionMethod = Literal[
     "sounds",
     "tempo",
     "undo",
+    "undo_mark",
     "write_notes",
 ]
 SESSION_METHODS = frozenset(get_args(SessionMethod))

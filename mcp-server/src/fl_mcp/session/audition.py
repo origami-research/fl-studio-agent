@@ -21,8 +21,7 @@ them back before its next solo or mute render, because the song would otherwise 
 different from what the model believes.
 
 FL records each mute change in its undo history (box run 2026-11-03: an undo right
-after a solo render muted a channel again), and its history cannot be stepped
-reliably from a script, so FLSession.undo guards against undoing one instead.
+after a solo render muted a channel again); history.py steps over a render's entries.
 """
 
 from __future__ import annotations

@@ -105,6 +105,15 @@ class Store:
                 if saved_at is None or at > saved_at
             }
 
+    def snapshot(self) -> dict[tuple[int, int], tuple[datetime, list[Note]]]:
+        """The note state now, for ``restore`` after FL took the writes back."""
+        with self._lock:
+            return dict(self._notes)
+
+    def restore(self, notes: dict[tuple[int, int], tuple[datetime, list[Note]]]) -> None:
+        with self._lock:
+            self._notes = dict(notes)
+
     def history(self) -> Iterator[ActionEntry]:
         with self._lock:
             if not self.actions_path.is_file():

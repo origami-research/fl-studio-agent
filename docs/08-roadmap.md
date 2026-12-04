@@ -35,7 +35,7 @@ recording results into 03/04:
       verify empirically, incl. `Color` mapping to note color/MIDI channel)
 - [ ] Write during playback: safe? audible glitch? notes land correctly?
 - [ ] Write with piano roll window open on the target pattern: instant visual update?
-- [ ] Undo: does one write = one undo step? (`general.saveUndo` interaction)
+- [x] Undo: does one write = one undo step? A note write is one step, a pattern clip two, an audio clip three; see [research/undo-live-2026-12-03.md](research/undo-live-2026-12-03.md).
 - [ ] 1,000-note write in one call: latency, stability. (Sets server chunk size.)
 - [ ] Effect registered but placed in Generators folder / vice versa: behavior deltas
 - [ ] macOS + Windows parity of all of the above
@@ -133,8 +133,8 @@ spike and its doc updated - this table is the checklist.
 
 | # | Question | Doc | Spike |
 |---|---|---|---|
-| 16 | One `FHD_AddNotesToPR` call = one undo step? | 11 §5.1 | 1 |
-| 17 | Undo-stack introspection can attribute whose step is on top? | 11 §5.1 | 3 |
+| 16 | One `FHD_AddNotesToPR` call = one undo step? **Yes**, measured live (undo-live-2026-12-03) | 11 §5.1 | 1 |
+| 17 | Undo-stack introspection can attribute whose step is on top? **Not by content**; fl records each call's position around it instead (undo-live-2026-12-03) | 11 §5.1 | 3 |
 | 18 | `OnDirtyChannel`/`OnRefresh` coverage of pattern/note edits | 11 freshness | 3 |
 | 19 | FL autosave file locations + format stability for background parse | 11 freshness | 3 |
 | 20 | `score.selection` availability in pyscript for note-level selection | 11 §9 | 3 |

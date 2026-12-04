@@ -84,6 +84,7 @@ class FakeSession(FLSession):
         self.fail_next_write: Exception | None = None
         self._channels = list(channels)
         self._next_id = 0
+        self.undone: list[int | None] = []
         self.level_calls: list[tuple[int, float | None, float | None, int | None]] = []
         self.renders: list[dict] = []
         # One effect on the mixer: a limiter in slot 0 of track 17.
@@ -209,8 +210,15 @@ class FakeSession(FLSession):
         return self.set_plugin_param(mixer_track, param, value)
 
     @contextlib.contextmanager
-    def _write_guard(self, action: str) -> Iterator[None]:
+    def _write_guard(self, action: str, *, record: bool = True) -> Iterator[None]:
         yield  # one caller at a time in these tests; the real guard is tested on FLSession
+
+    def undo(self, to: int | None = None) -> int:
+        self.undone.append(to)
+        return 1
+
+    def undo_mark(self) -> int:
+        return 7
 
     def snapshot(self) -> SessionState:
         return SessionState(tempo_bpm=self._tempo, channels=list(self._channels))
@@ -554,5 +562,3 @@ class StudioFake(FakeSession):
     def save_project(self):
         return None
 
-    def undo(self) -> None:
-        return None

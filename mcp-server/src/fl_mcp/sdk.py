@@ -15,6 +15,7 @@ from __future__ import annotations
 import itertools
 import re
 from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal, overload
 
@@ -260,6 +261,16 @@ def _workspace_audio(sound: Sound | str | Path, call: str) -> Path | None:
     if file.stat().st_size > MAX_AUDIO_BYTES:
         raise errors.invalid_argument(call, f"{file.name} is over {MAX_AUDIO_BYTES >> 20} MB; use a shorter or smaller file")
     return file
+
+
+class Draft:
+    """The handle fl.draft() gives: keep() keeps the block's changes."""
+
+    kept = False
+
+    def keep(self) -> None:
+        """Keep every change made in the block."""
+        self.kept = True
 
 
 class Playlist(list[PlaylistClip]):
@@ -579,7 +590,6 @@ class FL:
         alone, and record it to ``output``; the Audition channel's notes are put back.
         Returns the Render (read it with fl.read_wav). Takes about the phrase's length in
         real time, plus loading the plugin. A sample needs no audition: fl.read_wav(sound).
-        Do not fl.undo() after it: FL's undo would take back writing the notes back.
         """
         try:
             args = _LoadArgs(kind="preset", sound=preset)
@@ -706,10 +716,38 @@ class FL:
         return self._session.check(start_bar, bars)
 
     def undo(self) -> None:
-        """Undo FL's last action. Notes this session wrote still read as written:
-        write the track again to set its notes for certain. After a render with solo or
-        mute, write the track back instead: FL's undo holds the mute changes."""
+        """Take back your last change to the song, with FL's own undo: one fl call, however
+        many steps FL made for it, and again for the one before. It takes back note writes,
+        a cleared track, a placed audio clip, and a sound loaded into a channel. FL's undo
+        does not revert a placed pattern clip, an added channel, levels, routing, sends,
+        effects, the tempo or a new pattern: fl.undo raises and changes nothing when one is in
+        the way, so set those back with the call that made them. Renders and checks changed
+        nothing, so undo goes past them. FL keeps 100 steps, and a solo render uses dozens. Raises
+        when you have changed nothing, or when someone edited in FL's own windows since."""
         self._session.undo()
+
+    @contextmanager
+    def draft(self) -> Iterator[Draft]:
+        """Try changes and take them back when the block ends, unless you keep them::
+
+            with fl.draft() as d:
+                fl.channel("Lead").load(preset)
+                fl.pattern(2).track("Lead").write(notes)
+                fl.render("try.wav", bars=2)   # listen to the draft
+                if good:
+                    d.keep()
+
+        Every change made inside is undone with FL's own undo, as fl.undo takes back each,
+        also when the block raises; ``d.keep()`` keeps them all. Renders inside the block
+        play the draft. It raises on exit, taking back nothing, when the block made a change
+        fl.undo cannot revert."""
+        mark = self._session.undo_mark()
+        kept = Draft()
+        try:
+            yield kept
+        finally:
+            if not kept.kept:
+                self._session.undo(to=mark)
 
     def guide(self, name: str | None = None) -> None:
         """Optional reference notes on techniques and this environment: with no name, print

@@ -123,7 +123,8 @@ class FakeControl:
         kwargs: dict[str, Any] | None = None,
         timeout: float = 2.0,
     ) -> ControlResponse:
-        self.calls.append((op, args or []))
+        if op != "state.undo_probe":  # read around every write; not one of the calls under test
+            self.calls.append((op, args or []))
         if op == "ping" and "ping" not in self.handlers:
             # Like the real controller: ping answers whenever the wire is alive,
             # which for the fake means "whenever a hello was scripted".
@@ -132,6 +133,9 @@ class FakeControl:
             )
         if op == "ctl.save" and op not in self.handlers:
             return ControlResponse(id=len(self.calls), ok=True)
+        if op == "state.undo_probe" and op not in self.handlers:  # a history that never moves
+            quiet = {"history_pos": 0, "history_count": 0, "history_last": 0, "history_hint": ""}
+            return ControlResponse(id=len(self.calls), ok=True, ret=quiet)
         if op not in self.handlers:
             return ControlResponse(id=len(self.calls), ok=False, err=f"no handler for {op}")
         ret = self.handlers[op](args or [])

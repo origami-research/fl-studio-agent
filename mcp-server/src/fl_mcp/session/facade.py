@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from fl_mcp import errors, flp, scene, stem_model
 from fl_mcp import sounds as stock_sounds
@@ -82,7 +83,6 @@ from . import arrangement, controls, lifecycle, loading, preview, routing, state
 from . import check as check_mod
 from . import notes as note_ops
 from . import presets as preset_ops
-from .audition import set_mutes
 from .detect import (
     BRIDGE_PING_TIMEOUT_SECONDS,
     BridgeBreaker,
@@ -94,6 +94,7 @@ from .detect import (
     load_profile,
     read_heartbeat,
 )
+from .history import History
 from .link import ControlCarrier, ControlLink
 from .notes import BridgeLane, FileLane
 
@@ -249,6 +250,7 @@ class FLSession:
         # clip getter, so the playlist reads the song FL opened plus these.
         self._placed: list[PlacedClip] = []
         self._audio_clips: list[PlaylistClip] = []
+        self._history = History(self.link, self._caches, self._restore_caches)
         self._audio_stream_stop = threading.Event()
         self._audio_stream_thread: threading.Thread | None = None
         self._audio_endpoint: AudioEndpoint | None = None
@@ -710,29 +712,22 @@ class FLSession:
         with self._write_guard("check"):
             return check_mod.check(self, start_bar, bars, clock=self._monotonic, sleep=self._sleep)
 
-    def undo(self) -> None:
-        """``general.undo``. The note record does not follow it (docs/27 §1a known gap).
+    def undo(self, to: int | None = None) -> int:
+        """Take back fl's last change to the song, or every change after the mark ``to``
+        (``undo_mark``), through FL's own undo (history.py). Returns how many calls it took back."""
+        with self._write_guard("undo", record=False):
+            return self._history.undo(to)
 
-        FL keeps a render's solo and mute changes in its undo history (audition.py), and
-        the SDK changes no mute otherwise, so an undo that changed a channel's mute undid
-        one of those: the mute is set back and the undo is reported as not done, rather
-        than leaving a channel silently muted."""
-        with self._write_guard("undo"):  # a render's own mute changes must not read as flipped
-            before = self._mutes("before")
-            self.link.command("general.undo")
-            after = self._mutes("after")
-            if before is None or after is None or before.keys() != after.keys():
-                return  # the guard cannot tell (no read, or the undo changed the channels): the undo stands
-            flipped = sorted(key for key, muted in before.items() if after[key] != muted)
-            if not flipped:
-                return
-            set_mutes(self, {key[0]: before[key] for key in flipped})
-        raise errors.ToolError(
-            "fl_api_error",
-            "FL's last undo step was a mute change from a solo or mute render, so it was set back "
-            "and nothing else was undone.",
-            'To take back notes, write the track again (mode="replace") or clear it.',
-        )
+    def undo_mark(self) -> int:
+        """Where FL's undo history is now, for ``undo(to=...)``."""
+        return self._history.mark()
+
+    def _caches(self) -> tuple[Any, list[PlacedClip], list[PlaylistClip]]:
+        return self.store.snapshot(), list(self._placed), list(self._audio_clips)
+
+    def _restore_caches(self, caches: tuple[Any, list[PlacedClip], list[PlaylistClip]]) -> None:
+        notes, self._placed, self._audio_clips = caches
+        self.store.restore(notes)
 
     # -- reads ----------------------------------------------------------------
 
@@ -779,14 +774,6 @@ class FLSession:
     def patterns(self) -> list[PatternInfo]:
         """FL's patterns now, read live."""
         return state.patterns(self)
-
-    def _mutes(self, when: str) -> dict[tuple[int, str], bool] | None:
-        """Each channel's mute, keyed by index and name so a shifted channel never matches."""
-        try:
-            return {(c.index, c.name): c.muted for c in self.snapshot().channels}
-        except errors.ToolError as exc:
-            log.warning("could not read the channel mutes %s an undo: %s", when, exc)
-            return None
 
     def scene_summary(self) -> SceneSummary:
         """fl.scene(): the whole project in one digest, from the same reads as fl.channels,
@@ -903,7 +890,7 @@ class FLSession:
             yield
 
     @contextmanager
-    def _write_guard(self, action: str) -> Iterator[None]:
+    def _write_guard(self, action: str, *, record: bool = True) -> Iterator[None]:
         if self.session_spool_root is not None and not self._profile_supported:
             raise errors.ToolError(
                 "unsupported_fl_build",
@@ -926,7 +913,11 @@ class FLSession:
         with self._write_state_lock:
             self._write_action = action
         try:
-            yield
+            if record:
+                with self._history.record(action):
+                    yield
+            else:
+                yield
         finally:
             with self._write_state_lock:
                 self._write_action = None

@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from sdk_fakes import DEFAULT_CHANNELS, MIXER_TRACK_COUNT, FakeSession, StudioFake
+from sdk_fakes import MIXER_TRACK_COUNT, FakeSession, StudioFake
 from session_fakes import RENDER_SPAN
 
 from fl_mcp import errors, sdk, theory
@@ -39,7 +39,6 @@ from fl_mcp.schemas import (
     WriteResult,
 )
 from fl_mcp.sdk import ChannelNotFound, connect
-from fl_mcp.session.link import TRANSIENT_RETRY_DELAYS
 from fl_mcp.store import Store
 
 
@@ -539,42 +538,27 @@ def test_set_param_accepts_index_or_name_and_returns_readback(fl):
 # -- transport -----------------------------------------------------------------
 
 
-def test_undo_sends_fl_undo(fl, control):
+def test_undo_takes_back_the_last_call(fl, fake_session):
     fl.undo()
-    assert control.ops == ["general.undo"]
+    assert fake_session.undone == [None]
 
 
-def test_undo_requires_control_plane(tmp_path):
-    from fl_mcp.store import Store
-
-    session = FakeSession(store=Store("test", root=tmp_path), channels=DEFAULT_CHANNELS, control=None)
-    with pytest.raises(errors.ToolError) as exc_info:
-        connect(session).undo()
-    assert exc_info.value.category == "control_plane_unavailable"
+def test_a_draft_takes_back_its_changes_on_exit(fl, fake_session):
+    with fl.draft():
+        pass
+    assert fake_session.undone == [7]
 
 
-def test_a_persistent_operation_unsafe_surfaces_once_retries_run_out(fl, control):
-    """docs/14: FL rejects some mutating ops mid-engine-cycle with its own
-    'Operation unsafe at current time'. The engine retries it (it applied
-    nothing); only a refusal that outlives every retry reaches the model, as
-    the dedicated retryable category with a plain sentence."""
-    control.fail_with = "RuntimeError: Operation unsafe at current time"
-    with pytest.raises(errors.ToolError) as exc_info:
-        fl.undo()
-    assert exc_info.value.category == "operation_unsafe"
-    assert exc_info.value.retryable is True
-    assert exc_info.value.message == (
-        "FL Studio stayed busy for several seconds and did not take this action, so nothing changed."
-    )
-    assert control.ops == ["general.undo"] * (len(TRANSIENT_RETRY_DELAYS) + 1)
+def test_a_draft_keeps_its_changes_when_told_to(fl, fake_session):
+    with fl.draft() as d:
+        d.keep()
+    assert fake_session.undone == []
 
 
-def test_other_control_failures_surface_as_fl_api_error(fl, control):
-    control.fail_with = "TypeError: something real"
-    with pytest.raises(errors.ToolError) as exc_info:
-        fl.undo()
-    assert exc_info.value.category == "fl_api_error"
-    assert "something real" in exc_info.value.message
+def test_a_draft_takes_its_changes_back_when_the_block_raises(fl, fake_session):
+    with pytest.raises(RuntimeError), fl.draft():
+        raise RuntimeError("stop")
+    assert fake_session.undone == [7]
 
 
 # -- theory integration (fl_mcp/theory.py, imported untouched) -----------------
