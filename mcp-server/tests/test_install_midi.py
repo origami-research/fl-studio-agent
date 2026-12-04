@@ -6,6 +6,7 @@ including the reproduced cross-key overreach the audit flagged as CRITICAL.
 """
 
 import json
+import xml.etree.ElementTree as ET
 from importlib.resources import files
 
 import pytest
@@ -21,17 +22,41 @@ def reg(tmp_path, monkeypatch):
     return p
 
 
+# reg.xml as FL 2026 for macOS writes it, cut to the keys the install touches.
 FRESH = """<?xml version="1.0"?>
 <XMLReg>
-  <Key Name="Settings">
-    <Key Name="MIDI">
-      <Key Name="MIDI input">
+  <Key Name="Key1">
+    <Key Name="HKEY_CURRENT_USER">
+      <Key Name="Software">
+        <Key Name="Image-Line">
+          <Key Name="FL Studio 26">
+            <Key Name="General">
+              <Value Name="Run counter" Type="2">122</Value>
+              <Key Name="StepSeqForm">
+                <Value Name="AutoSwitchChanFilter" Type="2">1</Value>
+              </Key>
+            </Key>
+            <Key Name="Devices">
+              <Key Name="MIDI input">
               </Key>
               <Key Name="MIDI output">
               </Key>
+            </Key>
+          </Key>
+        </Key>
+      </Key>
     </Key>
   </Key>
 </XMLReg>"""
+FL_26 = ("Key1", "HKEY_CURRENT_USER", "Software", "Image-Line", "FL Studio 26")
+
+
+def _values(text, path):
+    """The values of the reg.xml key at path, parsed as XML."""
+    node = ET.fromstring(text)
+    for name in path:
+        node = next(key for key in node.findall("Key") if key.get("Name") == name)
+    return {value.get("Name"): value.text for value in node.findall("Value")}
 
 
 def test_fresh_insert(reg):
@@ -42,6 +67,32 @@ def test_fresh_insert(reg):
     assert text.count('<Key Name="FLMCP Req">') == 1
     assert text.count('<Key Name="FLMCP Res">') == 1
     assert f'<Value Name="Port" Type="2">{install.CONTROL_PORT}</Value>' in text
+
+
+def test_turns_off_the_rack_filter_switch_that_hides_channels_after_a_placement(reg):
+    """With it on, placing an audio clip leaves FL's rack on its "Audio clips"
+    group, where no other channel can be selected for a note write."""
+    reg.write_text(FRESH, encoding="utf-8")
+    assert install.configure_midi().status == "OK"
+    assert _values(reg.read_text(), (*FL_26, "General", "StepSeqForm")) == {"AutoSwitchChanFilter": "0"}
+
+
+def test_creates_the_rack_option_key_fl_has_not_written(reg):
+    reg.write_text(FRESH.replace(
+        '<Value Name="AutoSwitchChanFilter" Type="2">1</Value>', ""
+    ).replace('<Key Name="StepSeqForm">', '<Key Name="Unrelated">'), encoding="utf-8")
+    assert install.configure_midi().status == "OK"
+    text = reg.read_text()
+    assert _values(text, (*FL_26, "General", "StepSeqForm")) == {"AutoSwitchChanFilter": "0"}
+    assert _values(text, (*FL_26, "General")) == {"Run counter": "122"}
+    assert _values(text, (*FL_26, "General", "Unrelated")) == {}
+
+
+def test_reg_xml_without_an_fl_settings_key_warns_untouched(reg):
+    xml = FRESH.replace('<Key Name="FL Studio 26">', '<Key Name="Shared">')
+    reg.write_text(xml, encoding="utf-8")
+    assert install.configure_midi().status == "WARN"
+    assert reg.read_text() == xml
 
 
 def test_idempotent_and_no_dup(reg):
@@ -304,6 +355,16 @@ def test_windows_assignment_keeps_a_device_someone_assigned():
 
 def test_windows_assignment_warns_when_fl_never_ran_for_this_user():
     assert install.configure_midi_registry(_FakeRegistry([rf"{IL}\Shared\Paths"])).status == "WARN"
+
+
+def test_windows_sets_the_fl_options_and_keeps_the_rest_of_their_key():
+    step_seq = rf"{IL}\FL Studio 26\General\StepSeqForm"
+    reg = _FakeRegistry([rf"{IL}\FL Studio 26\General"])
+    reg.keys[step_seq] = {"AutoSwitchChanFilter": "1", "Width": "800"}
+    assert install.configure_midi_registry(reg).status == "OK"
+    assert reg.values(step_seq) == {"AutoSwitchChanFilter": "0", "Width": "800"}
+    assert install.configure_midi_registry(_FakeRegistry([rf"{IL}\FL Studio 26\General"],
+                                                         refuse="AutoSwitchChanFilter")).status == "FAIL"
 
 
 def test_windows_assignment_fails_on_a_read_back_mismatch():

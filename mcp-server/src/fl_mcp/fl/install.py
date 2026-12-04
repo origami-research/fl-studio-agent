@@ -7,8 +7,9 @@ for a stale controller. Done with FL closed:
   1. the agent project            -> <FL user data>/Projects/FLMCP Agent.flp (only if missing)
   2. the piano-roll note script  -> Settings/Piano roll scripts/
   3. the controller script        -> Settings/Hardware/FLMCP/
-  4. the MIDI controller assignment (input+output ports) -> FL's registry:
-     reg.xml on macOS, HKCU\Software\Image-Line\FL Studio <N> on Windows
+  4. the MIDI controller assignment (input+output ports) and the FL options the
+     engine depends on (FL_OPTIONS) -> FL's registry: reg.xml on macOS,
+     HKCU\Software\Image-Line\FL Studio <N> on Windows
   5. Windows only: the two loopMIDI ports the controller talks over must exist
      (macOS needs nothing: the server opens virtual ports itself)
   6. the native Bridge plugin, which the engine needs for notes and render: the
@@ -215,6 +216,16 @@ WINDOWS_ASSIGNMENT: dict[str, dict[str, str]] = {
 }
 
 
+# FL options the engine depends on, as FL stores them under FL Studio <N> (REG_SZ
+# on Windows, Type="2" in reg.xml). With "Auto switch display filter" on, placing
+# an audio clip switches the channel rack to its "Audio clips" group, and FL then
+# selects no channel outside that group, so every later note write or sound load
+# fails (live on a box, 2026-12-04).
+FL_OPTIONS: dict[str, dict[str, str]] = {
+    r"General\StepSeqForm": {"AutoSwitchChanFilter": "0"},
+}
+
+
 # FL for Windows rewrites Devices on every clean exit with an entry for every
 # MIDI port it has seen, and started from that rewrite it links no output to
 # the controller script (docs/35). So the assignment owns its ports' keys
@@ -257,28 +268,30 @@ def fl_settings(section: str, registry: FLRegistry | None = None) -> dict[str, s
 
 def configure_midi_registry(registry: FLRegistry) -> InstallStep:
     """Make the newest ``FL Studio <N>`` settings key hold exactly the FLMCP
-    controller assignment and nothing FL remembered that unlinks it, then read
-    it back. FL reads it at startup and rewrites it on a clean exit, so the
-    caller closes FL first, and a box re-applies it before every FL launch."""
+    controller assignment and nothing FL remembered that unlinks it, and
+    FL_OPTIONS, then read both back. FL reads them at startup and rewrites them
+    on a clean exit, so the caller closes FL first, and a box re-applies them
+    before every FL launch."""
     root = _newest_fl_key(registry)
     if root is None:
         return _warn(f"no HKCU\\{IMAGE_LINE_KEY}\\FL Studio <N> key; start FL once as this user, then rerun the install")
     devices = f"{root}\\Devices"
     for path in _stale_device_keys(registry, devices):
         registry.delete_key(path)
-    for subkey, values in WINDOWS_ASSIGNMENT.items():
+    for subkey, values in {**WINDOWS_ASSIGNMENT, **FL_OPTIONS}.items():
         path = f"{root}\\{subkey}"
-        registry.delete_key(path)
+        if subkey in WINDOWS_ASSIGNMENT:  # the assignment owns its keys; an option shares its key with FL's own
+            registry.delete_key(path)
         registry.set_values(path, values)
         stored = registry.values(path)
-        if stored != values:
+        if {name: stored.get(name) for name in values} != values:
             return InstallStep(status="FAIL", detail=f"HKCU\\{path} reads back {stored}, wrote {values}")
     return _ok(f"HKCU\\{root}")
 
 
 def configure_midi() -> InstallStep:
-    """Write the FLMCP controller assignment into FL's registry (FL closed):
-    reg.xml on macOS, configure_midi_registry on Windows.
+    """Write the FLMCP controller assignment and FL_OPTIONS into FL's registry
+    (FL closed): reg.xml on macOS, configure_midi_registry on Windows.
 
     Idempotent. If the FLMCP input/output keys are absent, they are inserted
     into the MIDI input/output sections. If present, the input and output Port
@@ -342,6 +355,9 @@ def configure_midi() -> InstallStep:
         if not n:
             return _warn('could not locate <Key Name="MIDI output"> in reg.xml; assign controller once in FL')
 
+    data = _set_fl_options(data)
+    if data is None:
+        return _warn("reg.xml has no FL Studio <N> key; start FL once, then rerun the install")
     if enabled_missing:
         if data != original:
             _write_reg_xml(reg_xml, data)
@@ -350,7 +366,62 @@ def configure_midi() -> InstallStep:
     if data == original:
         return _ok("reg.xml; already current")
     _write_reg_xml(reg_xml, data)
+    if _set_fl_options(stored := reg_xml.read_text(encoding="utf-8")) != stored:
+        return InstallStep(status="FAIL", detail=f"{reg_xml} reads back without {FL_OPTIONS}")
     return _ok("reg.xml; backup written")
+
+
+_REG_XML_TAG = re.compile(r'<Key Name="([^"]*)">|</Key>')
+
+
+def _reg_xml_keys(data: str) -> dict[tuple[str, ...], tuple[int, int]]:
+    """Each key's path of names from the top and the span of its body, by tag
+    depth (the first of duplicate paths)."""
+    spans: dict[tuple[str, ...], tuple[int, int]] = {}
+    open_keys: list[tuple[str, int]] = []
+    for m in _REG_XML_TAG.finditer(data):
+        if m.group(1) is not None:
+            open_keys.append((m.group(1), m.end()))
+        elif open_keys:
+            path = tuple(name for name, _ in open_keys)
+            spans.setdefault(path, (open_keys.pop()[1], m.start()))
+    return spans
+
+
+def _own_value(data: str, body: tuple[int, int], name: str) -> re.Match[str] | None:
+    """The key's own <Value Name=name>, never one in a key nested inside it."""
+    depth = 0
+    pattern = re.compile(r'<Key Name="[^"]*">|</Key>|<Value Name="' + re.escape(name) + r'" Type="\d+">[^<]*</Value>')
+    for m in pattern.finditer(data, *body):
+        if m.group().startswith("<Value") and depth == 0:
+            return m
+        depth += 1 if m.group().startswith("<Key") else -1 if m.group() == "</Key>" else 0
+    return None
+
+
+def _set_fl_options(data: str) -> str | None:
+    """reg.xml with FL_OPTIONS set under the newest FL Studio <N> key, creating
+    the keys they live in; None when FL never wrote its settings key."""
+    versions = [(int(m.group(1)), path) for path in _reg_xml_keys(data)
+                if len(path) > 1 and path[-2] == "Image-Line" and (m := _FL_SETTINGS_KEY.fullmatch(path[-1]))]
+    if not versions:
+        return None
+    root = max(versions)[1]
+    for subkey, values in FL_OPTIONS.items():
+        path = root + tuple(subkey.split("\\"))
+        for name, value in values.items():
+            spans = _reg_xml_keys(data)
+            element = f'<Value Name="{name}" Type="2">{value}</Value>'
+            if path in spans:
+                own = _own_value(data, spans[path], name)
+                start, end = own.span() if own else (spans[path][0], spans[path][0])
+                data = data[:start] + (element if own else "\n" + element) + data[end:]
+                continue
+            have = max(i for i in range(len(path)) if path[:i] in spans)
+            for key in reversed(path[have:]):
+                element = f'\n<Key Name="{key}">{element}\n</Key>'
+            data = data[:spans[path[:have]][0]] + element + data[spans[path[:have]][0]:]
+    return data
 
 
 def _write_reg_xml(reg_xml: Path, data: str) -> None:
