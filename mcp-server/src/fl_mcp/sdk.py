@@ -274,7 +274,9 @@ class Playlist(list[PlaylistClip]):
         ``fl.sounds()`` (a sample, such as a stock loop or vocal), its path, or the path of any
         audio file in your workspace, such as a chop, a stretched loop or a stem from
         fl.separate (WAV, FLAC, AIFF, MP3, Ogg, Opus, M4A or WebM). It plays from the bar,
-        on a playlist track FL picks, and a render plays it. Adds a clip each time, so give
+        on a playlist track FL picks, and a render plays it. A library sound whose ``bpm`` is
+        known is time-stretched to ``fl.tempo`` first (pitch kept), so it fits the song; one
+        with no bpm, and any file of yours, is placed as it is. Adds a clip each time, so give
         every bar in one call and place a file once per bar. fl cannot move or remove a
         clip. Returns each clip with its start and length in beats; track is None, FL does
         not report an audio clip's track.

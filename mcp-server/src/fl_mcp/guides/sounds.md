@@ -13,7 +13,7 @@ A sound's name says little about how it sounds, so listening to a few candidates
 - Each Sound also carries measurements (`decay`, `brightness`, `low`, `high`, `pitch`) to compare without listening.
 
 Load a choice with `fl.channel(c).load` for a sample or `fl.channel(c).load` for an instrument preset.
-A Sound's `pitch` is its MIDI note, so on a sampler `60 + wanted - pitch` plays the note you want (`help(fl.channel(0).load)` says why); a loop's `bpm` is its tempo, so `librosa.effects.time_stretch(x, rate=fl.tempo / loop.bpm)` fits it to the song (a half or double bpm also fits); to change the sample itself, see `fl.guide("chops")`.
+A Sound's `pitch` is its MIDI note, so on a sampler `60 + wanted - pitch` plays the note you want (`help(fl.channel(0).load)` says why); a loop's `bpm` is its tempo, which `fl.playlist.place` fits to the song for you; to change the sample itself, see `fl.guide("chops")`.
 
 ```python
 import numpy as np

@@ -491,6 +491,22 @@ def test_the_model_says_why_it_cannot_run(tmp_path, monkeypatch):
         encoder.text("kick")
 
 
+def test_the_demo_songs_stems_are_library_samples_with_the_tempo_their_names_state(lib):
+    """FL's demo songs' stems sit outside Packs, in Misc/Used by demo projects/<song>/: listed, found by
+    their words (not by the folders that say where they are kept) and read at the tempo in the name."""
+    library, _ = lib
+    vocal = f"{sounds_mod.DEMO_DIR}/LeriQ - SHINE/Vocals - Mirror Don Wake - 89bpm - Amaj.wav"
+    (library.stock / vocal).parent.mkdir(parents=True)
+    (library.stock / vocal).write_bytes(b"")
+
+    [found] = sounds_mod.search(library, "acapella vocals Amaj", by="name", kind="sample", limit=5)
+
+    assert (found.path, found.kind, found.bpm) == (vocal, "sample", 89.0)
+    assert sounds_mod.resolve(library, vocal, "sample") == library.stock / vocal
+    assert sounds_mod.is_library_path(vocal)
+    assert sounds_mod.name_text(vocal) == "Leri Q SHINE Vocals Mirror Don Wake 89 bpm Amaj"
+
+
 def test_a_loop_says_its_tempo_from_its_length_in_bars_and_a_name_from_its_name():
     """Measured on the 36 loops in FL 26.1.6.5639 (4.0 s, 8.0 s and one of 2.4 s; the beat
     tracker read 117.5, 123 and 80 for the same 120 BPM ones)."""
@@ -499,5 +515,8 @@ def test_a_loop_says_its_tempo_from_its_length_in_bars_and_a_name_from_its_name(
     assert sounds_mod.loop_bpm("Packs/Legacy/Loops/DL_DudaFunk.wav", 2.4) == 100.0
     assert sounds_mod.loop_bpm("Packs/Legacy/FX/FLS_Scratch hit 80bpm.wav", 1.5) == 80.0
     assert sounds_mod.loop_bpm(KICK, 0.5) is None  # a one-shot has no tempo
+    assert sounds_mod.loop_bpm("Misc/Used by demo projects/X/PL_SH_02_Runnin_Away_Vocal_128_Cmaj_Dry_3526545.wav", 8.0) == 128.0
+    assert sounds_mod.loop_bpm("Misc/Used by demo projects/X/Pad 128 Camp.wav", 8.0) is None  # a number is not a tempo unless a key follows
+    assert sounds_mod.loop_bpm("Misc/Used by demo projects/Raubana - LIFE/FAI_174_DrumLoop_14.wav", 11.034) == 174.0  # "DrumLoop" is a loop
     found = sounds_mod._described(Sound(kind="sample", name="DL Dubby", path="Packs/Loops/DL Dubby.wav"), None)
     assert found.bpm is None  # no length known: not guessed

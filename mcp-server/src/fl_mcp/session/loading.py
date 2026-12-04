@@ -294,8 +294,17 @@ def _load(
 
 
 def place_sound(session: FLSession, sound: str, bars: list[int]) -> list[PlaylistClip]:
-    """Add the library ``sound`` (a sample path from fl.sounds()) to the playlist at each of ``bars``."""
+    """Add the library ``sound`` (a sample path from fl.sounds()) to the playlist at each of ``bars``,
+    time-stretched to the song's tempo when its tempo is known (``Sound.bpm``), as it is otherwise."""
     path, _, _ = _library_file(sound, "sample")
+    samples, rate = decode_audio(path.read_bytes())
+    bpm, tempo = stock_sounds.loop_bpm(sound, len(samples) / rate), session.tempo()
+    if bpm is not None and bpm != tempo:
+        import librosa
+
+        key = hashlib.sha256(f"{sound}@{tempo}".encode()).hexdigest()[:24]
+        stretched = librosa.effects.time_stretch(samples.T, rate=tempo / bpm).T
+        path = _written_wav(app_data_root() / "samples" / key, path.stem, stretched, rate)
     return _place(session, path, bars)
 
 

@@ -610,12 +610,9 @@ def test_a_plugin_fl_names_with_an_extra_word_is_the_folders_plugin():
 # -- playlist audio clips ---------------------------------------------------------------
 
 
-def test_an_audio_clip_is_placed_from_a_marker_selection_and_listed_in_the_playlist(box, patches):
-    """FL adds an audio clip at the playlist selection, which only a time marker jumped to with
-    select can set (live 2026-12-03): the clip lands where the selection starts, and its new channel
-    is the readback."""
+def _clip_placer(box):
+    """The session with FL answering a marker-selected audio clip like FL 2026, and the spool that records it."""
     session, fl, control, spool = box
-    soundfile.write(patches / COWBELL, np.zeros(44100, dtype="float32"), 44100, format="WAV")
     state = {"mode": 0, "select": -1, "pos": 0}
     fl.handlers_extra = {
         "general.getRecPPQ": lambda args: 48,
@@ -635,16 +632,46 @@ def test_an_audio_clip_is_placed_from_a_marker_selection_and_listed_in_the_playl
         if command.op != "load_audio_clip":
             return original(command, timeout)
         spool.sent_clip = (state["select"], spool.sent[-1][1]["path"])
-        fl.channels.append({"name": "808 Cowbell", "type": 4, "plugin": None, "fx": 0})
+        fl.channels.append({"name": Path(spool.sent_clip[1]).stem, "type": 4, "plugin": None, "fx": 0})
         return SpoolResponse(id=command.id, ok=True, op="load_audio_clip")
 
     spool.await_response = respond
+    return session, spool
+
+
+def test_an_audio_clip_is_placed_from_a_marker_selection_and_listed_in_the_playlist(box, patches):
+    """FL adds an audio clip at the playlist selection, which only a time marker jumped to with
+    select can set (live 2026-12-03): the clip lands where the selection starts, and its new channel
+    is the readback."""
+    soundfile.write(patches / COWBELL, np.zeros(44100, dtype="float32"), 44100, format="WAV")
+    session, spool = _clip_placer(box)
 
     clips = session.place_sound(COWBELL, [3])
 
     assert spool.sent_clip == (2 * 4 * 48, str(patches / COWBELL)), "the clip is sent with bar 3 selected"
     assert [(c.start, c.channel) for c in clips] == [(8.0, 5)]
     assert clips[0] in session.playlist()
+
+
+def test_a_loop_with_a_known_tempo_is_stretched_to_the_songs_before_it_is_placed(box, patches, data_root):
+    """A name that states 60 bpm in a 120 bpm song plays twice as fast, at the same pitch: FL gets a file
+    half as long; a sample with no tempo goes as it is."""
+    loop = "Packs/Loops/Guitar 60bpm.wav"
+    (patches / loop).parent.mkdir(parents=True, exist_ok=True)
+    tone = np.sin(2 * np.pi * 440 * np.arange(88200) / 44100).astype("float32")
+    soundfile.write(patches / loop, np.stack([tone, tone], axis=1), 44100, format="WAV")
+    soundfile.write(patches / COWBELL, tone, 44100, format="WAV")
+    session, spool = _clip_placer(box)
+
+    clips = session.place_sound(loop, [1])
+
+    sent = Path(spool.sent_clip[1])
+    assert sent.is_relative_to(data_root) and sent.stem == "Guitar 60bpm"
+    stretched, rate = soundfile.read(sent)
+    assert stretched.shape[1] == 2 and abs(len(stretched) / rate - 1.0) < 0.02
+    assert clips[0].length == pytest.approx(2.0, abs=0.05)
+    session.place_sound(COWBELL, [2])
+    assert spool.sent_clip[1] == str(patches / COWBELL)
 
 
 # -- fl.channels.add --------------------------------------------------------------------

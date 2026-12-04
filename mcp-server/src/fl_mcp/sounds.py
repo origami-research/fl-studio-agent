@@ -5,7 +5,8 @@ what the loaders and ``fl.read_wav`` take):
 
 - FL's stock content, plain files under its install's ``Data/Patches`` folder:
   ``Plugin presets/<Generators|Effects>/<plugin>/.../<preset>.fst`` and
-  ``Packs/.../<sample>.wav`` (also WavPack, FLAC, OGG, MP3, AIFF). Reading that
+  ``Packs/.../<sample>.wav`` (also WavPack, FLAC, OGG, MP3, AIFF) and the demo songs' stems
+  and loops, ``Misc/Used by demo projects/<song>/<sample>``. Reading that
   folder is the listing, so it is exactly what this FL install has.
 - The CC0 sample packs fl-mcp-install downloads (fl/sound_packs.py), under the
   engine's data folder: ``CC0/<pack>/<category>/<sample>.wav``.
@@ -51,6 +52,9 @@ from fl_mcp.schemas import LoadKind, SearchBy, Sound
 
 PRESETS_DIR = "Plugin presets"
 SAMPLES_DIR = "Packs"
+# The stems and loops FL's 20 demo songs use (vocals, adlibs, guitar, bass, drums): the one
+# folder outside Packs that holds audio to build with.
+DEMO_DIR = "Misc/Used by demo projects"
 PACKS_DIR = "CC0"
 # Plugin presets/<group>/<plugin>/...: what loading a preset of each group does to a channel.
 PRESET_GROUPS: dict[str, Literal["instrument", "effect"]] = {"Generators": "instrument", "Effects": "effect"}
@@ -58,7 +62,7 @@ PRESET_SUFFIXES = frozenset({".fst"})
 SAMPLE_SUFFIXES = frozenset({".wav", ".wv", ".flac", ".ogg", ".mp3", ".aif", ".aiff"})
 SEARCH_LIMIT_MAX = 200
 # The first folder of a sample's path, and which root it is under.
-SAMPLE_TOPS = (SAMPLES_DIR, PACKS_DIR)
+SAMPLE_TOPS = (SAMPLES_DIR, DEMO_DIR.split("/")[0], PACKS_DIR)
 # A sound whose path holds the query's words gets up to this much on top of its similarity by
 # sound: about the spread between a close and a middling candidate. CLAP alone does not know
 # "phonk" or "808", and the folders do: on FL 26.1.6.5639, "phonk cowbell" ranked one cowbell in
@@ -69,14 +73,15 @@ SAMPLE_TOPS = (SAMPLES_DIR, PACKS_DIR)
 NAME_WEIGHT = 0.2
 MEANING_WEIGHT = 0.25
 _WORD = re.compile(r"[a-z0-9#]+")
-# A tempo a file's name states ("FLS_Scratch hit 120bpm.wav").
-_BPM = re.compile(r"(\d{2,3}(?:\.\d+)?)\s*bpm", re.IGNORECASE)
+# A tempo a file's name states: "FLS_Scratch hit 120bpm.wav", or a number just before a key as
+# producer packs name stems ("Runnin_Away_Vocal_128_Cmaj_Dry.wav").
+_BPM = re.compile(r"(\d{2,3}(?:\.\d+)?)\s*bpm|(\d{2,3})[ _-](?-i:[A-G][#b]?(?:maj|min|m))(?![a-z])", re.IGNORECASE)
 # A loop's tempo is read in this octave: a whole number of 4/4 bars has one tempo in it.
 LOOP_BPM_LOW = 90.0
 # Where a name's words split: "CrunchKick", "OHat", "Kick20".
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])")
 # Folders that say where a sound is kept, not what it is.
-_ROOTS = frozenset({SAMPLES_DIR, PACKS_DIR, PRESETS_DIR, *PRESET_GROUPS})
+_ROOTS = frozenset({SAMPLES_DIR, *DEMO_DIR.split("/"), PACKS_DIR, PRESETS_DIR, *PRESET_GROUPS})
 
 
 @dataclass(frozen=True)
@@ -126,11 +131,12 @@ def is_preset_path(path: str) -> bool:
 
 @functools.lru_cache(maxsize=4)
 def listing(lib: Library) -> tuple[Sound, ...]:
-    """Every stock preset and sample, and pack sample, read once per process, in folder order."""
+    """Every stock preset and sample, demo-song sample and pack sample, read once per process, in folder order."""
     files: list[Sound] = []
     for kind, root, folder, suffixes in (
         ("preset", lib.stock, PRESETS_DIR, PRESET_SUFFIXES),
         ("sample", lib.stock, SAMPLES_DIR, SAMPLE_SUFFIXES),
+        ("sample", lib.stock, DEMO_DIR, SAMPLE_SUFFIXES),
         ("sample", lib.packs, PACKS_DIR, SAMPLE_SUFFIXES),
     ):
         for directory, subdirs, names in os.walk(root / folder):
@@ -258,9 +264,9 @@ def _described(sound: Sound, index: sound_index.SoundIndex | None, score: float 
 
 
 def is_loop(path: str) -> bool:
-    """Whether a sample is a loop: its folder or its name says so ("Packs/Loops/DL Dubby.wav")."""
-    parts = PurePosixPath(path).with_suffix("").parts
-    return not is_preset_path(path) and any(w.startswith("loop") for part in parts for w in _WORD.findall(part.casefold()))
+    """Whether a sample is a loop: its folder or its name says so ("Packs/Loops/DL Dubby.wav",
+    "FAI_174_DrumLoop_14.wav")."""
+    return not is_preset_path(path) and " loop" in _words_of(path)
 
 
 def loop_bpm(path: str, seconds: float | None) -> float | None:
@@ -268,7 +274,7 @@ def loop_bpm(path: str, seconds: float | None) -> float | None:
     its length whole 4/4 bars, folded into LOOP_BPM_LOW..2x (a 4.0 s loop is 120, not 60 or
     240). None when neither says."""
     if (named := _BPM.search(path)) is not None:
-        return float(named[1])
+        return float(named[1] or named[2])
     if not is_loop(path) or not seconds:
         return None
     bpm = 240 / seconds

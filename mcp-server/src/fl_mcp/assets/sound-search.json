@@ -42,9 +42,9 @@
   {
    "name": "sound-index.npz",
    "for": "fl.sounds",
-   "url": "https://github.com/origami-research/fl-studio-agent/releases/download/sound-search-1/sound-index-fl26.1.6.5639-v2.npz",
-   "sha256": "49f2978738654135d44e15aa904d4ec229503abca5cf8179096620c466e4296c",
-   "size": 20100132
+   "url": "https://github.com/origami-research/fl-studio-agent/releases/download/sound-search-1/sound-index-fl26.1.6.5639-v2-demo.npz",
+   "sha256": "110de3925aa6a764af129ead9d7d389b080c513a11e2b884ef6c8a7a20996b0b",
+   "size": 21253027
   },
   {
    "name": "spleeter-4stems.onnx",
@@ -56,10 +56,10 @@
  ],
  "index": {
   "fl_build": "26.1.6.5639",
-  "sounds": 10546,
-  "samples": 5227,
+  "sounds": 11169,
+  "samples": 5850,
   "presets": 5319,
-  "built": "2026-11-14",
-  "builder": "scripts/build_sound_index.py on a trial FL 26.1.6.5639 for Windows"
+  "built": "2026-12-03",
+  "builder": "scripts/build_sound_index.py on a trial FL 26.1.6.5639 for Windows, and the 623 demo-song samples on FL 2026 for macOS"
  }
 }

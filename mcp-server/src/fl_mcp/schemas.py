@@ -600,7 +600,7 @@ class Sound(BaseModel):
     kind: LoadKind
     name: str
     plugin: str | None = None  # the plugin a preset is for; None for samples
-    # "/"-separated: "Packs/..." and "Plugin presets/..." in FL's Data/Patches folder,
+    # "/"-separated: "Packs/...", "Misc/..." and "Plugin presets/..." in FL's Data/Patches folder,
     # "CC0/..." in the engine's sound folder; what the loaders and read_wav take.
     path: str
     score: float | None = None

@@ -48,10 +48,11 @@ Built with `scripts/build_sound_index.py` on fl-mcp-04 (trial FL 26.1.6.5639 for
 | | Count |
 | --- | --- |
 | Samples: FL's `Packs` and the CC0 packs | 5,227 of 5,227 |
+| Samples: FL's `Misc/Used by demo projects` (20 demo songs' stems and loops; added 2026-12-03 on FL 2026 for macOS) | 623 of 623 |
 | Instrument presets (`Plugin presets/Generators`) | 5,319 of 5,512 |
 | Presets that make no sound from notes | 184: MIDI Out 41, Fruity Envelope Controller 22, Fruity Keyboard Controller 7, Dashboard 7, Fruity Granulizer 8, Drumaxx 3, and Wasp 47 and Wasp XT 40 (silent from the default phrase; not checked further) |
 | Presets FL would not load | 9: ReWired 5, Patcher 2, Sakura 1, SimSynth 1 |
-| Index file | 10,546 sounds, 10.1 MB, SHA-256 `5467f612...2064131`; with name embeddings (version 2, 2026-12-03) 20.1 MB, `49f29787...c466e4296c` |
+| Index file | 10,546 sounds, 10.1 MB, SHA-256 `5467f612...2064131`; with name embeddings (version 2, 2026-12-03) 20.1 MB, `49f29787...c466e4296c`; with the demo songs' 623 samples (11,169 sounds) 21.3 MB, `110de392...a20996b0b` |
 
 A preview took about 10 s (load, phrase write, a 4.5 s live render, notes back), so the presets took about 16 hours of box time; embedding and measuring took about 0.4 s a sound.
 The build found two engine bugs, fixed here: a preset FL refused left the Audition channel renamed, so every later audition failed; and SimSynth's 73 presets were refused because FL names the plugin "SimSynth Live".
