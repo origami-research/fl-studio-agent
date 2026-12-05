@@ -65,6 +65,8 @@ log = logging.getLogger(__name__)
 NOTHING_LOADED = "Nothing was loaded."
 # channels.getChannelType's answer for a sampler (FL's CT_Sampler).
 CT_SAMPLER = 0
+# FL's stock sampler channel preset, under Data/Patches: loading it makes a channel a sampler.
+SAMPLER_PRESET = "Channel presets/Sampler/Default.fst"
 # FL acknowledges after it loaded the file; a plugin took up to 3.2 s live.
 LOAD_RESPONSE_TIMEOUT_SECONDS = 30.0
 
@@ -363,18 +365,36 @@ def _silence() -> Path:
     return _written_wav(app_data_root() / "samples" / "silence", "silence", np.zeros(441, dtype="float32"), 44100)
 
 
-def add_channel(session: FLSession, sound: str) -> ChannelSound:
-    """Add a channel playing the instrument preset ``sound``: FL's one way to a new channel is an audio
-    clip, which gets a channel of its own, and an instrument preset loaded into that channel replaces its clip."""
-    instrument = "pass an instrument preset: a Sound of kind 'preset' from fl.sounds(), under Plugin presets/Generators/"
-    if not stock_sounds.is_preset_path(sound):
-        raise errors.invalid_argument("Channels.add", f"{sound} is a sample, not an instrument preset; {instrument}")
-    path, role, plugin = _library_file(sound, "preset", "Channels.add")
-    if role != "instrument":
-        raise errors.invalid_argument("Channels.add", f"{sound} is an {role} preset; {instrument}")
+def add_channel(session: FLSession, sound: str, audio: bytes | None = None) -> ChannelSound:
+    """Add a channel for ``sound``, an instrument preset or a sample (``audio``: a file's bytes named ``sound``).
+    FL's one way to a new channel is an audio clip, which gets a channel of its own. An instrument preset loaded
+    into that channel replaces its clip; a sample needs a sampler first, so FL's stock sampler preset goes in,
+    then the sample."""
+    instrument = "pass an instrument preset (a Sound of kind 'preset' from fl.sounds(), under Plugin presets/Generators/) or a sample"
+    if audio is None and stock_sounds.is_preset_path(sound):
+        path, role, plugin = _library_file(sound, "preset", "Channels.add")
+        if role != "instrument":
+            raise errors.invalid_argument("Channels.add", f"{sound} is an {role} preset; {instrument}")
+        _require_bridge(session)
+        channel = _add_clip_channel(session, _silence(), "to start a channel")
+        return _load(session, channel, path, sound, "preset", "instrument", plugin)
+    path = _imported_sample(sound, audio) if audio is not None else _library_file(sound, "sample", "Channels.add")[0]
+    lib = stock_sounds.library()
+    sampler = lib.stock / SAMPLER_PRESET
+    if not sampler.is_file():
+        raise errors.stock_sounds_missing(lib.stock)
     _require_bridge(session)
     channel = _add_clip_channel(session, _silence(), "to start a channel")
-    return _load(session, channel, path, sound, "preset", "instrument", plugin)
+    select_only(session, channel, unchanged=NOTHING_LOADED)
+    _send_load(session, sampler, "load_in_channel", f"into channel {channel}")
+    if not _instrument(session, channel)[2]:
+        raise WriteRejected(
+            f"FL Studio did not make channel {channel} a sampler, so {PurePosixPath(sound).name} is not on it; "
+            "the channel plays nothing.",
+            fix="Check fl.channels before adding it again.",
+            retryable=False,
+        )
+    return _load(session, channel, path, sound, "sample", "sample", None)
 
 
 def _stop_in_song_mode(session: FLSession) -> None:

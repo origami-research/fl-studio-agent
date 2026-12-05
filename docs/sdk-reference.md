@@ -173,15 +173,17 @@ A channel: by index, exact name, or a unique part of the name, as FL names it no
 Its sound, presets, parameters, levels and mixer routing are its methods. Raises
 ChannelNotFound listing the channels otherwise.
 
-### `fl.channels.add(preset: Sound | str | Path) -> Channel`
+### `fl.channels.add(sound: Sound | str | Path) -> Channel`
 
-Add a channel playing an instrument preset: a Sound from ``fl.sounds()`` of kind
-"preset" under Generators, or its path ("Plugin presets/Generators/..."); returns the new
-Channel, named after the preset. Write its notes with fl.pattern(p).track(channel).write.
-A sample, an effect preset or a VST preset is refused: an audio file plays from the song
-with fl.playlist.place. FL starts the channel from an
-audio clip, so a silent 10 ms clip stays in the playlist: it plays nothing (renders
-stay silent without notes) and fl.playlist does not list it; fl cannot remove it.
+Add a channel and return it as a Channel: for an instrument preset (a Sound from
+``fl.sounds()`` of kind "preset" under Generators, or its path "Plugin presets/Generators/...")
+a channel playing that instrument, named after the preset; for a sample (a Sound, its path, or
+the path of any audio file in your workspace, as ``Channel.load`` takes) a sampler channel
+playing it, named after the file. Write its notes with fl.pattern(p).track(channel).write;
+a sample plays as ``Channel.load`` describes. An effect preset or a VST preset is refused.
+FL starts the channel from an audio clip, so a silent 10 ms clip stays in the playlist: it
+plays nothing (renders stay silent without notes) and fl.playlist does not list it; fl
+cannot remove it. To put audio straight in the song use fl.playlist.place.
 
 ### `channel.load(sound: Sound | str | Path) -> ChannelSound`
 
@@ -193,7 +195,7 @@ preset, any other as a sample, and a refusal says which it was taken as.
 
 A sample goes into a sampler channel and FL renames the channel after the file. A
 plugin channel is refused: an audio file can play from the song with fl.playlist.place
-instead, and a channel for an instrument preset comes from fl.channels.add. A note plays the
+instead, and a new channel comes from fl.channels.add. A note plays the
 sample from its start, at its own pitch on C4 (MIDI 60) and resampled on other keys;
 some channels stop it when the note ends, so write the note as long as the sample.
 fl.guide("chops") makes one in Python.

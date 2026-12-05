@@ -317,21 +317,26 @@ class Channels(list["Channel"]):
         super().__init__(channels)
         self._fl = fl
 
-    def add(self, preset: Sound | str | Path) -> Channel:
-        """Add a channel playing an instrument preset: a Sound from ``fl.sounds()`` of kind
-        "preset" under Generators, or its path ("Plugin presets/Generators/..."); returns the new
-        Channel, named after the preset. Write its notes with fl.pattern(p).track(channel).write.
-        A sample, an effect preset or a VST preset is refused: an audio file plays from the song
-        with fl.playlist.place. FL starts the channel from an
-        audio clip, so a silent 10 ms clip stays in the playlist: it plays nothing (renders
-        stay silent without notes) and fl.playlist does not list it; fl cannot remove it.
+    def add(self, sound: Sound | str | Path) -> Channel:
+        """Add a channel and return it as a Channel: for an instrument preset (a Sound from
+        ``fl.sounds()`` of kind "preset" under Generators, or its path "Plugin presets/Generators/...")
+        a channel playing that instrument, named after the preset; for a sample (a Sound, its path, or
+        the path of any audio file in your workspace, as ``Channel.load`` takes) a sampler channel
+        playing it, named after the file. Write its notes with fl.pattern(p).track(channel).write;
+        a sample plays as ``Channel.load`` describes. An effect preset or a VST preset is refused.
+        FL starts the channel from an audio clip, so a silent 10 ms clip stays in the playlist: it
+        plays nothing (renders stay silent without notes) and fl.playlist does not list it; fl
+        cannot remove it. To put audio straight in the song use fl.playlist.place.
         """
-        if not isinstance(preset, Sound | str | Path):
+        if not isinstance(sound, Sound | str | Path):
             raise errors.invalid_argument(
-                "Channels.add", f"pass an instrument Sound from fl.sounds(), or its path, not {preset!r}"
+                "Channels.add", f"pass a Sound from fl.sounds(), its path, or an audio file's path, not {sound!r}"
             )
+        if (file := _workspace_audio(sound, "Channels.add")) is not None:
+            loaded = self._fl._session.add_channel(file.name, file.read_bytes())
+            return self._fl.channel(loaded.channel)
         try:
-            args = _LoadArgs(sound=preset if isinstance(preset, Sound) else str(preset))
+            args = _LoadArgs(sound=sound if isinstance(sound, Sound) else str(sound))
         except ValidationError as exc:
             raise errors.invalid_argument("Channels.add", str(exc)) from None
         loaded = self._fl._session.add_channel(args.path)
@@ -791,7 +796,7 @@ class Channel(schemas.Channel):
 
         A sample goes into a sampler channel and FL renames the channel after the file. A
         plugin channel is refused: an audio file can play from the song with fl.playlist.place
-        instead, and a channel for an instrument preset comes from fl.channels.add. A note plays the
+        instead, and a new channel comes from fl.channels.add. A note plays the
         sample from its start, at its own pitch on C4 (MIDI 60) and resampled on other keys;
         some channels stop it when the note ends, so write the note as long as the sample.
         fl.guide("chops") makes one in Python.

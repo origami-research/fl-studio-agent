@@ -623,9 +623,10 @@ class FLSession:
         with self._write_guard("load_sound"):
             return loading.load_audio(self, channel, name, audio)
 
-    def add_channel(self, sound: str) -> ChannelSound:
+    def add_channel(self, sound: str, audio: AudioBytes | None = None) -> ChannelSound:
+        """Add a channel for a library sound, or for an audio file's bytes (``sound`` is its file name)."""
         with self._write_guard("add_channel"):
-            return loading.add_channel(self, sound)
+            return loading.add_channel(self, sound, audio)
 
     def place_sound(self, sound: str, bars: list[int]) -> list[PlaylistClip]:
         with self._write_guard("place_sound"):

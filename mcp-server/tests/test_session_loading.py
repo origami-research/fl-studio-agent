@@ -60,6 +60,7 @@ SYTRUS = "Plugin presets/Generators/Sytrus/Arp/3o3ish 2.fst"
 OSC = "Plugin presets/Generators/3x Osc/Default.fst"
 REEVERB = "Plugin presets/Effects/Fruity Reeverb 2/Drum Room.fst"
 VST = "Plugin presets/VST/Some Synth/Init.fst"
+SAMPLER = "Channel presets/Sampler/Default.fst"
 PING_OK = SpoolResponse(id=0, ok=True, op="ping")
 
 
@@ -72,7 +73,7 @@ def _no_real_spool(monkeypatch):
 def patches(tmp_path, monkeypatch):
     """A small copy of FL's Data/Patches layout."""
     root = tmp_path / "Patches"
-    for relative in (KICK, COWBELL, NUMBERED_HAT, SYTRUS, OSC, REEVERB, VST):
+    for relative in (KICK, COWBELL, NUMBERED_HAT, SYTRUS, OSC, REEVERB, VST, SAMPLER):
         (root / relative).parent.mkdir(parents=True, exist_ok=True)
         (root / relative).write_bytes(b"")
     monkeypatch.setattr(sounds_mod, "fl_patches_dir", lambda: root)
@@ -128,6 +129,9 @@ class FakeFL:
                 slots = self.slots[channel["fx"]]
                 # FL's own name differs from the folder in case, as live.
                 slots[slots.index(None)] = parts[parts.index("Effects") + 1].replace("Reeverb", "reeverb")
+            elif "Channel presets" in parts and channel["type"] == 4:
+                # The stock sampler preset makes an audio-clip channel a sampler (live 2026-12-04).
+                channel.update(type=0, name=self._unique(stem, index))
             elif "Generators" in parts:
                 plugin = parts[parts.index("Generators") + 1]
                 channel.update(type=2, plugin=plugin, name=self._unique(stem, index))
@@ -736,17 +740,66 @@ def test_add_takes_a_sound_and_returns_a_bound_channel(live):
     assert added.load(SYTRUS).plugin == "Sytrus"
 
 
+@pytest.mark.parametrize(("sound", "name"), [(KICK, "808 Kick #2"), (COWBELL, "808 Cowbell")])
+def test_add_a_sample_makes_a_sampler_channel_playing_it(live, sound, name):
+    """A new channel starts as an audio clip, which is not a sampler; FL's stock sampler preset makes it one
+    and the sample then loads as into any sampler (live 2026-12-04: rendered RMS 0.18 with notes, 0.0 before)."""
+    fl, control, spool = live
+
+    added = fl.channels.add(sound)
+
+    assert added.name == name
+    assert spool.fl.channels[added.index]["type"] == 0
+    sent = [(op, Path(args["path"]).name) for op, args in spool.sent if op != "ping"]
+    assert sent == [("load_audio_clip", "silence.wav"), ("load_in_channel", "Default.fst"), ("load_in_channel", PurePosixPath(sound).name)]
+    assert [op for op, _ in control.calls if op.startswith(("arrangement.", "transport."))] == []
+    assert fl.channels.add(sound).name == f"{PurePosixPath(sound).stem} #{2 if sound == COWBELL else 3}"
+
+
+def test_add_takes_a_sample_by_sound_or_workspace_file(live, data_root, tmp_path, monkeypatch):
+    fl, _, spool = live
+    monkeypatch.chdir(tmp_path)
+    Path("chop.wav").write_bytes(wav_bytes())
+
+    by_sound = fl.channels.add(Sound(kind="sample", name="808 Cowbell", path=COWBELL))
+    by_file = fl.channels.add(Path("chop.wav"))
+
+    assert (by_sound.name, by_file.name) == ("808 Cowbell", "chop")
+    assert spool.fl.channels[by_file.index]["type"] == 0
+    assert Path(loads(spool)[-1]["path"]).is_relative_to(data_root)
+    assert by_file.load(KICK).name == "808 Kick #2"
+
+
+def test_add_a_sample_fl_does_not_make_a_sampler_raises_and_loads_no_sample(live):
+    fl, _, spool = live
+    original = spool.fl.load
+    spool.fl.load = lambda path: None if path.endswith("Default.fst") else original(path)
+
+    with pytest.raises(WriteRejected, match="did not make channel 5 a sampler"):
+        fl.channels.add(KICK)
+    assert [Path(a["path"]).name for a in loads(spool)] == ["Default.fst"]
+
+
 @pytest.mark.parametrize(
     ("sound", "match"),
-    [(KICK, "is a sample, not an instrument preset"), (REEVERB, "effect preset; pass an instrument preset"), (VST, "VST presets")],
+    [(REEVERB, "effect preset; pass an instrument preset"), (VST, "VST presets"), ("Packs/Drums/Nope.wav", "Nope")],
 )
-def test_add_refuses_what_is_not_an_instrument_preset_before_fl_is_asked(live, sound, match):
+def test_add_refuses_what_is_not_an_instrument_preset_or_sample_before_fl_is_asked(live, sound, match):
     fl, control, spool = live
 
     with pytest.raises(errors.ToolError, match=match):
         fl.channels.add(sound)
     assert not touched_fl(control, spool)
     assert len(fl.channels) == 5
+
+
+def test_add_names_the_missing_sampler_preset_before_fl_is_asked(live, patches):
+    fl, control, spool = live
+    (patches / SAMPLER).unlink()
+
+    with pytest.raises(errors.ToolError):
+        fl.channels.add(KICK)
+    assert not touched_fl(control, spool)
 
 
 def test_warming_runs_a_sessions_first_calls_so_the_servers_first_place_compiles_nothing(tmp_path, monkeypatch):

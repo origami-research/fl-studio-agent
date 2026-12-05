@@ -25,3 +25,17 @@ Run with PR #398's Bridge DLL on the box and the op sent past the engine's op li
 
 Not tried: the other `FHD_*` ids; the documented ones that open a plugin selector or a menu are modal (`native/abi/fl_dispatch_ledger.h`) and FL stops answering the controller under a modal dialog (controller-deadlock-2026-11-12.md).
 The remaining ways are outside FL's live API: write the channel into the `.flp` (the corpus has no add-instrument pair yet, [checklist](plugin-add-minimal-pair-capture-checklist.md)) or drive FL's UI by screen, as the hybrid mode does.
+
+## A sampler channel that plays a sample (2026-12-04)
+
+Same box (fl-mcp-03), FL 26.1.6.5639, the Bridge DLL on the box, the template project; a stock `808 Kick.wav` as the sample, notes `x...x...x...x...` on C5 in pattern 1, a render of bar 1 with only the new channel soloed.
+Each route starts with `load_audio_clip` of the engine's silent WAV (a type 4 channel named "silence"), then `load_in_channel` with that channel selected.
+
+| Route | Read-back after | Soloed render, before notes / with notes |
+| --- | --- | --- |
+| The sample loaded into the clip channel | still type 4 (audio clip), named "808 Kick #3"; not a sampler, so `Channel.load` refuses it afterwards | 0.0 / 0.1817 |
+| `Channel presets/Sampler/Default.fst` loaded into it, then the sample | after the preset: type 0 (sampler), named "Default"; after the sample: type 0, named "808 Kick #4" | 0.0 / 0.1817 |
+
+Both play; the second leaves a real sampler channel, which the first does not, so `fl.channels.add` uses it.
+Checked through the engine's own `fl.channels.add` (this PR) in `run` cells: a stock sample (channels 33 to 34, "808 Kick #6", 0.0 over 4 silent bars, 0.1817 with notes) and a workspace WAV (a 0.5 s 440 Hz tone, named "tone", 0.0 before notes, 0.2856 with notes), then `Channel.load` of the kick into the tone channel (named "808 Kick #7").
+A new channel's mixer track is 0 (the master), as for the preset route.
