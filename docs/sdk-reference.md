@@ -173,6 +173,16 @@ A channel: by index, exact name, or a unique part of the name, as FL names it no
 Its sound, presets, parameters, levels and mixer routing are its methods. Raises
 ChannelNotFound listing the channels otherwise.
 
+### `fl.channels.add(preset: Sound | str | Path) -> Channel`
+
+Add a channel playing an instrument preset: a Sound from ``fl.sounds()`` of kind
+"preset" under Generators, or its path ("Plugin presets/Generators/..."); returns the new
+Channel, named after the preset. Write its notes with fl.pattern(p).track(channel).write.
+A sample, an effect preset or a VST preset is refused: an audio file plays from the song
+with fl.playlist.place. FL starts the channel from an
+audio clip, so a silent 10 ms clip stays in the playlist: it plays nothing (renders
+stay silent without notes) and fl.playlist does not list it; fl cannot remove it.
+
 ### `channel.load(sound: Sound | str | Path) -> ChannelSound`
 
 Load a sound into this channel: a Sound from ``fl.sounds()``, its path, or the
@@ -181,8 +191,9 @@ or stretched loop you made with numpy or librosa (WAV, FLAC, AIFF, MP3, Ogg, Opu
 M4A or WebM). A Sound is taken as its kind; a path under "Plugin presets/" as a
 preset, any other as a sample, and a refusal says which it was taken as.
 
-A sample goes into a sampler channel and FL renames the channel after the file; a
-plugin channel is refused (give it an instrument preset instead). A note plays the
+A sample goes into a sampler channel and FL renames the channel after the file. A
+plugin channel is refused: an audio file can play from the song with fl.playlist.place
+instead, and a channel for an instrument preset comes from fl.channels.add. A note plays the
 sample from its start, at its own pitch on C4 (MIDI 60) and resampled on other keys;
 some channels stop it when the note ends, so write the note as long as the sample.
 fl.guide("chops") makes one in Python.
@@ -303,6 +314,19 @@ FL plays a moment from each bar to add it, and leaves song mode on so a render
 plays the song. fl cannot move or remove a clip. Returns each clip with the track
 FL newly reports playing at that bar; track None means FL reported none, so that
 clip is not confirmed (FL reports only some clips of notes).
+
+### `fl.playlist.place(sound: Sound | str | Path, bars: int | Sequence[int]) -> list[PlaylistClip]`
+
+Put an audio file in the song at each of ``bars`` as an audio clip: a Sound from
+``fl.sounds()`` (a sample, such as a stock loop or vocal), its path, or the path of any
+audio file in your workspace, such as a chop, a stretched loop or a stem from
+fl.separate (WAV, FLAC, AIFF, MP3, Ogg, Opus, M4A or WebM). It plays from the bar,
+on a playlist track FL picks, and a render plays it. A library sound whose ``bpm`` is
+known is time-stretched to ``fl.tempo`` first (pitch kept), so it fits the song; one
+with no bpm, and any file of yours, is placed as it is. Adds a clip each time, so give
+every bar in one call and place a file once per bar. fl cannot move or remove a
+clip. Returns each clip with its start and length in beats; track is None, FL does
+not report an audio clip's track.
 
 ### `pattern.automate(points: Sequence[AutomationPointInput], *, bar: int, param: int | str = 'volume', channel: str | int | None = None, mixer_track: int | None = None, slot: int | None = None) -> AutomationTake`
 
@@ -572,6 +596,16 @@ reported none (it reports only some clips of notes), so the clip is not confirme
 
 Fields: pattern: int, name: str, bar: int, beats: float, track: int | None.
 
+### `PlaylistClip`
+
+One playlist clip: on ``track``, from ``start`` for ``length`` beats, playing
+``pattern`` or, for an audio or automation clip, ``channel``, in FL's arrangement
+number ``arrangement``. A clip added this session has track None when FL did not
+report it, and arrangement None: FL adds it to the arrangement it shows and does
+not say which.
+
+Fields: track: int | None, start: float, length: float, pattern: int | None, channel: int | None, arrangement: int | None.
+
 ### `AutomationTake`
 
 Automation FL recorded and played back: ``target`` moved over ``beats`` from ``bar``,
@@ -606,16 +640,6 @@ fields are as FL reported them when you got it; its methods change FL and return
 FL now has.
 
 Fields: index: int, name: str, volume: float, pan: float, muted: bool, solo: bool, effects: list[MixerEffect], sends: list[MixerSend].
-
-### `PlaylistClip`
-
-One playlist clip: on ``track``, from ``start`` for ``length`` beats, playing
-``pattern`` or, for an audio or automation clip, ``channel``, in FL's arrangement
-number ``arrangement``. A clip added this session has track None when FL did not
-report it, and arrangement None: FL adds it to the arrangement it shows and does
-not say which.
-
-Fields: track: int | None, start: float, length: float, pattern: int | None, channel: int | None, arrangement: int | None.
 
 ### `MixerEffect`
 

@@ -879,3 +879,15 @@ def test_undo_writes_back_the_tempo_and_levels_a_write_replaced():
 
     assert session.undo(to=mark) == 2
     assert values == {"tempo": 120000, "volume": 0.8, "pan": 0.1}
+
+
+def test_a_params_list_that_stopped_at_its_limit_says_how_many_exist():
+    """An arena run read a 40-entry list as a bug and spent three steps on it."""
+    session, _ = make_session(control=_param_control())
+
+    cut = repr(session.plugin_params(0, limit=2))
+    assert cut.endswith(
+        "Listed 2 of the plugin's 3 parameters (limit=2): pass query= to filter by name, or a larger limit= to list more."
+    )
+    assert "Listed" not in repr(session.plugin_params(0, limit=3))
+    assert "Listed" not in repr(session.plugin_params(0, query="lfo", limit=2))

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -230,6 +230,24 @@ class PluginParam(BaseModel):
     maximum: float | None = None
     step: float | None = Field(default=None, gt=0)
     unit: str | None = None
+
+
+class PluginParams(list[PluginParam]):
+    """A plugin's listed parameters; printed, a list that stopped at its limit says how many
+    the plugin has and how to see more."""
+
+    def __init__(self, found: Iterable[PluginParam], *, count: int, limit: int) -> None:
+        super().__init__(found)
+        self.count, self.limit = count, limit
+
+    def __repr__(self) -> str:
+        text = super().__repr__()
+        if len(self) < self.limit or self.count <= len(self):
+            return text
+        return (
+            f"{text}\nListed {len(self)} of the plugin's {self.count} parameters (limit={self.limit}): "
+            "pass query= to filter by name, or a larger limit= to list more."
+        )
 
 
 class PluginParamSpec(BaseModel):

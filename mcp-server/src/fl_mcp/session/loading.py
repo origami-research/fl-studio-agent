@@ -188,7 +188,8 @@ def _ready(session: FLSession, channel: int, role: Role) -> tuple[int, list[str 
             raise errors.invalid_argument(
                 "Channel.load",
                 f"channel {channel} ({name}) plays {instrument or 'no instrument'}, not samples; load a sample "
-                f"into a sampler channel, or change this channel's instrument with Channel.load",
+                f"into a sampler channel, change this channel's instrument with Channel.load, or play the audio "
+                f"file from the song with fl.playlist.place",
             )
         return None
     if role == "effect":

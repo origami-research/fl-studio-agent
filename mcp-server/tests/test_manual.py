@@ -99,7 +99,7 @@ def test_every_public_sdk_member_is_in_the_index_once():
     public = (
         _public(sdk.FL, "fl") | _public(sdk.Track, "Track") | _public(sdk.Pattern, "Pattern")
         | _public(sdk.Channel, "Channel") | _public(sdk.MixerTrack, "MixerTrack")
-        | _public(sdk.Effect, "Effect")
+        | _public(sdk.Effect, "Effect") | _public(sdk.Channels, "Channels") | _public(sdk.Playlist, "Playlist")
         | theory_functions | {"Note"}
     )
 

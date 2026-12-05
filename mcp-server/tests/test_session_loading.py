@@ -251,6 +251,7 @@ def test_a_sample_into_a_plugin_channel_is_refused_before_fl_is_asked(box):
         session.load_sound(4, KICK, "sample")
     assert raised.value.category == "invalid_argument"
     assert "plays FLEX, not samples" in raised.value.message
+    assert "fl.playlist.place" in raised.value.message
     assert not touched_fl(control, spool)
 
 

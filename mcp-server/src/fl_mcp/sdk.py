@@ -321,7 +321,8 @@ class Channels(list["Channel"]):
         """Add a channel playing an instrument preset: a Sound from ``fl.sounds()`` of kind
         "preset" under Generators, or its path ("Plugin presets/Generators/..."); returns the new
         Channel, named after the preset. Write its notes with fl.pattern(p).track(channel).write.
-        A sample, an effect preset or a VST preset is refused. FL starts the channel from an
+        A sample, an effect preset or a VST preset is refused: an audio file plays from the song
+        with fl.playlist.place. FL starts the channel from an
         audio clip, so a silent 10 ms clip stays in the playlist: it plays nothing (renders
         stay silent without notes) and fl.playlist does not list it; fl cannot remove it.
         """
@@ -788,8 +789,9 @@ class Channel(schemas.Channel):
         M4A or WebM). A Sound is taken as its kind; a path under "Plugin presets/" as a
         preset, any other as a sample, and a refusal says which it was taken as.
 
-        A sample goes into a sampler channel and FL renames the channel after the file; a
-        plugin channel is refused (give it an instrument preset instead). A note plays the
+        A sample goes into a sampler channel and FL renames the channel after the file. A
+        plugin channel is refused: an audio file can play from the song with fl.playlist.place
+        instead, and a channel for an instrument preset comes from fl.channels.add. A note plays the
         sample from its start, at its own pitch on C4 (MIDI 60) and resampled on other keys;
         some channels stop it when the note ends, so write the note as long as the sample.
         fl.guide("chops") makes one in Python.

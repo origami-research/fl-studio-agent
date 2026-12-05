@@ -6,7 +6,7 @@ description: Editing a sample in Python and playing it on a channel.
 A sampler plays whatever WAV you give it, so any sample edit is a few lines of numpy or librosa and a `fl.channel(c).load` of the file you wrote.
 `fl.separate` splits a recording, such as one the user attached, into vocals, drums, bass and the rest, one WAV each, to chop or load like any other.
 
-`help(fl.channel(0).load)` says how a sampler plays the file.
+`help(fl.channel(0).load)` says how a sampler plays the file; `fl.playlist.place` puts a WAV in the song as an audio clip, and `fl.channels.add` adds a channel for an instrument.
 
 - One beat is `60 / fl.tempo` seconds, so cuts on that grid line up with the song.
 - `librosa.effects.time_stretch` changes length without pitch and `librosa.effects.pitch_shift` pitch without length; `x[::-1]` reverses a slice.

@@ -27,6 +27,7 @@ from fl_mcp.schemas import (
     Note,
     PluginParam,
     PluginParamModel,
+    PluginParams,
     PluginParamSpec,
     RenderReceipt,
     RenderSpan,
@@ -781,14 +782,14 @@ def plugin_params(
     slot: int = GENERATOR_SLOT,
     query: str | None = None,
     limit: int = PLUGIN_PARAMS_DEFAULT_LIMIT,
-) -> list[PluginParam]:
+) -> PluginParams:
     """A plugin's parameters (name + normalized value): the channel's generator, or
     with ``slot`` the effect in that slot of mixer track ``channel``.
 
     ``query`` filters by case-insensitive substring; ``limit`` bounds the
     result because big synths are BIG (Sytrus: 597 params). FL reads them all in
     one round trip (``state.plugin_params``)."""
-    plugin_param_count(session, channel, slot)  # a sampler channel raises not_a_plugin here
+    count = plugin_param_count(session, channel, slot)  # a sampler channel raises not_a_plugin here
     model = _plugin_model(session, channel, slot)
     rows = _live_read(session, "state.plugin_params", [channel, slot, query, limit])
     try:
@@ -799,7 +800,7 @@ def plugin_params(
     for index, name, value, shown in found:
         spec = _spec(model, index, name)
         out.append(_param(index, name, value, spec, None if spec else shown))
-    return out
+    return PluginParams(out, count=count, limit=limit)
 
 
 def set_plugin_param(
