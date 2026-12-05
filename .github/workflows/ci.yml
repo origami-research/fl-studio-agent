@@ -144,6 +144,8 @@ jobs:
   # removes (the 0.1.19 publish did, 2026-11-26). This is the same check, from the same script, on
   # what main becomes after the merge, so such a change fails its pull request instead of the release.
   public-head:
+    # The private repository only: the check reads docs/oss/private/, which the mirror never has.
+    if: github.repository == 'origami-research/fl-studio-mcp'
     runs-on: ubuntu-latest
     # The check syncs the public tree; Python 3.12 has python-rtmidi wheels (see the quality job).
     env:
