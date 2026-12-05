@@ -41,7 +41,7 @@ except ImportError:
     arrangement = channels = device = general = midi = None
     mixer = patterns = playlist = plugins = transport = ui = None
 
-SCRIPT_VER = "0.2.10"
+SCRIPT_VER = "0.2.11"
 
 # ---------------------------------------------------------------------------
 # Wire codec (framing, chunking/reassembly) - flmcp_codec.py beside this file is the single
@@ -349,6 +349,32 @@ def _peaks(args, kwargs):
     return [[track, mixer.getTrackPeaks(track, PEAK_LR)] for track in args[0]]
 
 
+def _plugin_params(args, kwargs):
+    """`state.plugin_params` - a plugin's parameters in one round trip: [index, slot, query,
+    limit] -> [[param, name, value, shown], ...], the first ``limit`` whose name holds
+    ``query`` (case-insensitive; None takes every one). ``index`` is a channel with slot -1,
+    else a mixer track; ``shown`` is FL's text for the value, or None where the plugin gives
+    none. A request per name, value and text took about 20 s for 40 parameters (arena runs,
+    2026-12-04)."""
+    if kwargs or len(args) != 4:
+        raise ValueError("plugin_params requires [index, slot, query or None, limit]")
+    index, slot, query, limit = args
+    needle = query.lower() if query else None
+    rows = []
+    for param in range(plugins.getParamCount(index, slot, GLOBAL)):
+        if len(rows) >= limit:
+            break
+        name = plugins.getParamName(param, index, slot, GLOBAL)
+        if needle is not None and needle not in name.lower():
+            continue
+        try:
+            shown = plugins.getParamValueString(param, index, slot, GLOBAL) or None
+        except Exception:  # FL gives this text for some plugins only
+            shown = None
+        rows.append([param, name, plugins.getParamValue(param, index, slot, GLOBAL), shown])
+    return rows
+
+
 # ---------------------------------------------------------------------------
 # Recording jobs - the documented way FL writes automation and puts a pattern in the
 # playlist live (docs/research/arrangement-automation-live-2026-11-09.md). FL records a
@@ -646,6 +672,7 @@ COMPOSITE_OPS = {
     "state.undo_probe": lambda args, kwargs: _undo_probe(),
     "state.mixer": lambda args, kwargs: _mixer_tracks(),
     "state.peaks": _peaks,
+    "state.plugin_params": _plugin_params,
     "ctl.save": lambda args, kwargs: transport.globalTransport(
         midi.FPT_Save,
         1,  # [ASSUMED value - live-verify]

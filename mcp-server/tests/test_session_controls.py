@@ -538,6 +538,19 @@ def test_plugin_params_lists_and_filters():
     assert session.plugin_params(0, limit=2) == all_params[:2]
 
 
+def test_plugin_params_reads_every_parameter_in_one_round_trip():
+    """A params() listing costs one controller request, not three per parameter."""
+    control = _param_control()
+    session, _ = make_session(control=control)
+    before = len(control.calls)
+
+    session.plugin_params(0, query="master", limit=50)
+
+    sent = [op for op, _ in control.calls[before:]]
+    assert sent.count("state.plugin_params") == 1
+    assert not {"plugins.getParamName", "plugins.getParamValue"} & set(sent)
+
+
 def test_set_plugin_param_returns_quantized_readback():
     session, _ = make_session(control=_param_control())
 

@@ -680,9 +680,6 @@ class PatternInfo(BaseModel):
     name: str
     beats: float = Field(ge=0)
 
-    def __repr__(self) -> str:
-        return f"PatternInfo({self.number} {self.name!r}, {self.beats:g} beats)"
-
 
 class PlaylistClip(BaseModel):
     """One playlist clip: on ``track``, from ``start`` for ``length`` beats, playing

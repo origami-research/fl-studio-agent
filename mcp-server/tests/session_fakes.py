@@ -16,6 +16,7 @@ import tempfile
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 from fl_mcp import errors
@@ -136,6 +137,8 @@ class FakeControl:
         if op == "state.undo_probe" and op not in self.handlers:  # a history that never moves
             quiet = {"history_pos": 0, "history_count": 0, "history_last": 0, "history_hint": ""}
             return ControlResponse(id=len(self.calls), ok=True, ret=quiet)
+        if op == "state.plugin_params" and op not in self.handlers:
+            return self._plugin_params(args or [])
         if op not in self.handlers:
             return ControlResponse(id=len(self.calls), ok=False, err=f"no handler for {op}")
         ret = self.handlers[op](args or [])
@@ -143,6 +146,25 @@ class FakeControl:
         if isinstance(ret, ControlResponse):
             return ret
         return ControlResponse(id=len(self.calls), ok=True, ret=ret)
+
+    def _plugin_params(self, args: list[Any]) -> ControlResponse:
+        """The controller script's own ``state.plugin_params``, run over the per-op
+        ``plugins.*`` handlers a test scripts, as FL's plugins module would answer them."""
+        from fl_mcp.fl_scripts import device_FLMCP as flmcp
+
+        def fl_call(name: str) -> Callable[..., Any]:
+            def call(*given: Any) -> Any:  # inside the script: no round trip, so not in self.calls
+                return self.handlers[f"plugins.{name}"](list(given))
+
+            return call
+
+        names = ("getParamCount", "getParamName", "getParamValue", "getParamValueString")
+        real, flmcp.plugins = flmcp.plugins, SimpleNamespace(**{n: fl_call(n) for n in names})
+        try:
+            answer = flmcp._dispatch({"id": len(self.calls), "op": "state.plugin_params", "args": args})
+        finally:
+            flmcp.plugins = real
+        return ControlResponse(id=answer["id"], ok=answer["ok"], ret=answer.get("ret"), err=answer.get("err"))
 
 
 class FakePlatform:

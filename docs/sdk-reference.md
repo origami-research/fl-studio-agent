@@ -49,18 +49,18 @@ fl.playlist.place: track (None when FL did not report it), start and length in b
 and the pattern (or audio channel) each plays. fl.playlist.place(sound, bars) adds an
 audio file as a clip.
 
-### `fl.patterns: list[PatternInfo]`
+### `fl.patterns: list[Pattern]`
 
-FL's patterns now: number, name and length in beats. In a new project,
-pattern 1 already starts the song.
+FL's patterns now, each a Pattern: number, name and length in beats, and its
+methods. In a new project, pattern 1 already starts the song.
 
 ## Notes
 
-### `fl.pattern(pattern: int | str | PatternInfo = 1) -> Pattern`
+### `fl.pattern(pattern: int | str | Pattern = 1) -> Pattern`
 
-One of FL's patterns, by number, name or PatternInfo (from fl.new_pattern or
-fl.patterns); pattern 1 by default: its notes, name, clips, clearing and automation
-are its methods.
+One of FL's patterns, by number, exact name, a unique part of its name, or a
+Pattern; pattern 1 by default: its number, name and length in beats, and its notes,
+clips, clearing and automation as its methods.
 
 ### `pattern.track(channel: str | int) -> Track`
 
@@ -273,16 +273,16 @@ value, which may snap to the control's own steps.
 
 Set FL's tempo now; returns the tempo FL reports afterwards.
 
-### `fl.new_pattern(name: str, copy_of: int | str | PatternInfo | None = None) -> Pattern`
+### `fl.new_pattern(name: str, copy_of: int | str | Pattern | None = None) -> Pattern`
 
 Make a new pattern named ``name``: FL's next empty one, or a copy of the pattern
-``copy_of`` (number, name or PatternInfo) with its notes. Returns it as a Pattern:
-write notes with .track(channel), put it in the song with .place(bars), record
-automation into it with .automate(...); fl.patterns lists its name and length.
+``copy_of`` (as for fl.pattern) with its notes. Returns it as a Pattern: write notes
+with .track(channel), put it in the song with .place(bars), record automation into
+it with .automate(...).
 
-### `pattern.rename(name: str) -> PatternInfo`
+### `pattern.rename(name: str) -> Pattern`
 
-Rename this pattern; returns the name FL now shows.
+Rename this pattern; returns it with the name FL now shows.
 
 ### `pattern.clear() -> list[WriteResult]`
 
@@ -294,7 +294,7 @@ WriteResult per track cleared.
 
 ### `pattern.place(bars: int | Sequence[int]) -> list[PlacedClip]`
 
-Put a pattern (number, name or PatternInfo) in the song at each of ``bars``: FL adds a clip
+Put this pattern in the song at each of ``bars``: FL adds a clip
 of it there, on a playlist track it picks, and the song plays it from that bar.
 Give every bar a pattern plays at in one call: FL adds a pattern's clip only
 before its first clip, so a later bar for a pattern already in the song is
@@ -446,15 +446,13 @@ set_levels returns its real values.
 
 The playlist's clips (see fl.playlist), and the way to add audio to it.
 
-### `PatternInfo`
-
-One of FL's patterns: its number, name and length in beats.
-
-Fields: number: int, name: str, beats: float.
-
 ### `Pattern`
 
-One of FL's patterns: fl.pattern(number_or_name).
+One of FL's patterns: fl.pattern(...), fl.new_pattern(...), or an item of fl.patterns.
+Its number, name and beats are as FL reported them when you got it; its methods change
+FL and return what FL now has.
+
+Fields: number: int, name: str, beats: float.
 
 ### `Track`
 
@@ -624,6 +622,12 @@ Fields: track: int | None, start: float, length: float, pattern: int | None, cha
 An effect in one slot of a mixer track, as FL reports it (slots 0..9).
 
 Fields: mixer_track: int, slot: int, plugin: str.
+
+### `PatternInfo`
+
+One of FL's patterns: its number, name and length in beats.
+
+Fields: number: int, name: str, beats: float.
 
 ### `AutomationPoint`
 

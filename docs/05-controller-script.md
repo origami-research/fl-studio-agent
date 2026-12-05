@@ -120,9 +120,11 @@ composites executed script-side:
 - `state.peaks([track, ...])` → `[[track, peak], ...]`: every requested mixer track's
   current meter peak (`mixer.getTrackPeaks`, louder of left and right, 1.0 = 0 dBFS) in
   one round trip; each `fl.meters` sweep is one call (issue #317).
-- `state.plugin_params(chan_or_track)` → `[{idx, name, value}]` - built from
-  `plugins.getParamCount/getParamName/getParamValue`. Potentially thousands of params
-  (VSTs) - paginated by the op's args and chunked in the response.
+- `state.plugin_params([index, slot, query or None, limit])` → `[[param, name, value,
+  shown], ...]`: a plugin's parameters, filtered by a case-insensitive part of the name
+  and capped at `limit`, read with `plugins.getParamCount/getParamName/getParamValue/
+  getParamValueString` in one round trip (`shown` is None where FL gives no display
+  text); `params()` and `effect.params()` are one call each.
 
 ## Control-plane capability inventory (v1)
 

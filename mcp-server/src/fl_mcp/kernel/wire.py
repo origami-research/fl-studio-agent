@@ -38,7 +38,7 @@ SessionMethod = Literal[
     "mixer_track_count",
     "mixer_tracks",
     "new_pattern",
-    "pattern_number",
+    "pattern",
     "patterns",
     "place",
     "place_audio",

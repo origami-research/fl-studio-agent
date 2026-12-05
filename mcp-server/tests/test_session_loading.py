@@ -160,6 +160,9 @@ class FakeFL:
             "mixer.isTrackPluginValid": lambda args: int(self.slots[args[0]][args[1]] is not None),
             "state.snapshot": lambda args: snapshot_answer([c["name"] for c in self.channels]),
             "channels.setChannelName": lambda args: self.channels[args[0]].update(name=args[1]),
+            "patterns.patternMax": lambda args: 1,
+            "patterns.getPatternName": lambda args: "Pattern 1",
+            "patterns.getPatternLength": lambda args: 64,
         }
 
 

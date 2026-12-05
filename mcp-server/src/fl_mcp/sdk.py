@@ -121,7 +121,7 @@ class _SendArgs(BaseModel):
     on: Annotated[bool, Field(strict=True)] = True
 
 
-# A pattern by number or name; a PatternInfo from fl.new_pattern or fl.patterns stands for its number.
+# A pattern by number or name; a Pattern (or an AutomationTake's pattern) stands for its number.
 SdkPatternRef = Annotated[
     SdkPattern | Annotated[str, Field(strict=True, min_length=1)],
     BeforeValidator(lambda value: value.number if isinstance(value, PatternInfo) else value),
@@ -433,10 +433,10 @@ class FL:
         return Playlist(self)
 
     @property
-    def patterns(self) -> list[PatternInfo]:
-        """FL's patterns now: number, name and length in beats. In a new project,
-        pattern 1 already starts the song."""
-        return self._session.patterns()
+    def patterns(self) -> list[Pattern]:
+        """FL's patterns now, each a Pattern: number, name and length in beats, and its
+        methods. In a new project, pattern 1 already starts the song."""
+        return [Pattern._bound(self, p) for p in self._session.patterns()]
 
     def scene(
         self, detail: Literal["summary", "notes"] = "summary", channel: str | int | None = None, pattern: int | None = None
@@ -487,30 +487,30 @@ class FL:
             raise ChannelNotFound(f"{args.name_or_index!r} is ambiguous. Channels: {listing}")
         raise ChannelNotFound(f"No channel matching {args.name_or_index!r}. Channels: {listing}")
 
-    def pattern(self, pattern: int | str | PatternInfo = 1) -> Pattern:
-        """One of FL's patterns, by number, name or PatternInfo (from fl.new_pattern or
-        fl.patterns); pattern 1 by default: its notes, name, clips, clearing and automation
-        are its methods."""
+    def pattern(self, pattern: int | str | Pattern = 1) -> Pattern:
+        """One of FL's patterns, by number, exact name, a unique part of its name, or a
+        Pattern; pattern 1 by default: its number, name and length in beats, and its notes,
+        clips, clearing and automation as its methods."""
         try:
             args = _PatternArgs(pattern=pattern)
         except ValidationError as exc:
             raise errors.invalid_argument("fl.pattern", str(exc)) from None
-        return Pattern(self, args.pattern)
+        return Pattern._bound(self, self._session.pattern(args.pattern))
 
     def set_tempo(self, bpm: float) -> float:
         """Set FL's tempo now; returns the tempo FL reports afterwards."""
         return self._session.set_tempo(bpm)
 
-    def new_pattern(self, name: str, copy_of: int | str | PatternInfo | None = None) -> Pattern:
+    def new_pattern(self, name: str, copy_of: int | str | Pattern | None = None) -> Pattern:
         """Make a new pattern named ``name``: FL's next empty one, or a copy of the pattern
-        ``copy_of`` (number, name or PatternInfo) with its notes. Returns it as a Pattern:
-        write notes with .track(channel), put it in the song with .place(bars), record
-        automation into it with .automate(...); fl.patterns lists its name and length."""
+        ``copy_of`` (as for fl.pattern) with its notes. Returns it as a Pattern: write notes
+        with .track(channel), put it in the song with .place(bars), record automation into
+        it with .automate(...)."""
         try:
             args = _NewPatternArgs(name=name, copy_of=copy_of)
         except ValidationError as exc:
             raise errors.invalid_argument("fl.new_pattern", str(exc)) from None
-        return Pattern(self, self._session.new_pattern(args.name, args.copy_of).number)
+        return Pattern._bound(self, self._session.new_pattern(args.name, args.copy_of))
 
     def sounds(
         self,
@@ -964,21 +964,25 @@ class MixerTrack(schemas.MixerTrack):
         return Effect._bound(self._fl, self._fl._session.effect(self.index, args.slot))
 
 
-class Pattern:
-    """One of FL's patterns: fl.pattern(number_or_name)."""
+class Pattern(PatternInfo):
+    """One of FL's patterns: fl.pattern(...), fl.new_pattern(...), or an item of fl.patterns.
+    Its number, name and beats are as FL reported them when you got it; its methods change
+    FL and return what FL now has."""
 
-    def __init__(self, fl: FL, pattern: int | str) -> None:
-        self._fl = fl
-        self._pattern = pattern
+    _fl: FL = PrivateAttr()
+
+    @classmethod
+    def _bound(cls, fl: FL, info: PatternInfo) -> Pattern:
+        bound = cls(**dict(info))
+        bound._fl = fl
+        return bound
 
     def __repr__(self) -> str:
-        return f"Pattern({self._pattern!r})"
+        return f"Pattern({self.number} {self.name!r}, {self.beats:g} beats)"
 
     def track(self, channel: str | int) -> Track:
         """A channel's piano roll in this pattern: the channel as for fl.channel."""
-        pattern = self._pattern
-        number = pattern if isinstance(pattern, int) else self._fl._session.pattern_number(pattern)
-        return Track(self._fl, self._fl.channel(channel).index, number)
+        return Track(self._fl, self._fl.channel(channel).index, self.number)
 
     def clear(self) -> list[WriteResult]:
         """Clear the notes of every track in this pattern, as write([], mode="replace") does for one, so
@@ -986,18 +990,18 @@ class Pattern:
         Automation that Pattern.automate recorded in the pattern stays too; to cancel it, automate
         the same pattern and span again with the control's original value. Returns one
         WriteResult per track cleared."""
-        return self._fl._session.clear_pattern(self._pattern)
+        return self._fl._session.clear_pattern(self.number)
 
-    def rename(self, name: str) -> PatternInfo:
-        """Rename this pattern; returns the name FL now shows."""
+    def rename(self, name: str) -> Pattern:
+        """Rename this pattern; returns it with the name FL now shows."""
         try:
-            args = _RenamePatternArgs(pattern=self._pattern, name=name)
+            args = _RenamePatternArgs(pattern=self.number, name=name)
         except ValidationError as exc:
             raise errors.invalid_argument("Pattern.rename", str(exc)) from None
-        return self._fl._session.rename_pattern(args.pattern, args.name)
+        return Pattern._bound(self._fl, self._fl._session.rename_pattern(args.pattern, args.name))
 
     def place(self, bars: int | Sequence[int]) -> list[PlacedClip]:
-        """Put a pattern (number, name or PatternInfo) in the song at each of ``bars``: FL adds a clip
+        """Put this pattern in the song at each of ``bars``: FL adds a clip
         of it there, on a playlist track it picks, and the song plays it from that bar.
         Give every bar a pattern plays at in one call: FL adds a pattern's clip only
         before its first clip, so a later bar for a pattern already in the song is
@@ -1007,7 +1011,7 @@ class Pattern:
         FL newly reports playing at that bar; track None means FL reported none, so that
         clip is not confirmed (FL reports only some clips of notes)."""
         try:
-            args = _PlaceArgs(pattern=self._pattern, bars=bars if isinstance(bars, int) else list(bars))
+            args = _PlaceArgs(pattern=self.number, bars=bars if isinstance(bars, int) else list(bars))
         except ValidationError as exc:
             raise errors.invalid_argument("Pattern.place", str(exc)) from None
         bars_list = [args.bars] if isinstance(args.bars, int) else args.bars
@@ -1050,9 +1054,10 @@ class Pattern:
         except ValidationError as exc:
             raise errors.invalid_argument("Pattern.automate", str(exc)) from None
         index = None if channel is None else self._fl.channel(channel).index
-        return self._fl._session.automate(
-            args.points, args.bar, self._pattern, args.param, index, args.mixer_track, args.slot
+        take = self._fl._session.automate(
+            args.points, args.bar, self.number, args.param, index, args.mixer_track, args.slot
         )
+        return take.model_copy(update={"pattern": Pattern._bound(self._fl, take.pattern)})
 
 
 class Track:

@@ -547,9 +547,9 @@ class FLSession:
             source = None if copy_of is None else arrangement.resolve_pattern(self, "fl.new_pattern", copy_of)
             return arrangement.new_pattern(self, name, source)
 
-    def pattern_number(self, pattern: str) -> int:
-        """The number of the pattern named ``pattern`` (exact name or a unique part), as FL names it now."""
-        return arrangement.resolve_pattern(self, "fl.pattern", pattern)
+    def pattern(self, pattern: int | str) -> PatternInfo:
+        """One pattern by number, exact name or a unique part of its name, read live."""
+        return arrangement.pattern_info(self, arrangement.resolve_pattern(self, "fl.pattern", pattern))
 
     def clear_pattern(self, pattern: int | str) -> list[WriteResult]:
         """Clear the notes of every track that has notes in ``pattern``, one track at a time.

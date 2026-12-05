@@ -34,7 +34,6 @@ from fl_mcp.schemas import (
     MixerSend,
     MixerTrack,
     Note,
-    PatternInfo,
     Target,
     WriteResult,
 )
@@ -205,6 +204,26 @@ def test_pattern_clear_clears_every_track_that_has_notes_there(tmp_path):
 
     assert [(r.track, r.pattern, r.total) for r in results] == [("Kick", 2, 0), ("Bass", 2, 0)]
     assert fl.pattern(2).track("Kick").notes() == [] and fl.pattern().track("Lead").notes() != []
+
+
+def test_every_pattern_fl_hands_out_is_one_pattern_with_its_data_and_its_methods(tmp_path):
+    """Arena runs, 2026-12-04: one model read .name off fl.pattern(n) and another called
+    .place on an item of fl.patterns; those were two types, each lacking what the model
+    asked of it. fl.pattern, fl.patterns, fl.new_pattern, Pattern.rename and the pattern
+    of an automation take are all one Pattern."""
+    fl = connect(StudioFake(store=Store("one-pattern", root=tmp_path / "store"), library=tmp_path / "library"))
+    made = fl.new_pattern("Drop")
+    found = fl.pattern("Drop")
+    renamed = found.rename("Drop A")
+    take = fl.new_pattern("Sweep").automate([{"position": 0, "value": 0.2}, {"position": 4, "value": 0.8}], bar=9)
+
+    handed_out = [made, *fl.patterns, found, renamed, take.pattern]
+    assert all(isinstance(p, sdk.Pattern) for p in handed_out)
+    assert (found.number, found.name, found.beats) == (2, "Drop", 0.0)
+    assert repr(renamed) == "Pattern(2 'Drop A', 0 beats)"
+    assert [c.bar for c in fl.patterns[1].place([5])] == [5]
+    fl.patterns[1].track("Kick").write(make_notes("C4"))
+    assert fl.pattern("Drop A").track("Kick").notes() != []
 
 
 def test_pattern_validates_its_argument(fl):
@@ -406,7 +425,6 @@ def test_the_channels_and_the_mixer_print_a_line_each_and_keep_their_data(fl, fa
     )
     assert mixer[0].volume == 0.7999999998137355 and isinstance(mixer[0].effects[0], sdk.Effect)
     assert [s.target for s in mixer[14].sends] == [113, 120, 114, 2], "a send that is off stays in the data"
-    assert repr(PatternInfo(number=2, name="Drop", beats=32.0)) == "PatternInfo(2 'Drop', 32 beats)"
 
 
 @pytest.mark.parametrize("kwargs", [{"bars": True}, {"bars": 2.5}, {"start_bar": "3"}, {"start_bar": 0}, {"stems": "tracks"}])

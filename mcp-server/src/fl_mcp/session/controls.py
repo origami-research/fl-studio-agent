@@ -786,20 +786,19 @@ def plugin_params(
     with ``slot`` the effect in that slot of mixer track ``channel``.
 
     ``query`` filters by case-insensitive substring; ``limit`` bounds the
-    result because big synths are BIG (Sytrus: 597 params) and every name
-    is a wire round trip."""
-    count = plugin_param_count(session, channel, slot)
+    result because big synths are BIG (Sytrus: 597 params). FL reads them all in
+    one round trip (``state.plugin_params``)."""
+    plugin_param_count(session, channel, slot)  # a sampler channel raises not_a_plugin here
     model = _plugin_model(session, channel, slot)
+    rows = _live_read(session, "state.plugin_params", [channel, slot, query, limit])
+    try:
+        found = [(int(index), str(name), float(value), shown) for index, name, value, shown in rows]
+    except (TypeError, ValueError) as exc:
+        raise errors.fl_api_error("state.plugin_params", f"malformed answer ({exc!r})") from exc
     out: list[PluginParam] = []
-    for index in range(count):
-        if len(out) >= limit:
-            break
-        name = str(_live_read(session, "plugins.getParamName", [index, channel, slot]))
-        if query is not None and query.lower() not in name.lower():
-            continue
-        value = float(_live_read(session, "plugins.getParamValue", [index, channel, slot]))
+    for index, name, value, shown in found:
         spec = _spec(model, index, name)
-        out.append(_param(index, name, value, spec, None if spec else _shown(session, index, channel, slot)))
+        out.append(_param(index, name, value, spec, None if spec else shown))
     return out
 
 

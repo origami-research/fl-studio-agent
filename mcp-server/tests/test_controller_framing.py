@@ -597,6 +597,39 @@ def test_peaks_reads_every_requested_track_in_one_round_trip(monkeypatch):
     assert refused["ok"] is False and "track indices" in refused["err"]
 
 
+def test_plugin_params_reads_a_plugins_parameters_in_one_round_trip(monkeypatch):
+    """params(): one request answers every parameter's name, value and display text."""
+    names = ["Cutoff", "Resonance", "Cutoff env"]
+
+    def shown(param, index, slot, flag):
+        if param == 2:
+            raise TypeError("this plugin gives no display text")
+        return f"{param * 10}%"
+
+    monkeypatch.setattr(
+        flmcp,
+        "plugins",
+        SimpleNamespace(
+            getParamCount=lambda index, slot, flag: len(names),
+            getParamName=lambda param, index, slot, flag: names[param],
+            getParamValue=lambda param, index, slot, flag: param / 4,
+            getParamValueString=shown,
+        ),
+    )
+
+    def ask(args):
+        return flmcp._dispatch({"id": 21, "op": "state.plugin_params", "args": args})
+
+    assert ask([3, -1, None, 500])["ret"] == [
+        [0, "Cutoff", 0.0, "0%"],
+        [1, "Resonance", 0.25, "10%"],
+        [2, "Cutoff env", 0.5, None],
+    ]
+    assert [row[0] for row in ask([3, -1, "CUTOFF", 500])["ret"]] == [0, 2]
+    assert [row[0] for row in ask([3, -1, None, 1])["ret"]] == [0]
+    assert ask([3, -1])["ok"] is False
+
+
 def test_ctl_hello_answers_the_same_fields_the_wire_pushes(monkeypatch):
     monkeypatch.setattr(flmcp, "ui", SimpleNamespace(getVersion=lambda: "26.1.5"))
     monkeypatch.setattr(flmcp, "general", SimpleNamespace(getRecPPQ=lambda: 96))

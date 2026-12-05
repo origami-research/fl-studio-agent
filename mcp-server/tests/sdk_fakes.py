@@ -32,6 +32,7 @@ from fl_mcp.schemas import (
     MixerTrack,
     Note,
     NoteWriteMode,
+    PatternInfo,
     PluginParam,
     RenderReceipt,
     SessionState,
@@ -89,6 +90,18 @@ class FakeSession(FLSession):
         self.renders: list[dict] = []
         # One effect on the mixer: a limiter in slot 0 of track 17.
         self._effects: dict[int, list[MixerEffect]] = {17: [MixerEffect(mixer_track=17, slot=0, plugin="Fruity Limiter")]}
+        self._patterns = [PatternInfo(number=1, name="Pattern 1", beats=16.0)]
+
+    def _pattern(self, ref):
+        found = next((p for p in self._patterns if ref in (p.number, p.name)), None)
+        if found is None:
+            from fl_mcp import errors
+
+            raise errors.invalid_argument("fl.pattern", f"no pattern {ref!r}")
+        return found
+
+    def pattern(self, pattern):
+        return self._pattern(pattern)
 
     def mixer_tracks(self) -> list[MixerTrack]:
         return [MixerTrack(index=i, name=f"Insert {i}", effects=list(fx)) for i, fx in sorted(self._effects.items())]
@@ -317,7 +330,7 @@ class StudioFake(FakeSession):
     each channel (``about``) are the real reads of it."""
 
     def __init__(self, *, store: Store, library: Path) -> None:
-        from fl_mcp.schemas import PatternInfo, PlaylistClip
+        from fl_mcp.schemas import PlaylistClip
         from fl_mcp.template import template_path
 
         channels = [Channel(index=i, name=name, mixer_track=track) for i, (name, track) in enumerate(STUDIO_CHANNELS)]
@@ -340,7 +353,6 @@ class StudioFake(FakeSession):
             for src, targets in STUDIO_ROUTES.items()
             for dst in targets
         }
-        self._patterns = [PatternInfo(number=1, name="Pattern 1", beats=16.0)]
         self._clips = [PlaylistClip(track=1, start=0.0, length=16.0, pattern=1)]
         self._written: dict[tuple[int, int], Target] = {}  # Target is not hashable
 
@@ -403,14 +415,6 @@ class StudioFake(FakeSession):
             self._patterns[self._patterns.index(found)] = found.model_copy(update={"beats": 4.0 * bars})
 
     # -- song
-    def _pattern(self, ref):
-        found = next((p for p in self._patterns if ref in (p.number, p.name)), None)
-        if found is None:
-            from fl_mcp import errors
-
-            raise errors.invalid_argument("Pattern.place", f"no pattern {ref!r}")
-        return found
-
     def new_pattern(self, name, copy_of=None):
         from fl_mcp.schemas import PatternInfo
 
