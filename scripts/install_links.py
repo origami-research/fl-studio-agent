@@ -39,7 +39,7 @@ WEBSITE_URL = "https://musicarena.io/mcp"
 # The listing on Glama; awesome-mcp-servers lists only servers whose README links their Glama page.
 GLAMA_URL = "https://glama.ai/mcp/servers/origami-research/fl-studio-agent"
 TITLE = "FL Studio Agent"
-DESCRIPTION = "FL Studio MCP server: Claude, Cursor or VS Code makes music in your own copy of FL Studio."
+DESCRIPTION = "FL Studio MCP server: Claude, Codex, Cursor or VS Code makes music in your own FL Studio."
 # The MCP Registry rejects a description over 100 characters (HTTP 422 "expected length <= 100");
 # v0.1.7's 113-character description failed its registry publish after PyPI and the tag were out.
 REGISTRY_DESCRIPTION_MAX = 100
@@ -87,6 +87,11 @@ def vscode_cli() -> str:
 
 def mcp_servers_json() -> str:
     return json.dumps({"mcpServers": {SERVER_KEY: server_config()}}, indent=2)
+
+
+def codex_toml() -> str:
+    args = ", ".join(json.dumps(arg) for arg in LAUNCH[1:])
+    return f"[mcp_servers.{SERVER_KEY}]\ncommand = {json.dumps(LAUNCH[0])}\nargs = [{args}]"
 
 
 def server_json(ver: str) -> dict:
@@ -186,6 +191,7 @@ def bundle_pyproject(ver: str) -> str:
 def install_section() -> str:
     """The install section both READMEs carry. Links are absolute so the PyPI copy works."""
     claude_code = f"claude mcp add --scope user {SERVER_KEY} -- {' '.join(LAUNCH)}"
+    codex_cli = f"codex mcp add {SERVER_KEY} -- {' '.join(LAUNCH)}"
     return f"""{START}
 [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)]({cursor_link()})
 [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=flat-square&logo=visualstudiocode&logoColor=white)]({vscode_link()})
@@ -200,6 +206,12 @@ def install_section() -> str:
 {claude_code}
 ```
 
+**Codex:**
+
+```bash
+{codex_cli}
+```
+
 ## Quick start
 
 You need FL Studio 2026 on macOS or Windows (start FL Studio once first if you never have, so its Settings folder exists, then close it).
@@ -210,7 +222,7 @@ You need FL Studio 2026 on macOS or Windows (start FL Studio once first if you n
 {MACOS_INSTALL_COMMAND}
 ```
 
-It installs [uv](https://docs.astral.sh/uv/getting-started/installation/) if needed and runs `fl-mcp-install`, which sets up the FL controller and piano-roll scripts, assigns the MIDI ports, creates `FLMCP Agent.flp` (your other projects are never touched), downloads the checksum-verified [Bridge plugin]({REPO_URL}/blob/main/SETUP.md#the-bridge-plugin), CC0 sample packs, and CLAP + Spleeter models, and automatically configures **Claude Desktop** and **Cursor** (with the full `uvx` path, so GUI apps never fail with `spawn uvx ENOENT`) when installed. Safe to rerun to update.
+It installs [uv](https://docs.astral.sh/uv/getting-started/installation/) if needed and runs `fl-mcp-install`, which sets up the FL controller and piano-roll scripts, assigns the MIDI ports, creates `FLMCP Agent.flp` (your other projects are never touched), downloads the checksum-verified [Bridge plugin]({REPO_URL}/blob/main/SETUP.md#the-bridge-plugin), CC0 sample packs, and CLAP + Spleeter models, and automatically configures detected MCP clients (**Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **Cursor**, **VS Code**, and **Windsurf**, with the full `uvx` path so GUI apps never fail with `spawn uvx ENOENT`). Safe to rerun to update.
 
 ### Windows
 
@@ -222,22 +234,52 @@ It installs [uv](https://docs.astral.sh/uv/getting-started/installation/) if nee
    {SETUP_COMMAND}
    ```
 
-   (If `uv` was just installed, open a new Administrator PowerShell before the second line so `uvx` is on `PATH`.) `fl-mcp-install` installs the scripts, MIDI assignment, `FLMCP Agent.flp`, Bridge plugin, sound packs and models, and registers `fl-studio` in Claude Desktop and Cursor when installed.
+   (If `uv` was just installed, open a new Administrator PowerShell before the second line so `uvx` is on `PATH`.) `fl-mcp-install` installs the scripts, MIDI assignment, `FLMCP Agent.flp`, Bridge plugin, sound packs and models, and registers `fl-studio` in detected MCP clients (Claude Desktop, Claude Code, Codex, Antigravity, Cursor, VS Code, and Windsurf).
 
 ### Start producing
 
 1. **Open `FLMCP Agent.flp` in FL Studio**: File > Open in `Documents/Image-Line/FL Studio/Projects` (macOS: `open "$HOME/Documents/Image-Line/FL Studio/Projects/FLMCP Agent.flp"`).
    It carries the Bridge on its Master insert; in any other song there is no Bridge running, so notes and `render` are refused.
-2. **Start (or restart) Claude Desktop or Cursor** — already configured by `fl-mcp-install` (`--no-clients` skips that step) — or add another client below, and ask for "a 4-bar chord loop in A minor".
+2. **Start (or restart) your MCP client** — Claude Desktop, Claude Code, Codex, Antigravity, Cursor, VS Code, and Windsurf are configured automatically by `fl-mcp-install` (`--no-clients` skips that step) — or configure a client manually below, and ask for "a 4-bar chord loop in A minor".
 
 <details>
 <summary><b>Claude Code</b></summary>
+
+`fl-mcp-install` automatically adds `fl-studio` to `~/.claude.json` when Claude Code is installed — or run:
 
 ```bash
 {claude_code}
 ```
 
 Check it with `claude mcp list`.
+</details>
+
+<details>
+<summary><b>Codex</b></summary>
+
+`fl-mcp-install` automatically adds `[mcp_servers.fl-studio]` to `~/.codex/config.toml` when Codex is installed — or run:
+
+```bash
+{codex_cli}
+```
+
+Or add manually to `~/.codex/config.toml`:
+
+```toml
+{codex_toml()}
+```
+
+Check it with `codex mcp list`.
+</details>
+
+<details>
+<summary><b>Antigravity</b></summary>
+
+`fl-mcp-install` automatically adds `fl-studio` to `~/.gemini/config/mcp_config.json` when `~/.gemini` exists — or add manually to `~/.gemini/config/mcp_config.json`:
+
+```json
+{mcp_servers_json()}
+```
 </details>
 
 <details>
@@ -265,7 +307,7 @@ Alternatively, download [{BUNDLE_ASSET}]({BUNDLE_URL}) and open it (you still ru
 <details>
 <summary><b>VS Code</b></summary>
 
-Use the **Install in VS Code** button above, or run (macOS/Linux shell quoting):
+`fl-mcp-install` automatically adds `fl-studio` under `"servers"` in VS Code's user `mcp.json` when VS Code is installed — or use the **Install in VS Code** button above, or run (macOS/Linux shell quoting):
 
 ```bash
 {vscode_cli()}
@@ -275,7 +317,7 @@ Use the **Install in VS Code** button above, or run (macOS/Linux shell quoting):
 <details>
 <summary><b>Windsurf and other clients</b></summary>
 
-Add the standard entry to the client's MCP config (Windsurf: `mcp_config.json`, see [its MCP docs](https://docs.windsurf.com/windsurf/cascade/mcp)):
+`fl-mcp-install` automatically adds `fl-studio` to `~/.codeium/windsurf/mcp_config.json` when Windsurf is installed — or add the standard entry to `~/.codeium/windsurf/mcp_config.json` (or another client's MCP config; see [Windsurf's MCP docs](https://docs.windsurf.com/windsurf/cascade/mcp)):
 
 ```json
 {mcp_servers_json()}

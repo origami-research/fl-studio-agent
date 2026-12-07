@@ -24,10 +24,10 @@ for a stale controller. Done with FL closed:
      checkpoint as ONNX, CC0; numbers per FL stock sound, none of FL's audio) and the
      stem model fl.separate splits with (Deezer's Spleeter 4stems as ONNX, MIT), each
      file pinned by SHA-256 (fl/sound_search.py)
-  9. desktop MCP clients (Claude Desktop and Cursor, only when their config
-     folders already exist on this machine; ``--no-clients`` skips this step) ->
-     registers ``fl-studio`` with the resolved ``uvx`` path so GUI clients do
-     not need the user's shell PATH
+  9. MCP clients (Claude Desktop, Claude Code, Codex, Antigravity, Cursor,
+     VS Code, and Windsurf, only when already present on this machine;
+     ``--no-clients`` skips this step) -> registers ``fl-studio`` with the
+     resolved ``uvx`` path so GUI clients do not need the user's shell PATH
 
 FL only loads these from fixed locations under the user's Image-Line data
 folder (and the Bridge from inside FL's own install), so they are copied there
@@ -47,10 +47,12 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import Mapping
+from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from fl_mcp.controller_version import controller_script_bytes
 
@@ -77,74 +79,247 @@ MCP_SERVER_KEY = "fl-studio"
 MCP_SERVER_ARGS = ["--python", "3.12", "fl-studio-agent"]
 
 
-def mcp_client_configs(home: Path | None = None, *, env: Mapping[str, str] | None = None) -> list[tuple[str, Path]]:
-    """Desktop MCP client config files, checked only when their parent folder exists."""
+@dataclass(frozen=True)
+class McpClientSpec:
+    label: str
+    path: Path
+    detect_dir: Path
+    also_if_file: bool = False
+    fmt: Literal["json", "toml"] = "json"
+    root_key: str = "mcpServers"
+    with_stdio_type: bool = False
+
+    def is_present(self) -> bool:
+        return self.detect_dir.is_dir() or (self.also_if_file and self.path.is_file())
+
+    def server_entry(self, uvx_cmd: str) -> dict[str, object]:
+        base: dict[str, object] = {"command": uvx_cmd, "args": list(MCP_SERVER_ARGS)}
+        return {"type": "stdio", **base} if self.with_stdio_type else base
+
+
+def mcp_client_configs(home: Path | None = None, *, env: Mapping[str, str] | None = None) -> list[McpClientSpec]:
+    """MCP client config files, touched only when the client is already present on disk."""
     base = Path.home() if home is None else home
     environ = os.environ if env is None else env
-    configs: list[tuple[str, Path]] = []
+    app_support: Path | None = None
     if sys.platform == "darwin":
-        configs.append(("Claude Desktop", base / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"))
+        app_support = base / "Library" / "Application Support"
     elif sys.platform == "win32":
         appdata = environ.get("APPDATA")
-        roaming = Path(appdata) if appdata else base / "AppData" / "Roaming"
-        configs.append(("Claude Desktop", roaming / "Claude" / "claude_desktop_config.json"))
-    configs.append(("Cursor", base / ".cursor" / "mcp.json"))
+        app_support = Path(appdata) if appdata else base / "AppData" / "Roaming"
+
+    configs: list[McpClientSpec] = []
+    if app_support is not None:
+        claude_dir = app_support / "Claude"
+        configs.append(McpClientSpec("Claude Desktop", claude_dir / "claude_desktop_config.json", claude_dir))
+    configs.extend((
+        McpClientSpec(
+            "Claude Code",
+            base / ".claude.json",
+            base / ".claude",
+            also_if_file=True,
+            with_stdio_type=True,
+        ),
+        McpClientSpec(
+            "Codex",
+            base / ".codex" / "config.toml",
+            base / ".codex",
+            fmt="toml",
+            root_key="mcp_servers",
+        ),
+        McpClientSpec(
+            "Antigravity",
+            base / ".gemini" / "config" / "mcp_config.json",
+            base / ".gemini",
+        ),
+        McpClientSpec("Cursor", base / ".cursor" / "mcp.json", base / ".cursor"),
+    ))
+    if app_support is not None:
+        vscode_dir = app_support / "Code" / "User"
+        configs.append(
+            McpClientSpec("VS Code", vscode_dir / "mcp.json", vscode_dir, root_key="servers", with_stdio_type=True)
+        )
+    windsurf_dir = base / ".codeium" / "windsurf"
+    configs.append(McpClientSpec("Windsurf", windsurf_dir / "mcp_config.json", windsurf_dir))
     return configs
 
 
-def install_mcp_clients() -> InstallStep:
-    """Register ``fl-studio`` in Claude Desktop and Cursor when their folders exist.
-
-    Uses the full path ``shutil.which("uvx")`` resolves so macOS GUI apps (which do
-    not inherit shell PATH) never fail with ``spawn uvx ENOENT``. Preserves all other
-    keys and servers, writes a ``.bak`` before changing an existing file, and returns
-    WARN without touching a file whose JSON is unreadable.
-    """
-    present = [(label, path) for label, path in mcp_client_configs() if path.parent.is_dir()]
-    if not present:
-        return InstallStep(status="OK", detail="no desktop MCP client folders found (skipped)")
-    uvx_cmd = shutil.which("uvx") or "uvx"
-    entry = {"command": uvx_cmd, "args": list(MCP_SERVER_ARGS)}
-    notes: list[str] = []
-    warnings: list[str] = []
-    for label, path in present:
-        existed = path.is_file()
-        if existed:
-            try:
-                raw = path.read_text(encoding="utf-8")
-            except OSError as exc:
-                warnings.append(f"{label} ({path}): could not read ({exc}); left untouched")
+def _toml_scan_lines(lines: list[str]) -> tuple[list[tuple[int, str]], list[bool]]:
+    """Return ([(line_index, stripped_header), ...], multiline_continuation_per_line) for valid TOML."""
+    headers: list[tuple[int, str]] = []
+    multiline_cont: list[bool] = []
+    in_multiline: str | None = None
+    bracket_depth = 0
+    for idx, line in enumerate(lines):
+        started_in_multiline = in_multiline is not None
+        multiline_cont.append(started_in_multiline)
+        if not started_in_multiline and bracket_depth == 0:
+            stripped = line.lstrip(" \t")
+            if stripped.startswith("["):
+                headers.append((idx, stripped))
                 continue
+        i = 0
+        while i < len(line):
+            if in_multiline is not None:
+                if in_multiline == '"""' and line[i] == "\\":
+                    i += 2
+                    continue
+                if line.startswith(in_multiline, i):
+                    quote_ch = in_multiline[0]
+                    while i + 3 < len(line) and line[i + 3] == quote_ch:
+                        i += 1
+                    i += 3
+                    in_multiline = None
+                    continue
+                i += 1
+                continue
+            ch = line[i]
+            if ch == "#":
+                break
+            if line.startswith(('"""', "'''"), i):
+                in_multiline = line[i : i + 3]
+                i += 3
+            elif ch == '"':
+                i += 1
+                while i < len(line):
+                    if line[i] == "\\":
+                        i += 2
+                    elif line[i] == '"':
+                        i += 1
+                        break
+                    else:
+                        i += 1
+            elif ch == "'":
+                end_q = line.find("'", i + 1)
+                i = len(line) if end_q == -1 else end_q + 1
+            elif ch == "[":
+                bracket_depth += 1
+                i += 1
+            elif ch == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+                i += 1
+            else:
+                i += 1
+    return headers, multiline_cont
+
+
+def _upsert_toml_server(raw: str, root_key: str, server_key: str, entry: Mapping[str, object]) -> str:
+    block_lines = [f"[{root_key}.{server_key}]"]
+    for key, val in entry.items():
+        if isinstance(val, list):
+            block_lines.append(f"{key} = [{', '.join(json.dumps(item) for item in val)}]")
+        else:
+            block_lines.append(f"{key} = {json.dumps(val)}")
+    if not raw:
+        return "\n".join(block_lines) + "\n"
+    lines = raw.splitlines()
+    headers, multiline_cont = _toml_scan_lines(lines)
+    target_re = re.compile(
+        rf"^\[\s*{re.escape(root_key)}\s*\.\s*"
+        rf"(?:{re.escape(server_key)}|\"{re.escape(server_key)}\"|'{re.escape(server_key)}')"
+        rf"\s*\]\s*(?:#.*)?$"
+    )
+    for pos, (start, stripped) in enumerate(headers):
+        if not target_re.match(stripped):
+            continue
+        next_hdr = headers[pos + 1][0] if pos + 1 < len(headers) else len(lines)
+        end = next_hdr
+        while end > start + 1 and not multiline_cont[end - 1]:
+            tail = lines[end - 1].lstrip(" \t")
+            if tail == "" or tail.startswith("#"):
+                end -= 1
+            else:
+                break
+        merged = [*lines[:start], *block_lines, *lines[end:]]
+        return "\n".join(merged) + "\n"
+    return raw.rstrip("\r\n") + "\n\n" + "\n".join(block_lines) + "\n"
+
+
+def _install_one_mcp_client(spec: McpClientSpec, uvx_cmd: str) -> tuple[Literal["ok", "warn", "fail"], str]:
+    path = spec.path
+    entry = spec.server_entry(uvx_cmd)
+    existed = path.is_file()
+    if existed:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return "warn", f"{spec.label} ({path}): could not read ({exc}); left untouched"
+        if spec.fmt == "toml":
+            try:
+                doc = tomllib.loads(raw)
+            except tomllib.TOMLDecodeError as exc:
+                return "warn", f"{spec.label} ({path}): invalid TOML ({exc}); left untouched"
+        else:
             try:
                 doc = json.loads(raw)
             except json.JSONDecodeError as exc:
-                warnings.append(f"{label} ({path}): invalid JSON ({exc.msg}); left untouched")
-                continue
-            if not isinstance(doc, dict) or ("mcpServers" in doc and not isinstance(doc["mcpServers"], dict)):
-                warnings.append(f"{label} ({path}): expected JSON object with mcpServers map; left untouched")
-                continue
-        elif path.exists():
-            warnings.append(f"{label} ({path}): not a regular file; left untouched")
-            continue
-        else:
-            doc = {}
-        servers = doc.get("mcpServers") or {}
-        if servers.get(MCP_SERVER_KEY) == entry:
-            notes.append(f"{label}: {path} (already current)")
-            continue
-        updated = {**doc, "mcpServers": {**servers, MCP_SERVER_KEY: entry}}
-        rendered = json.dumps(updated, indent=2) + "\n"
+                return "warn", f"{spec.label} ({path}): invalid JSON ({exc.msg}); left untouched"
+        if not isinstance(doc, dict) or (spec.root_key in doc and not isinstance(doc[spec.root_key], dict)):
+            return "warn", f"{spec.label} ({path}): expected {spec.root_key} map; left untouched"
+    elif path.exists():
+        return "warn", f"{spec.label} ({path}): not a regular file; left untouched"
+    else:
+        raw = ""
+        doc = {}
+
+    servers = doc.get(spec.root_key) or {}
+    if servers.get(MCP_SERVER_KEY) == entry:
+        return "ok", f"{spec.label}: {path} (already current)"
+
+    if spec.fmt == "toml":
+        rendered = _upsert_toml_server(raw, spec.root_key, MCP_SERVER_KEY, entry)
+        if existed and rendered == raw:
+            return "ok", f"{spec.label}: {path} (already current)"
         try:
-            if existed:
-                shutil.copy2(path, path.with_name(f"{path.name}.bak"))
-            path.write_text(rendered, encoding="utf-8")
-            stored = json.loads(path.read_text(encoding="utf-8"))
-        except OSError as exc:
-            warnings.append(f"{label} ({path}): could not write ({exc})")
-            continue
-        if stored.get("mcpServers", {}).get(MCP_SERVER_KEY) != entry:
-            return InstallStep(status="FAIL", detail=f"{path} did not read back the {MCP_SERVER_KEY} entry")
-        notes.append(f"{label}: {path} ({'installed, backup written' if existed else 'installed'})")
+            tomllib.loads(rendered)
+        except tomllib.TOMLDecodeError as exc:
+            return "warn", f"{spec.label} ({path}): could not update {MCP_SERVER_KEY} table ({exc}); left untouched"
+    else:
+        updated = {**doc, spec.root_key: {**servers, MCP_SERVER_KEY: entry}}
+        rendered = json.dumps(updated, indent=2) + "\n"
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if existed:
+            shutil.copy2(path, path.with_name(f"{path.name}.bak"))
+        path.write_text(rendered, encoding="utf-8")
+        readback_raw = path.read_text(encoding="utf-8")
+        stored = tomllib.loads(readback_raw) if spec.fmt == "toml" else json.loads(readback_raw)
+    except OSError as exc:
+        return "warn", f"{spec.label} ({path}): could not write ({exc})"
+
+    stored_entry = stored.get(spec.root_key, {}).get(MCP_SERVER_KEY)
+    if spec.fmt == "toml":
+        ok = isinstance(stored_entry, dict) and {k: stored_entry.get(k) for k in entry} == entry
+    else:
+        ok = stored_entry == entry
+    if not ok:
+        return "fail", f"{path} did not read back the {MCP_SERVER_KEY} entry"
+    return "ok", f"{spec.label}: {path} ({'installed, backup written' if existed else 'installed'})"
+
+
+def install_mcp_clients() -> InstallStep:
+    """Register ``fl-studio`` in every detected MCP client on this machine.
+
+    Uses the full path ``shutil.which("uvx")`` resolves so GUI apps (which do not
+    inherit shell PATH) never fail with ``spawn uvx ENOENT``. Preserves all other
+    keys, comments, and servers, writes a ``.bak`` before changing an existing file,
+    and returns WARN without touching a file whose JSON or TOML is unreadable.
+    """
+    present = [spec for spec in mcp_client_configs() if spec.is_present()]
+    if not present:
+        return InstallStep(status="OK", detail="no MCP clients found (skipped)")
+    uvx_cmd = shutil.which("uvx") or "uvx"
+    notes: list[str] = []
+    warnings: list[str] = []
+    for spec in present:
+        kind, message = _install_one_mcp_client(spec, uvx_cmd)
+        if kind == "fail":
+            return InstallStep(status="FAIL", detail=message)
+        if kind == "warn":
+            warnings.append(message)
+        else:
+            notes.append(message)
     if warnings:
         return _warn("; ".join([*warnings, *notes]))
     return InstallStep(status="OK", detail="; ".join(notes))
@@ -608,12 +783,13 @@ NEXT_STEPS = (
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Install what FL Studio needs for FL MCP, for this user: the scripts, the MIDI "
-        "assignment, the agent project, the Bridge plugin, and desktop MCP client entries. "
+        "assignment, the agent project, the Bridge plugin, and MCP client entries. "
         "Safe to rerun; close FL Studio first."
     )
     parser.add_argument("--json", action="store_true", help="print one JSON object of step results")
     parser.add_argument("--no-clients", action="store_true",
-                        help="skip registering fl-studio in desktop MCP clients (Claude Desktop, Cursor)")
+                        help="skip registering fl-studio in detected MCP clients "
+                        "(Claude Desktop, Claude Code, Codex, Antigravity, Cursor, VS Code, Windsurf)")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--bridge", type=Path, metavar="PATH",
                         help=f"install this Bridge library ({bridge_binary_name()}) instead of the prebuilt release")

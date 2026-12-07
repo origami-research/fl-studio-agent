@@ -65,7 +65,7 @@ def test_install_sh_runs_uvx_with_forwarded_args_and_prints_finish_steps(tmp_pat
         "--no-bridge",
     ]
     assert f'open "{home}/Documents/Image-Line/FL Studio/Projects/FLMCP Agent.flp"' in res.stdout
-    assert "Claude Desktop or Cursor" in res.stdout
+    assert "Claude Desktop, Claude Code, Codex, Antigravity, Cursor, VS Code, or Windsurf" in res.stdout
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX sh tests run on macOS and Linux")

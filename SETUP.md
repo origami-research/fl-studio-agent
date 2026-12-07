@@ -1,6 +1,6 @@
 # Setup
 
-The [README quick start](README.md#quick-start) sets up the released package: on macOS, one command (`curl -fsSL https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.sh | sh`) installs uv if needed, runs `fl-mcp-install`, and configures Claude Desktop and Cursor; on Windows, install loopMIDI and run `fl-mcp-install` from an Administrator PowerShell, then open `FLMCP Agent.flp` in FL Studio.
+The [README quick start](README.md#quick-start) sets up the released package: on macOS, one command (`curl -fsSL https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.sh | sh`) installs uv if needed, runs `fl-mcp-install`, and configures detected MCP clients (Claude Desktop, Claude Code, Codex, Antigravity, Cursor, VS Code, and Windsurf); on Windows, install loopMIDI and run `fl-mcp-install` from an Administrator PowerShell, then open `FLMCP Agent.flp` in FL Studio.
 This page covers what `fl-mcp-install` does on each OS, the Bridge plugin the server requires, and working from a source checkout.
 
 **Requirements:** FL Studio 2026 on macOS or Windows, and [uv](https://docs.astral.sh/uv/).
@@ -32,8 +32,8 @@ Each step prints `OK`, `WARN` (needs you), or `FAIL` (the command then exits non
    `--no-bridge` skips this step; it is only for hosts that install their own Bridge build (CI and the provisioned boxes below), because the server needs a Bridge in FL.
 6. `sound_packs` and `sound_search`: downloads the CC0 sample packs (`fl.sounds` lists them under `CC0/...`), the LAION CLAP sound-search model and stock-sound index (`fl.sounds`), and the Spleeter 4-stem separation model (`fl.separate`), checking every file against its pinned SHA-256 ([NOTICE.md](NOTICE.md)).
 7. `warm`: runs a session's first imports, sound search, and numba time-stretch compile once so the server's first `fl.playlist.place` call does not wait.
-8. `mcp_clients`: registers `fl-studio` in **Claude Desktop** (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows) and **Cursor** (`~/.cursor/mcp.json`) whenever their parent config folder already exists on this machine (it never creates `Claude/` or `.cursor/` when the app is absent).
-   It records the full path `uvx` resolves to on `PATH` so GUI apps never fail with `spawn uvx ENOENT`, preserves all other keys and servers, writes a `.bak` backup before changing an existing file, and warns without overwriting if a file contains invalid JSON.
+8. `mcp_clients`: registers `fl-studio` in every detected MCP client on this machine — **Claude Desktop** (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows), **Claude Code** (`~/.claude.json`, when `~/.claude.json` or `~/.claude/` exists), **Codex** (`~/.codex/config.toml` under `[mcp_servers.fl-studio]`, when `~/.codex/` exists), **Antigravity** (`~/.gemini/config/mcp_config.json`, when `~/.gemini/` exists), **Cursor** (`~/.cursor/mcp.json`, when `~/.cursor/` exists), **VS Code** (`~/Library/Application Support/Code/User/mcp.json` on macOS, `%APPDATA%\Code\User\mcp.json` on Windows, under `"servers"`), and **Windsurf** (`~/.codeium/windsurf/mcp_config.json`, when `~/.codeium/windsurf/` exists) — never creating a client's home or app folder when the client is absent.
+   It records the full path `uvx` resolves to on `PATH` so GUI apps never fail with `spawn uvx ENOENT`, preserves all other keys, comments, and servers, writes a `.bak` backup before changing an existing file, and warns without overwriting if a file contains invalid JSON or TOML.
    `--no-clients` skips this step.
 
 `--json` prints the same results as one JSON object.
