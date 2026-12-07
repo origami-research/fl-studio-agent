@@ -5,7 +5,7 @@
 # Ensures uv is installed, runs fl-mcp-install (FL scripts, MIDI assignment,
 # checksum-verified Bridge plugin, CC0 sound packs, CLAP + Spleeter models,
 # FLMCP Agent.flp, and detected MCP clients: Claude Desktop, Claude Code, Codex,
-# Antigravity, Cursor, VS Code, and Windsurf), and prints the two-step launch
+# Antigravity, OpenCode, Cursor, VS Code, and Windsurf), and prints the two-step launch
 # hint. Safe to rerun; close FL Studio first.
 set -eu
 
@@ -55,5 +55,5 @@ done
 if [ "$json_mode" = false ]; then
   printf '\nReady:\n'
   printf '  1. Open FLMCP Agent.flp in FL Studio: open "%s/Documents/Image-Line/FL Studio/Projects/FLMCP Agent.flp"\n' "$HOME"
-  printf '  2. Start or restart your MCP client (Claude Desktop, Claude Code, Codex, Antigravity, Cursor, VS Code, or Windsurf) and ask for a track.\n'
+  printf '  2. Start or restart your MCP client (Claude Desktop, Claude Code, Codex, Antigravity, OpenCode, Cursor, VS Code, or Windsurf) and ask for a track.\n'
 fi

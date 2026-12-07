@@ -94,6 +94,13 @@ def codex_toml() -> str:
     return f"[mcp_servers.{SERVER_KEY}]\ncommand = {json.dumps(LAUNCH[0])}\nargs = [{args}]"
 
 
+def opencode_json() -> str:
+    return json.dumps(
+        {"mcp": {SERVER_KEY: {"type": "local", "command": LAUNCH, "enabled": True, "timeout": 300000}}},
+        indent=2,
+    )
+
+
 def server_json(ver: str) -> dict:
     """The MCP Registry entry. PyPI ownership is proven by the mcp-name line on the PyPI page."""
     return {
@@ -192,6 +199,8 @@ def install_section() -> str:
     """The install section both READMEs carry. Links are absolute so the PyPI copy works."""
     claude_code = f"claude mcp add --scope user {SERVER_KEY} -- {' '.join(LAUNCH)}"
     codex_cli = f"codex mcp add {SERVER_KEY} -- {' '.join(LAUNCH)}"
+    agy_cli = f"agy mcp add {SERVER_KEY} -- {' '.join(LAUNCH)}"
+    muse_cli = f"muse mcp add {SERVER_KEY} -- {' '.join(LAUNCH)}"
     return f"""{START}
 [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)]({cursor_link()})
 [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=flat-square&logo=visualstudiocode&logoColor=white)]({vscode_link()})
@@ -212,6 +221,12 @@ def install_section() -> str:
 {codex_cli}
 ```
 
+**Antigravity:**
+
+```bash
+{agy_cli}
+```
+
 ## Quick start
 
 You need FL Studio 2026 on macOS or Windows (start FL Studio once first if you never have, so its Settings folder exists, then close it).
@@ -222,7 +237,7 @@ You need FL Studio 2026 on macOS or Windows (start FL Studio once first if you n
 {MACOS_INSTALL_COMMAND}
 ```
 
-It installs [uv](https://docs.astral.sh/uv/getting-started/installation/) if needed and runs `fl-mcp-install`, which sets up the FL controller and piano-roll scripts, assigns the MIDI ports, creates `FLMCP Agent.flp` (your other projects are never touched), downloads the checksum-verified [Bridge plugin]({REPO_URL}/blob/main/SETUP.md#the-bridge-plugin), CC0 sample packs, and CLAP + Spleeter models, and automatically configures detected MCP clients (**Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **Cursor**, **VS Code**, and **Windsurf**, with the full `uvx` path so GUI apps never fail with `spawn uvx ENOENT`). Safe to rerun to update.
+It installs [uv](https://docs.astral.sh/uv/getting-started/installation/) if needed and runs `fl-mcp-install`, which sets up the FL controller and piano-roll scripts, assigns the MIDI ports, creates `FLMCP Agent.flp` (your other projects are never touched), downloads the checksum-verified [Bridge plugin]({REPO_URL}/blob/main/SETUP.md#the-bridge-plugin), CC0 sample packs, and CLAP + Spleeter models, and automatically configures detected MCP clients (**Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Cursor**, **VS Code**, and **Windsurf**, with the full `uvx` path so GUI apps never fail with `spawn uvx ENOENT`; **Conductor** automatically inherits your Claude Code `~/.claude.json` and Codex `~/.codex/config.toml` setup). Safe to rerun to update.
 
 ### Windows
 
@@ -234,13 +249,13 @@ It installs [uv](https://docs.astral.sh/uv/getting-started/installation/) if nee
    {SETUP_COMMAND}
    ```
 
-   (If `uv` was just installed, open a new Administrator PowerShell before the second line so `uvx` is on `PATH`.) `fl-mcp-install` installs the scripts, MIDI assignment, `FLMCP Agent.flp`, Bridge plugin, sound packs and models, and registers `fl-studio` in detected MCP clients (Claude Desktop, Claude Code, Codex, Antigravity, Cursor, VS Code, and Windsurf).
+   (If `uv` was just installed, open a new Administrator PowerShell before the second line so `uvx` is on `PATH`.) `fl-mcp-install` installs the scripts, MIDI assignment, `FLMCP Agent.flp`, Bridge plugin, sound packs and models, and registers `fl-studio` in detected MCP clients (**Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Cursor**, **VS Code**, and **Windsurf**).
 
 ### Start producing
 
 1. **Open `FLMCP Agent.flp` in FL Studio**: File > Open in `Documents/Image-Line/FL Studio/Projects` (macOS: `open "$HOME/Documents/Image-Line/FL Studio/Projects/FLMCP Agent.flp"`).
    It carries the Bridge on its Master insert; in any other song there is no Bridge running, so notes and `render` are refused.
-2. **Start (or restart) your MCP client** — Claude Desktop, Claude Code, Codex, Antigravity, Cursor, VS Code, and Windsurf are configured automatically by `fl-mcp-install` (`--no-clients` skips that step) — or configure a client manually below, and ask for "a 4-bar chord loop in A minor".
+2. **Start (or restart) your MCP client** — **Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Cursor**, **VS Code**, and **Windsurf** are configured automatically by `fl-mcp-install` (`--no-clients` skips that step), and **Conductor** automatically inherits your Claude Code (`~/.claude.json`) and Codex (`~/.codex/config.toml`) setup — or configure a client manually below, and ask for "a 4-bar chord loop in A minor".
 
 <details>
 <summary><b>Claude Code</b></summary>
@@ -275,11 +290,39 @@ Check it with `codex mcp list`.
 <details>
 <summary><b>Antigravity</b></summary>
 
-`fl-mcp-install` automatically adds `fl-studio` to `~/.gemini/config/mcp_config.json` when `~/.gemini` exists — or add manually to `~/.gemini/config/mcp_config.json`:
+Run:
+
+```bash
+{agy_cli}
+```
+
+`fl-mcp-install` also automatically adds `fl-studio` to `~/.gemini/config/mcp_config.json` (shared by Antigravity CLI, IDE, and App) when `~/.gemini` exists — or add manually to `~/.gemini/config/mcp_config.json`:
 
 ```json
 {mcp_servers_json()}
 ```
+</details>
+
+<details>
+<summary><b>OpenCode</b></summary>
+
+`fl-mcp-install` automatically adds `fl-studio` to `~/.config/opencode/opencode.json` when `~/.config/opencode` exists — or run `opencode mcp add`, or add manually to `~/.config/opencode/opencode.json`:
+
+```json
+{opencode_json()}
+```
+</details>
+
+<details>
+<summary><b>Conductor</b></summary>
+
+Conductor automatically inherits user MCP servers from Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`), and Muse Code:
+
+```bash
+{muse_cli}
+```
+
+Or add `{SERVER_KEY}` once in **Conductor > Settings > MCP** (`{' '.join(LAUNCH)}`) to enable it for every agent.
 </details>
 
 <details>

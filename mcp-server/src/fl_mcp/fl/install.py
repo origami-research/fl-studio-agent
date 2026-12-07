@@ -24,8 +24,8 @@ for a stale controller. Done with FL closed:
      checkpoint as ONNX, CC0; numbers per FL stock sound, none of FL's audio) and the
      stem model fl.separate splits with (Deezer's Spleeter 4stems as ONNX, MIT), each
      file pinned by SHA-256 (fl/sound_search.py)
-  9. MCP clients (Claude Desktop, Claude Code, Codex, Antigravity, Cursor,
-     VS Code, and Windsurf, only when already present on this machine;
+  9. MCP clients (Claude Desktop, Claude Code, Codex, Antigravity, OpenCode,
+     Cursor, VS Code, and Windsurf, only when already present on this machine;
      ``--no-clients`` skips this step) -> registers ``fl-studio`` with the
      resolved ``uvx`` path so GUI clients do not need the user's shell PATH
 
@@ -77,6 +77,7 @@ SCRIPT_NAME = "FLMCP Bridge Script"
 CONTROL_PORT = 1  # any matching int; input and output must agree
 MCP_SERVER_KEY = "fl-studio"
 MCP_SERVER_ARGS = ["--python", "3.12", "fl-studio-agent"]
+OPENCODE_TIMEOUT_MS = 300_000
 
 
 @dataclass(frozen=True)
@@ -85,14 +86,17 @@ class McpClientSpec:
     path: Path
     detect_dir: Path
     also_if_file: bool = False
-    fmt: Literal["json", "toml"] = "json"
+    fmt: Literal["json", "toml", "opencode"] = "json"
     root_key: str = "mcpServers"
     with_stdio_type: bool = False
 
     def is_present(self) -> bool:
         return self.detect_dir.is_dir() or (self.also_if_file and self.path.is_file())
 
-    def server_entry(self, uvx_cmd: str) -> dict[str, object]:
+    def server_entry(self, uvx_cmd: str, *, opencode_v2: bool = False) -> dict[str, object]:
+        if self.fmt == "opencode":
+            entry: dict[str, object] = {"type": "local", "command": [uvx_cmd, *MCP_SERVER_ARGS]}
+            return entry if opencode_v2 else {**entry, "enabled": True, "timeout": OPENCODE_TIMEOUT_MS}
         base: dict[str, object] = {"command": uvx_cmd, "args": list(MCP_SERVER_ARGS)}
         return {"type": "stdio", **base} if self.with_stdio_type else base
 
@@ -131,6 +135,13 @@ def mcp_client_configs(home: Path | None = None, *, env: Mapping[str, str] | Non
             "Antigravity",
             base / ".gemini" / "config" / "mcp_config.json",
             base / ".gemini",
+        ),
+        McpClientSpec(
+            "OpenCode",
+            base / ".config" / "opencode" / "opencode.json",
+            base / ".config" / "opencode",
+            fmt="opencode",
+            root_key="mcp",
         ),
         McpClientSpec("Cursor", base / ".cursor" / "mcp.json", base / ".cursor"),
     ))
@@ -237,7 +248,6 @@ def _upsert_toml_server(raw: str, root_key: str, server_key: str, entry: Mapping
 
 def _install_one_mcp_client(spec: McpClientSpec, uvx_cmd: str) -> tuple[Literal["ok", "warn", "fail"], str]:
     path = spec.path
-    entry = spec.server_entry(uvx_cmd)
     existed = path.is_file()
     if existed:
         try:
@@ -256,13 +266,23 @@ def _install_one_mcp_client(spec: McpClientSpec, uvx_cmd: str) -> tuple[Literal[
                 return "warn", f"{spec.label} ({path}): invalid JSON ({exc.msg}); left untouched"
         if not isinstance(doc, dict) or (spec.root_key in doc and not isinstance(doc[spec.root_key], dict)):
             return "warn", f"{spec.label} ({path}): expected {spec.root_key} map; left untouched"
+        if (
+            spec.fmt == "opencode"
+            and isinstance(doc.get(spec.root_key), dict)
+            and "servers" in doc[spec.root_key]
+            and not isinstance(doc[spec.root_key]["servers"], dict)
+        ):
+            return "warn", f"{spec.label} ({path}): expected {spec.root_key}.servers map; left untouched"
     elif path.exists():
         return "warn", f"{spec.label} ({path}): not a regular file; left untouched"
     else:
         raw = ""
         doc = {}
 
-    servers = doc.get(spec.root_key) or {}
+    root_map = doc.get(spec.root_key) or {}
+    opencode_v2 = spec.fmt == "opencode" and isinstance(root_map.get("servers"), dict)
+    entry = spec.server_entry(uvx_cmd, opencode_v2=opencode_v2)
+    servers = root_map["servers"] if opencode_v2 else root_map
     if servers.get(MCP_SERVER_KEY) == entry:
         return "ok", f"{spec.label}: {path} (already current)"
 
@@ -274,6 +294,9 @@ def _install_one_mcp_client(spec: McpClientSpec, uvx_cmd: str) -> tuple[Literal[
             tomllib.loads(rendered)
         except tomllib.TOMLDecodeError as exc:
             return "warn", f"{spec.label} ({path}): could not update {MCP_SERVER_KEY} table ({exc}); left untouched"
+    elif opencode_v2:
+        updated = {**doc, spec.root_key: {**root_map, "servers": {**servers, MCP_SERVER_KEY: entry}}}
+        rendered = json.dumps(updated, indent=2) + "\n"
     else:
         updated = {**doc, spec.root_key: {**servers, MCP_SERVER_KEY: entry}}
         rendered = json.dumps(updated, indent=2) + "\n"
@@ -288,7 +311,9 @@ def _install_one_mcp_client(spec: McpClientSpec, uvx_cmd: str) -> tuple[Literal[
     except OSError as exc:
         return "warn", f"{spec.label} ({path}): could not write ({exc})"
 
-    stored_entry = stored.get(spec.root_key, {}).get(MCP_SERVER_KEY)
+    stored_root = stored.get(spec.root_key, {})
+    stored_servers = stored_root.get("servers", {}) if opencode_v2 else stored_root
+    stored_entry = stored_servers.get(MCP_SERVER_KEY)
     if spec.fmt == "toml":
         ok = isinstance(stored_entry, dict) and {k: stored_entry.get(k) for k in entry} == entry
     else:
@@ -299,7 +324,8 @@ def _install_one_mcp_client(spec: McpClientSpec, uvx_cmd: str) -> tuple[Literal[
 
 
 def install_mcp_clients() -> InstallStep:
-    """Register ``fl-studio`` in every detected MCP client on this machine.
+    """Register ``fl-studio`` in every detected MCP client (Claude Desktop,
+    Claude Code, Codex, Antigravity, OpenCode, Cursor, VS Code, Windsurf).
 
     Uses the full path ``shutil.which("uvx")`` resolves so GUI apps (which do not
     inherit shell PATH) never fail with ``spawn uvx ENOENT``. Preserves all other
@@ -789,7 +815,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--json", action="store_true", help="print one JSON object of step results")
     parser.add_argument("--no-clients", action="store_true",
                         help="skip registering fl-studio in detected MCP clients "
-                        "(Claude Desktop, Claude Code, Codex, Antigravity, Cursor, VS Code, Windsurf)")
+                        "(Claude Desktop, Claude Code, Codex, Antigravity, OpenCode, Cursor, VS Code, Windsurf)")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--bridge", type=Path, metavar="PATH",
                         help=f"install this Bridge library ({bridge_binary_name()}) instead of the prebuilt release")

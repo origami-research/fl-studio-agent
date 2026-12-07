@@ -37,6 +37,12 @@ claude mcp add --scope user fl-studio -- uvx --python 3.12 fl-studio-agent
 codex mcp add fl-studio -- uvx --python 3.12 fl-studio-agent
 ```
 
+**Antigravity:**
+
+```bash
+agy mcp add fl-studio -- uvx --python 3.12 fl-studio-agent
+```
+
 ## Quick start
 
 You need FL Studio 2026 on macOS or Windows (start FL Studio once first if you never have, so its Settings folder exists, then close it).
@@ -47,7 +53,7 @@ You need FL Studio 2026 on macOS or Windows (start FL Studio once first if you n
 curl -fsSL https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.sh | sh
 ```
 
-It installs [uv](https://docs.astral.sh/uv/getting-started/installation/) if needed and runs `fl-mcp-install`, which sets up the FL controller and piano-roll scripts, assigns the MIDI ports, creates `FLMCP Agent.flp` (your other projects are never touched), downloads the checksum-verified [Bridge plugin](https://github.com/origami-research/fl-studio-agent/blob/main/SETUP.md#the-bridge-plugin), CC0 sample packs, and CLAP + Spleeter models, and automatically configures detected MCP clients (**Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **Cursor**, **VS Code**, and **Windsurf**, with the full `uvx` path so GUI apps never fail with `spawn uvx ENOENT`). Safe to rerun to update.
+It installs [uv](https://docs.astral.sh/uv/getting-started/installation/) if needed and runs `fl-mcp-install`, which sets up the FL controller and piano-roll scripts, assigns the MIDI ports, creates `FLMCP Agent.flp` (your other projects are never touched), downloads the checksum-verified [Bridge plugin](https://github.com/origami-research/fl-studio-agent/blob/main/SETUP.md#the-bridge-plugin), CC0 sample packs, and CLAP + Spleeter models, and automatically configures detected MCP clients (**Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Cursor**, **VS Code**, and **Windsurf**, with the full `uvx` path so GUI apps never fail with `spawn uvx ENOENT`; **Conductor** automatically inherits your Claude Code `~/.claude.json` and Codex `~/.codex/config.toml` setup). Safe to rerun to update.
 
 ### Windows
 
@@ -59,13 +65,13 @@ It installs [uv](https://docs.astral.sh/uv/getting-started/installation/) if nee
    uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install
    ```
 
-   (If `uv` was just installed, open a new Administrator PowerShell before the second line so `uvx` is on `PATH`.) `fl-mcp-install` installs the scripts, MIDI assignment, `FLMCP Agent.flp`, Bridge plugin, sound packs and models, and registers `fl-studio` in detected MCP clients (Claude Desktop, Claude Code, Codex, Antigravity, Cursor, VS Code, and Windsurf).
+   (If `uv` was just installed, open a new Administrator PowerShell before the second line so `uvx` is on `PATH`.) `fl-mcp-install` installs the scripts, MIDI assignment, `FLMCP Agent.flp`, Bridge plugin, sound packs and models, and registers `fl-studio` in detected MCP clients (**Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Cursor**, **VS Code**, and **Windsurf**).
 
 ### Start producing
 
 1. **Open `FLMCP Agent.flp` in FL Studio**: File > Open in `Documents/Image-Line/FL Studio/Projects` (macOS: `open "$HOME/Documents/Image-Line/FL Studio/Projects/FLMCP Agent.flp"`).
    It carries the Bridge on its Master insert; in any other song there is no Bridge running, so notes and `render` are refused.
-2. **Start (or restart) your MCP client** — Claude Desktop, Claude Code, Codex, Antigravity, Cursor, VS Code, and Windsurf are configured automatically by `fl-mcp-install` (`--no-clients` skips that step) — or configure a client manually below, and ask for "a 4-bar chord loop in A minor".
+2. **Start (or restart) your MCP client** — **Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Cursor**, **VS Code**, and **Windsurf** are configured automatically by `fl-mcp-install` (`--no-clients` skips that step), and **Conductor** automatically inherits your Claude Code (`~/.claude.json`) and Codex (`~/.codex/config.toml`) setup — or configure a client manually below, and ask for "a 4-bar chord loop in A minor".
 
 <details>
 <summary><b>Claude Code</b></summary>
@@ -102,7 +108,13 @@ Check it with `codex mcp list`.
 <details>
 <summary><b>Antigravity</b></summary>
 
-`fl-mcp-install` automatically adds `fl-studio` to `~/.gemini/config/mcp_config.json` when `~/.gemini` exists — or add manually to `~/.gemini/config/mcp_config.json`:
+Run:
+
+```bash
+agy mcp add fl-studio -- uvx --python 3.12 fl-studio-agent
+```
+
+`fl-mcp-install` also automatically adds `fl-studio` to `~/.gemini/config/mcp_config.json` (shared by Antigravity CLI, IDE, and App) when `~/.gemini` exists — or add manually to `~/.gemini/config/mcp_config.json`:
 
 ```json
 {
@@ -118,6 +130,42 @@ Check it with `codex mcp list`.
   }
 }
 ```
+</details>
+
+<details>
+<summary><b>OpenCode</b></summary>
+
+`fl-mcp-install` automatically adds `fl-studio` to `~/.config/opencode/opencode.json` when `~/.config/opencode` exists — or run `opencode mcp add`, or add manually to `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "mcp": {
+    "fl-studio": {
+      "type": "local",
+      "command": [
+        "uvx",
+        "--python",
+        "3.12",
+        "fl-studio-agent"
+      ],
+      "enabled": true,
+      "timeout": 300000
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary><b>Conductor</b></summary>
+
+Conductor automatically inherits user MCP servers from Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`), and Muse Code:
+
+```bash
+muse mcp add fl-studio -- uvx --python 3.12 fl-studio-agent
+```
+
+Or add `fl-studio` once in **Conductor > Settings > MCP** (`uvx --python 3.12 fl-studio-agent`) to enable it for every agent.
 </details>
 
 <details>

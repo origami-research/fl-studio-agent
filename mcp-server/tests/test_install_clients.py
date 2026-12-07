@@ -1,4 +1,4 @@
-"""Tests for fl-mcp-install's MCP client registration across all 7 supported clients."""
+"""Tests for fl-mcp-install's MCP client registration across all 8 supported clients."""
 
 from __future__ import annotations
 
@@ -238,6 +238,111 @@ def test_antigravity_creates_config_subdir_only_when_gemini_exists(client_home):
     assert second.status == "OK" and "(already current)" in second.detail
 
 
+def test_opencode_v1_preserves_other_servers_writes_timeout_backup_and_is_idempotent(client_home):
+    # ~/.config alone (without opencode/) must not trigger OpenCode config creation.
+    (client_home / ".config").mkdir()
+    skipped = install.install_mcp_clients()
+    assert skipped.status == "OK" and skipped.detail == "no MCP clients found (skipped)"
+    assert not (client_home / ".config" / "opencode").exists()
+
+    opencode_dir = client_home / ".config" / "opencode"
+    opencode_dir.mkdir()
+    opencode_cfg = opencode_dir / "opencode.json"
+    original = json.dumps(
+        {
+            "$schema": "https://opencode.ai/config.json",
+            "mcp": {"other": {"type": "local", "command": ["npx", "x"], "enabled": True}},
+        },
+        indent=2,
+    )
+    opencode_cfg.write_text(original, encoding="utf-8")
+
+    first = install.install_mcp_clients()
+    written = opencode_cfg.read_text(encoding="utf-8")
+    second = install.install_mcp_clients()
+
+    assert first.status == "OK" and "OpenCode" in first.detail and "backup written" in first.detail
+    assert opencode_cfg.with_name("opencode.json.bak").read_text(encoding="utf-8") == original
+    assert json.loads(written) == {
+        "$schema": "https://opencode.ai/config.json",
+        "mcp": {
+            "other": {"type": "local", "command": ["npx", "x"], "enabled": True},
+            "fl-studio": {
+                "type": "local",
+                "command": [_UVX, *_ARGS],
+                "enabled": True,
+                "timeout": 300000,
+            },
+        },
+    }
+    assert second.status == "OK" and "(already current)" in second.detail
+    assert opencode_cfg.read_text(encoding="utf-8") == written
+    assert opencode_cfg.with_name("opencode.json.bak").read_text(encoding="utf-8") == original
+
+
+def test_opencode_v2_writes_under_mcp_servers_preserving_other_keys_and_is_idempotent(client_home):
+    opencode_dir = client_home / ".config" / "opencode"
+    opencode_dir.mkdir(parents=True)
+    opencode_cfg = opencode_dir / "opencode.json"
+    original = json.dumps(
+        {
+            "$schema": "https://opencode.ai/config.json",
+            "mcp": {
+                "timeout": 120000,
+                "servers": {"other": {"type": "local", "command": ["npx", "x"]}},
+            },
+        },
+        indent=2,
+    )
+    opencode_cfg.write_text(original, encoding="utf-8")
+
+    first = install.install_mcp_clients()
+    written = opencode_cfg.read_text(encoding="utf-8")
+    second = install.install_mcp_clients()
+
+    assert first.status == "OK" and "OpenCode" in first.detail and "backup written" in first.detail
+    assert opencode_cfg.with_name("opencode.json.bak").read_text(encoding="utf-8") == original
+    assert json.loads(written) == {
+        "$schema": "https://opencode.ai/config.json",
+        "mcp": {
+            "timeout": 120000,
+            "servers": {
+                "other": {"type": "local", "command": ["npx", "x"]},
+                "fl-studio": {"type": "local", "command": [_UVX, *_ARGS]},
+            },
+        },
+    }
+    assert second.status == "OK" and "(already current)" in second.detail
+    assert opencode_cfg.read_text(encoding="utf-8") == written
+
+
+@pytest.mark.parametrize(
+    "bad_opencode",
+    [
+        "{not valid json",
+        "[]",
+        '{"mcp": "not-a-dict"}',
+        '{"mcp": ["not-a-dict"]}',
+        '{"mcp": {"servers": ["not-a-dict"]}}',
+    ],
+)
+def test_opencode_malformed_config_warns_and_leaves_file_untouched(client_home, bad_opencode):
+    opencode_dir = client_home / ".config" / "opencode"
+    opencode_dir.mkdir(parents=True)
+    opencode_cfg = opencode_dir / "opencode.json"
+    opencode_cfg.write_text(bad_opencode, encoding="utf-8")
+    cursor_dir = client_home / ".cursor"
+    cursor_dir.mkdir()
+
+    step = install.install_mcp_clients()
+
+    assert step.status == "WARN"
+    assert str(opencode_cfg) in step.detail
+    assert opencode_cfg.read_text(encoding="utf-8") == bad_opencode
+    assert not opencode_cfg.with_name("opencode.json.bak").exists()
+    assert "fl-studio" in json.loads((cursor_dir / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+
+
 def test_vscode_uses_servers_root_key_and_stdio_type(client_home):
     vscode_dir = client_home / "Library" / "Application Support" / "Code" / "User"
     vscode_dir.mkdir(parents=True)
@@ -289,11 +394,12 @@ def test_windsurf_requires_windsurf_dir_and_writes_mcp_config_json(client_home):
     assert second.status == "OK" and "(already current)" in second.detail
 
 
-def test_installs_all_seven_clients_in_one_pass_and_rerun_is_already_current(client_home):
+def test_installs_all_eight_clients_in_one_pass_and_rerun_is_already_current(client_home):
     (client_home / "Library" / "Application Support" / "Claude").mkdir(parents=True)
     (client_home / ".claude").mkdir()
     (client_home / ".codex").mkdir()
     (client_home / ".gemini").mkdir()
+    (client_home / ".config" / "opencode").mkdir(parents=True)
     (client_home / ".cursor").mkdir()
     (client_home / "Library" / "Application Support" / "Code" / "User").mkdir(parents=True)
     (client_home / ".codeium" / "windsurf").mkdir(parents=True)
@@ -302,11 +408,20 @@ def test_installs_all_seven_clients_in_one_pass_and_rerun_is_already_current(cli
     second = install.install_mcp_clients()
 
     assert first.status == "OK"
-    for label in ("Claude Desktop", "Claude Code", "Codex", "Antigravity", "Cursor", "VS Code", "Windsurf"):
+    for label in (
+        "Claude Desktop",
+        "Claude Code",
+        "Codex",
+        "Antigravity",
+        "OpenCode",
+        "Cursor",
+        "VS Code",
+        "Windsurf",
+    ):
         assert f"{label}:" in first.detail
         assert f"{label}:" in second.detail
-    assert first.detail.count("(installed)") == 7
-    assert second.status == "OK" and second.detail.count("(already current)") == 7
+    assert first.detail.count("(installed)") == 8
+    assert second.status == "OK" and second.detail.count("(already current)") == 8
 
 
 def test_upgrades_bare_uvx_to_resolved_path_and_rerun_is_already_current(client_home):
@@ -372,6 +487,7 @@ def test_platform_client_paths_match_macos_and_windows_and_stay_isolated_under_h
         ("Claude Code", tmp_path / ".claude.json", "mcpServers", "json", True),
         ("Codex", tmp_path / ".codex" / "config.toml", "mcp_servers", "toml", False),
         ("Antigravity", tmp_path / ".gemini" / "config" / "mcp_config.json", "mcpServers", "json", False),
+        ("OpenCode", tmp_path / ".config" / "opencode" / "opencode.json", "mcp", "opencode", False),
         ("Cursor", tmp_path / ".cursor" / "mcp.json", "mcpServers", "json", False),
         (
             "VS Code",
@@ -394,6 +510,7 @@ def test_platform_client_paths_match_macos_and_windows_and_stay_isolated_under_h
         ("Claude Code", tmp_path / ".claude.json"),
         ("Codex", tmp_path / ".codex" / "config.toml"),
         ("Antigravity", tmp_path / ".gemini" / "config" / "mcp_config.json"),
+        ("OpenCode", tmp_path / ".config" / "opencode" / "opencode.json"),
         ("Cursor", tmp_path / ".cursor" / "mcp.json"),
         ("VS Code", appdata / "Code" / "User" / "mcp.json"),
         ("Windsurf", tmp_path / ".codeium" / "windsurf" / "mcp_config.json"),
@@ -405,6 +522,7 @@ def test_platform_client_paths_match_macos_and_windows_and_stay_isolated_under_h
         ("Claude Code", tmp_path / ".claude.json"),
         ("Codex", tmp_path / ".codex" / "config.toml"),
         ("Antigravity", tmp_path / ".gemini" / "config" / "mcp_config.json"),
+        ("OpenCode", tmp_path / ".config" / "opencode" / "opencode.json"),
         ("Cursor", tmp_path / ".cursor" / "mcp.json"),
         ("VS Code", tmp_path / "AppData" / "Roaming" / "Code" / "User" / "mcp.json"),
         ("Windsurf", tmp_path / ".codeium" / "windsurf" / "mcp_config.json"),
