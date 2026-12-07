@@ -36,9 +36,10 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments) {
     $ErrorActionPreference = 'Continue'
     try {
         $lines = @(& $Exe @Arguments 2>&1)
+        $code = $LASTEXITCODE
         $stderr = $lines | Where-Object { $_ -is [Management.Automation.ErrorRecord] }
         $stdout = $lines | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }
-        return [pscustomobject]@{ Code = $LASTEXITCODE; Output = ($stdout -join "`n").Trim(); Error = ($stderr -join "`n") }
+        return [pscustomobject]@{ Code = $code; Output = ($stdout -join "`n").Trim(); Error = ($stderr -join "`n") }
     } finally {
         $ErrorActionPreference = $previous
     }
@@ -60,16 +61,28 @@ try {
     # --no-bridge: provision.ps1 owns the Bridge DLL (pinned by sha256), so the release download stays out.
     # --no-clients: provisioned boxes run the engine directly, with no desktop MCP client.
     $install = Invoke-Native (Join-Path $scripts 'fl-mcp-install.exe') @('--json', '--no-bridge', '--no-clients')
-    $report = $install.Output | ConvertFrom-Json
+    $report = [pscustomobject]@{}
+    if ($install.Output) { try { $report = $install.Output | ConvertFrom-Json } catch { } }
     # sound_packs and sound_search: the CC0 packs fl.sounds lists and the model and index it ranks
-    # by, each checked file by file, so every box lists and ranks the same sounds.
-    foreach ($name in 'note_script', 'controller_script', 'sound_packs', 'sound_search') {
-        $step = $report.$name
-        Add-Step $name $(if ($step.status -eq 'OK') { 'ok' } else { 'failed' }) $step.detail
+    # by, each checked file by file; warm runs a session's first calls and compiles stretch.
+    $required = 'note_script', 'controller_script', 'sound_packs', 'sound_search', 'warm'
+    foreach ($name in $required) {
+        $prop = $report.PSObject.Properties[$name]
+        $ok = ($null -ne $prop) -and ($prop.Value.status -eq 'OK')
+        Add-Step $name $(if ($ok) { 'ok' } else { 'failed' }) $(if ($null -ne $prop) { $prop.Value.detail } else { "missing (exit $($install.Code))" })
     }
     # A written assignment is not an accepted one: only the controller hello proves it.
-    $midi = $report.midi_assignment
-    Add-Step 'midi_assignment' $(if ($midi.status -eq 'FAIL') { 'failed' } else { 'unverified' }) "$($midi.status) $($midi.detail)"
+    $midi = $report.PSObject.Properties['midi_assignment']
+    $midiFail = ($null -eq $midi) -or ($midi.Value.status -eq 'FAIL')
+    Add-Step 'midi_assignment' $(if ($midiFail) { 'failed' } else { 'unverified' }) $(if ($null -ne $midi) { "$($midi.Value.status) $($midi.Value.detail)" } else { "missing (exit $($install.Code))" })
+    foreach ($prop in $report.PSObject.Properties) {
+        if ($prop.Name -notin ($required + 'midi_assignment') -and $prop.Value.status -eq 'FAIL') {
+            Add-Step $prop.Name 'failed' $prop.Value.detail
+        }
+    }
+    if ($install.Code -ne 0) {
+        Add-Step 'fl_mcp_install' 'failed' ("fl-mcp-install exited $($install.Code)" + $(if ($install.Error) { ": $($install.Error)" } else { '' }))
+    }
 
     # A trial FL cannot reopen a project it saved, so the agent project is reset to
     # the packaged (licensed-authored) template on every install.

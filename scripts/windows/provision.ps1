@@ -265,12 +265,13 @@ try {
         Stop-Install 'session_install' "no result from the $FLUser session within $SessionTimeoutSeconds s (task state $state)"
     }
     $session = Get-Content -LiteralPath $sessionResult -Raw | ConvertFrom-Json
+    $sessionFailed = $false
     foreach ($step in $session.steps) {
         [void]$script:steps.Add([ordered]@{ name = $step.name; part = 'session'; status = $step.status; detail = $step.detail })
-        if ($step.status -eq 'failed') { $script:failed = $true }
+        if ($step.status -eq 'failed') { $script:failed = $true; $sessionFailed = $true }
     }
     $script:doctor = $session.doctor
-    Add-Step 'session_install' 'ok' "session $($session.session_id) finished; doctor status $(if ($script:doctor) { $script:doctor.status } else { 'missing' })"
+    Add-Step 'session_install' $(if ($sessionFailed) { 'failed' } else { 'ok' }) "session $($session.session_id) finished; doctor status $(if ($script:doctor) { $script:doctor.status } else { 'missing' })"
 } catch {
     if (-not $script:failed) { Add-Step 'unexpected' 'failed' $_.Exception.Message }
 }

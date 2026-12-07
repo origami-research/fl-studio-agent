@@ -8,6 +8,7 @@ including the reproduced cross-key overreach the audit flagged as CRITICAL.
 import json
 import xml.etree.ElementTree as ET
 from importlib.resources import files
+from pathlib import Path
 
 import pytest
 
@@ -249,6 +250,133 @@ def test_install_all_needs_only_the_installed_package(tmp_path, monkeypatch, cap
     assert steps["midi_assignment"]["status"] == "WARN"
     packaged = files("fl_mcp.fl_scripts").joinpath(install.SCRIPT_FILENAME).read_bytes()
     assert (settings / "Piano roll scripts" / install.SCRIPT_FILENAME).read_bytes() == packaged
+
+
+def test_older_fl_version_before_newest_assigns_midi_and_options_to_newest_only(reg):
+    fl_25 = ("Key1", "HKEY_CURRENT_USER", "Software", "Image-Line", "FL Studio 25")
+    older_block = """          <Key Name="FL Studio 25">
+            <Key Name="General">
+              <Key Name="StepSeqForm">
+                <Value Name="AutoSwitchChanFilter" Type="2">1</Value>
+              </Key>
+            </Key>
+            <Key Name="Devices">
+              <Key Name="MIDI input">
+                <Key Name="FLMCP Req">
+                  <Value Name="Type" Type="2">0</Value>
+                  <Value Name="Port" Type="2">9</Value>
+                  <Value Name="Enabled" Type="2">0</Value>
+                </Key>
+              </Key>
+              <Key Name="MIDI output">
+              </Key>
+            </Key>
+          </Key>
+"""
+    xml = FRESH.replace('          <Key Name="FL Studio 26">', older_block + '          <Key Name="FL Studio 26">')
+    reg.write_text(xml, encoding="utf-8")
+
+    first = install.configure_midi()
+    written = reg.read_text(encoding="utf-8")
+    second = install.configure_midi()
+
+    assert first.status == "OK" and "backup written" in first.detail
+    assert second.status == "OK" and "already current" in second.detail
+    assert reg.read_text(encoding="utf-8") == written
+    assert _values(written, (*FL_26, "Devices", "MIDI input", "FLMCP Req")) == {
+        "Type": "-3",
+        "ScriptFolder": install.SCRIPT_NAME,
+        "IDString": "-",
+        "Port": str(install.CONTROL_PORT),
+        "Enabled": "1",
+    }
+    assert _values(written, (*FL_26, "Devices", "MIDI output", "FLMCP Res")) == {
+        "Port": str(install.CONTROL_PORT),
+        "IDString": "-",
+    }
+    assert _values(written, (*FL_26, "General", "StepSeqForm")) == {"AutoSwitchChanFilter": "0"}
+    # The older FL Studio 25 subtree is left untouched.
+    assert _values(written, (*fl_25, "General", "StepSeqForm")) == {"AutoSwitchChanFilter": "1"}
+    assert _values(written, (*fl_25, "Devices", "MIDI input", "FLMCP Req")) == {
+        "Type": "0",
+        "Port": "9",
+        "Enabled": "0",
+    }
+
+
+def test_upgrades_existing_generic_input_controller_and_verifies_full_midi_readback(reg, monkeypatch):
+    generic_input = """              <Key Name="MIDI input">
+                <Key Name="FLMCP Req">
+                  <Value Name="Type" Type="2">0</Value>
+                  <Value Name="Port" Type="2">-1</Value>
+                  <Value Name="Enabled" Type="2">0</Value>
+                </Key>
+                <Key Name="My Real Keyboard">
+                  <Value Name="Port" Type="2">7</Value>
+                </Key>
+              </Key>"""
+    xml = FRESH.replace('              <Key Name="MIDI input">\n              </Key>', generic_input)
+    reg.write_text(xml, encoding="utf-8")
+
+    first = install.configure_midi()
+    written = reg.read_text(encoding="utf-8")
+    second = install.configure_midi()
+
+    assert first.status == "OK" and "backup written" in first.detail
+    assert second.status == "OK" and "already current" in second.detail
+    assert _values(written, (*FL_26, "Devices", "MIDI input", "FLMCP Req")) == {
+        "Type": "-3",
+        "ScriptFolder": install.SCRIPT_NAME,
+        "IDString": "-",
+        "Port": str(install.CONTROL_PORT),
+        "Enabled": "1",
+    }
+    assert _values(written, (*FL_26, "Devices", "MIDI input", "My Real Keyboard")) == {"Port": "7"}
+    assert _values(written, (*FL_26, "Devices", "MIDI output", "FLMCP Res")) == {
+        "Port": str(install.CONTROL_PORT),
+        "IDString": "-",
+    }
+
+    # Final readback must verify the full MIDI assignment, not just FL_OPTIONS.
+    reg.write_text(xml, encoding="utf-8")
+    monkeypatch.setattr(
+        install,
+        "_write_reg_xml",
+        lambda path, data: path.write_text(
+            data.replace(f">{install.SCRIPT_NAME}<", "><"), encoding="utf-8"
+        ),
+    )
+    assert install.configure_midi().status == "FAIL"
+
+
+def test_session_provisioner_forwards_warm_failure_and_honors_installer_exit_code(tmp_path, monkeypatch, capsys):
+    _fake_fl(tmp_path, monkeypatch)
+    ok = install.InstallStep(status="OK", detail="verified")
+    monkeypatch.setattr(install.sound_packs, "install", lambda: ok)
+    monkeypatch.setattr(install.sound_search, "install", lambda: ok)
+    monkeypatch.setattr(
+        install,
+        "warm",
+        lambda: install.InstallStep(status="FAIL", detail="a session's first calls failed: stretch boom"),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        install.main(["--json", "--no-bridge", "--no-clients"])
+    assert exc.value.code == 1
+
+    report = json.loads(capsys.readouterr().out)
+    for name in ("note_script", "controller_script", "sound_packs", "sound_search"):
+        assert report[name]["status"] == "OK"
+    assert report["warm"] == {"status": "FAIL", "detail": "a session's first calls failed: stretch boom"}
+
+    repo_root = Path(__file__).resolve().parents[2]
+    session_ps1 = (repo_root / "scripts" / "windows" / "session-install.ps1").read_text(encoding="utf-8")
+    provision_ps1 = (repo_root / "scripts" / "windows" / "provision.ps1").read_text(encoding="utf-8")
+    assert "$required = 'note_script', 'controller_script', 'sound_packs', 'sound_search', 'warm'" in session_ps1
+    assert "$prop.Value.status -eq 'FAIL'" in session_ps1
+    assert "if ($install.Code -ne 0)" in session_ps1
+    assert "Add-Step 'fl_mcp_install' 'failed'" in session_ps1
+    assert "if ($sessionFailed) { 'failed' } else { 'ok' }" in provision_ps1
 
 
 def test_no_midi_section_warns_not_corrupt(reg):

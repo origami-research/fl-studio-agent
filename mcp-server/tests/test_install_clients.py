@@ -496,8 +496,10 @@ def test_codex_preserves_subtable_env_section_without_duplicate_key(client_home)
     codex_cfg = client_home / ".codex" / "config.toml"
     codex_cfg.parent.mkdir()
     codex_cfg.write_text(
-        '[mcp_servers.fl-studio]\ncommand = "uvx"\nargs = []\nenabled = false\n\n'
-        '[mcp_servers.fl-studio.env]\nFLMCP_FL_LICENSE = "trial"\n',
+        "lit = '''\n[mcp_servers.fl-studio]\n'''\n"
+        "nested = [\n  ['x'],\n]\n\n"
+        "[mcp_servers.'fl-studio']\ncommand = \"uvx\"\nargs = []\nenabled = false\n\n"
+        "[mcp_servers.fl-studio.env]\nFLMCP_FL_LICENSE = \"trial\"\n",
         encoding="utf-8",
     )
 
@@ -505,7 +507,10 @@ def test_codex_preserves_subtable_env_section_without_duplicate_key(client_home)
     second = install.install_mcp_clients()
 
     assert first.status == "OK" and second.status == "OK" and "(already current)" in second.detail
-    assert tomllib.loads(codex_cfg.read_text(encoding="utf-8"))["mcp_servers"]["fl-studio"] == {
+    parsed = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
+    assert parsed["lit"] == "[mcp_servers.fl-studio]\n"
+    assert parsed["nested"] == [["x"]]
+    assert parsed["mcp_servers"]["fl-studio"] == {
         "command": _UVX, "args": _ARGS, "enabled": False, "env": {"FLMCP_FL_LICENSE": "trial"},
     }
 

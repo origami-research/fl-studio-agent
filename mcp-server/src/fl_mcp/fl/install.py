@@ -48,6 +48,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.resources import files
@@ -143,63 +144,11 @@ def mcp_client_configs(home: Path | None = None, *, env: Mapping[str, str] | Non
     return configs
 
 
-def _toml_scan_lines(lines: list[str]) -> tuple[list[tuple[int, str]], list[bool]]:
-    """Return ([(line_index, stripped_header), ...], multiline_continuation_per_line) for valid TOML."""
-    headers: list[tuple[int, str]] = []
-    multiline_cont: list[bool] = []
-    in_multiline: str | None = None
-    bracket_depth = 0
-    for idx, line in enumerate(lines):
-        started_in_multiline = in_multiline is not None
-        multiline_cont.append(started_in_multiline)
-        if not started_in_multiline and bracket_depth == 0:
-            stripped = line.lstrip(" \t")
-            if stripped.startswith("["):
-                headers.append((idx, stripped))
-                continue
-        i = 0
-        while i < len(line):
-            if in_multiline is not None:
-                if in_multiline == '"""' and line[i] == "\\":
-                    i += 2
-                    continue
-                if line.startswith(in_multiline, i):
-                    quote_ch = in_multiline[0]
-                    while i + 3 < len(line) and line[i + 3] == quote_ch:
-                        i += 1
-                    i += 3
-                    in_multiline = None
-                    continue
-                i += 1
-                continue
-            ch = line[i]
-            if ch == "#":
-                break
-            if line.startswith(('"""', "'''"), i):
-                in_multiline = line[i : i + 3]
-                i += 3
-            elif ch == '"':
-                i += 1
-                while i < len(line):
-                    if line[i] == "\\":
-                        i += 2
-                    elif line[i] == '"':
-                        i += 1
-                        break
-                    else:
-                        i += 1
-            elif ch == "'":
-                end_q = line.find("'", i + 1)
-                i = len(line) if end_q == -1 else end_q + 1
-            elif ch == "[":
-                bracket_depth += 1
-                i += 1
-            elif ch == "]":
-                bracket_depth = max(0, bracket_depth - 1)
-                i += 1
-            else:
-                i += 1
-    return headers, multiline_cont
+def _toml_ok(text: str) -> bool:
+    with contextlib.suppress(tomllib.TOMLDecodeError):
+        tomllib.loads(text)
+        return True
+    return False
 
 
 def _toml_key(key: str) -> str:
@@ -219,24 +168,24 @@ def _toml_value(val: object) -> str:
 
 
 def _upsert_toml_server(raw: str, root_key: str, server_key: str, entry: Mapping[str, object]) -> str:
-    lines = raw.splitlines() if raw else []
-    headers, multiline_cont = _toml_scan_lines(lines) if lines else ([], [])
-    q_srv = rf"(?:{re.escape(server_key)}|\"{re.escape(server_key)}\"|'{re.escape(server_key)}')"
-    target_re = re.compile(rf"^\[\s*{re.escape(root_key)}\s*\.\s*{q_srv}\s*\]\s*(?:#.*)?$")
-    sub_re = re.compile(
-        rf"^\[\[?\s*{re.escape(root_key)}\s*\.\s*{q_srv}\s*\.\s*([A-Za-z0-9_-]+|\"(?:\\.|[^\"\\])*\"|'[^']*')"
-    )
-    subkeys = {
-        next(iter(tomllib.loads(f"{m.group(1)} = 1"))) for _, s in headers if (m := sub_re.match(s))
-    } - {"command", "args"}
-    block = [f"[{root_key}.{server_key}]", *(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in entry.items() if k not in subkeys)]
-    if not raw:
+    lines = raw.splitlines()
+    parsed = [
+        (i, tomllib.loads(s).get(root_key, {}).get(server_key))
+        for i, line in enumerate(lines)
+        if (s := line.lstrip(" \t")).startswith("[") and _toml_ok("\n".join(lines[:i]))
+    ]
+    subkeys = {next(iter(srv)) for _, srv in parsed if isinstance(srv, dict) and srv} - {"command", "args"}
+    block = [
+        f"[{_toml_key(root_key)}.{_toml_key(server_key)}]",
+        *(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in entry.items() if k not in subkeys),
+    ]
+    if not raw.strip():
         return "\n".join(block) + "\n"
-    for pos, (start, stripped) in enumerate(headers):
-        if not target_re.match(stripped):
+    for pos, (start, srv) in enumerate(parsed):
+        if srv != {}:
             continue
-        end = headers[pos + 1][0] if pos + 1 < len(headers) else len(lines)
-        while end > start + 1 and not multiline_cont[end - 1] and lines[end - 1].lstrip(" \t")[:1] in ("", "#"):
+        end = parsed[pos + 1][0] if pos + 1 < len(parsed) else len(lines)
+        while end > start + 1 and lines[end - 1].lstrip(" \t")[:1] in ("", "#") and _toml_ok("\n".join(lines[start : end - 1])):
             end -= 1
         return "\n".join([*lines[:start], *block, *lines[end:]]) + "\n"
     return raw.rstrip("\r\n") + "\n\n" + "\n".join(block) + "\n"
@@ -336,10 +285,6 @@ def _warn(detail: str) -> InstallStep:
     return InstallStep(status="WARN", detail=detail)
 
 
-def script_dir() -> Path | None:
-    return piano_roll_scripts_dir()
-
-
 def _place(dest: Path, data: bytes) -> InstallStep:
     """Write ``data`` to ``dest`` unless it is already exactly that; say which."""
     if dest.is_file() and dest.read_bytes() == data:
@@ -351,7 +296,7 @@ def _place(dest: Path, data: bytes) -> InstallStep:
 
 def install_note_script() -> InstallStep:
     """Copy the packaged piano-roll script into Settings/Piano roll scripts/."""
-    target_dir = script_dir()
+    target_dir = piano_roll_scripts_dir()
     if target_dir is None:
         searched = "\n  ".join(str(p) for p in fl_settings_dirs()) or "(none)"
         raise FileNotFoundError(
@@ -378,29 +323,6 @@ def install_agent_project() -> InstallStep:
     existed = target.is_file()
     make_agent_project.create()
     return InstallStep(status="OK", detail=f"{target} ({'already present' if existed else 'created'})")
-
-
-def _set_int_value(data: str, key_name: str, value_name: str, new_value: int) -> tuple[str, bool]:
-    """Set <Value Name="value_name" Type="2">N</Value> inside the given key's
-    own block only. The body matcher `(?:(?!</Key>).)*?` refuses to cross a
-    </Key>, so a missing value in this key can never make the match overreach
-    into a later, unrelated device's key. Returns (data, matched).
-    """
-    pattern = (
-        r'(<Key Name="' + re.escape(key_name) + r'">(?:(?!</Key>).)*?'
-        r'<Value Name="' + re.escape(value_name) + r'" Type="2">)-?\d+(</Value>)'
-    )
-    data, n = re.subn(pattern, r"\g<1>" + str(new_value) + r"\g<2>", data, count=1, flags=re.DOTALL)
-    return data, bool(n)
-
-
-def _remove_numbered_port_keys(data: str, port_name: str) -> tuple[str, int]:
-    """Remove FL's duplicate virtual-port registry entries, never a real device."""
-    pattern = (
-        r'\s*<Key Name="' + re.escape(port_name) + r' #\d+">'
-        r'(?:(?!</Key>).)*?</Key>'
-    )
-    return re.subn(pattern, "", data, flags=re.DOTALL)
 
 
 IMAGE_LINE_KEY = r"Software\Image-Line"
@@ -463,13 +385,16 @@ class CurrentUserRegistry:
 # of "FLMCP Res", so that output is parked on another port.
 PARKED_PORT = CONTROL_PORT + 1
 
-# What FL 2026 for Windows itself writes (REG_SZ, read back from a hand
-# assignment): the reg.xml fields, under <FL Studio N>\Devices.
-WINDOWS_ASSIGNMENT: dict[str, dict[str, str]] = {
+# What FL 2026 itself writes (Type="2" in reg.xml on macOS, REG_SZ on Windows)
+# under <FL Studio N>\Devices for a hand assignment.
+MACOS_ASSIGNMENT: dict[str, dict[str, str]] = {
     rf"Devices\MIDI input\{REQ_PORT_NAME}": {
         "Type": "-3", "ScriptFolder": SCRIPT_NAME, "IDString": "-", "Port": str(CONTROL_PORT), "Enabled": "1",
     },
     rf"Devices\MIDI output\{RES_PORT_NAME}": {"Port": str(CONTROL_PORT), "IDString": "-"},
+}
+WINDOWS_ASSIGNMENT: dict[str, dict[str, str]] = {
+    **MACOS_ASSIGNMENT,
     rf"Devices\MIDI output\{REQ_PORT_NAME}": {"Port": str(PARKED_PORT), "IDString": "-"},
 }
 
@@ -549,14 +474,8 @@ def configure_midi_registry(registry: FLRegistry) -> InstallStep:
 
 def configure_midi() -> InstallStep:
     """Write the FLMCP controller assignment and FL_OPTIONS into FL's registry
-    (FL closed): reg.xml on macOS, configure_midi_registry on Windows.
-
-    Idempotent. If the FLMCP input/output keys are absent, they are inserted
-    into the MIDI input/output sections. If present, the input and output Port
-    values are normalized to CONTROL_PORT (they must agree for FL to route
-    request/response) and the input Enabled flag is set. Never raises on a
-    missing/oddly-shaped reg.xml and never edits outside the FLMCP keys -
-    returns WARN so the installer can fall back to a one-time manual assignment.
+    (FL closed): the newest ``FL Studio <N>`` subtree in reg.xml on macOS, or
+    configure_midi_registry on Windows, then verify readback.
     """
     if fl_process_running():
         return _warn("FL Studio is running; close it before changing its MIDI registry")
@@ -565,120 +484,139 @@ def configure_midi() -> InstallStep:
     reg_xml = reg_xml_path()
     if not reg_xml.is_file():
         return _warn(f"reg.xml not found at {reg_xml}; assign the controller once in FL's MIDI settings")
-    original = data = reg_xml.read_text(encoding="utf-8")
-
-    input_key = (
-        f'<Key Name="{REQ_PORT_NAME}">\n'
-        f'                  <Value Name="Type" Type="2">-3</Value>\n'
-        f'                  <Value Name="ScriptFolder" Type="2">{SCRIPT_NAME}</Value>\n'
-        f'                  <Value Name="IDString" Type="2">-</Value>\n'
-        f'                  <Value Name="Port" Type="2">{CONTROL_PORT}</Value>\n'
-        f'                  <Value Name="Enabled" Type="2">1</Value>\n'
-        f'                </Key>'
-    )
-    output_key = (
-        f'<Key Name="{RES_PORT_NAME}">\n'
-        f'                  <Value Name="Port" Type="2">{CONTROL_PORT}</Value>\n'
-        f'                  <Value Name="IDString" Type="2">-</Value>\n'
-        f'                </Key>'
-    )
-
-    data, _ = _remove_numbered_port_keys(data, REQ_PORT_NAME)
-    data, _ = _remove_numbered_port_keys(data, RES_PORT_NAME)
-    enabled_missing = False
-
-    # --- input key ---
-    if f'<Key Name="{REQ_PORT_NAME}">' in data:
-        data, ok = _set_int_value(data, REQ_PORT_NAME, "Port", CONTROL_PORT)
-        if not ok:
-            return _warn(f"{REQ_PORT_NAME} key present but has no Port value; "
-                         "unexpected reg.xml shape - assign the controller once in FL")
-        data, enabled_ok = _set_int_value(data, REQ_PORT_NAME, "Enabled", 1)
-        enabled_missing = not enabled_ok  # an OK below must not overclaim this
-    else:
-        data, n = re.subn(r'(<Key Name="MIDI input">\s*)',
-                          r'\g<1>' + input_key + "\n                ", data, count=1)
-        if not n:
-            return _warn('could not locate <Key Name="MIDI input"> in reg.xml; assign controller once in FL')
-
-    # --- output key ---
-    if f'<Key Name="{RES_PORT_NAME}">' in data:
-        data, ok = _set_int_value(data, RES_PORT_NAME, "Port", CONTROL_PORT)
-        if not ok:
-            return _warn(f"{RES_PORT_NAME} key present but has no Port value; "
-                         "unexpected reg.xml shape - assign the controller once in FL")
-    else:
-        data, n = re.subn(r'(<Key Name="MIDI output">\s*)',
-                          r'\g<1>' + output_key + "\n                ", data, count=1)
-        if not n:
-            return _warn('could not locate <Key Name="MIDI output"> in reg.xml; assign controller once in FL')
-
-    data = _set_fl_options(data)
-    if data is None:
-        return _warn("reg.xml has no FL Studio <N> key; start FL once, then rerun the install")
-    if enabled_missing:
-        if data != original:
-            _write_reg_xml(reg_xml, data)
-        return _warn(f"ports assigned, but {REQ_PORT_NAME} has no Enabled value to set; "
-                     "check the controller is enabled in FL's MIDI settings")
-    if data == original:
+    original = reg_xml.read_text(encoding="utf-8")
+    state = _reg_xml_state(original)
+    if state == "ok":
         return _ok("reg.xml; already current")
+    if state != "stale":
+        return _warn("reg.xml has no FL Studio <N> key; start FL once, then rerun the install")
+    data = _patch_reg_xml(original)
+    if _reg_xml_state(data) != "ok":
+        return _warn("unexpected reg.xml shape; assign the controller once in FL's MIDI settings")
     _write_reg_xml(reg_xml, data)
-    if _set_fl_options(stored := reg_xml.read_text(encoding="utf-8")) != stored:
-        return InstallStep(status="FAIL", detail=f"{reg_xml} reads back without {FL_OPTIONS}")
+    if _reg_xml_state(reg_xml.read_text(encoding="utf-8")) != "ok":
+        return InstallStep(status="FAIL", detail=f"{reg_xml} did not read back the MIDI assignment and {FL_OPTIONS}")
     return _ok("reg.xml; backup written")
 
 
-_REG_XML_TAG = re.compile(r'<Key Name="([^"]*)">|</Key>')
+_REG_XML_TAG = re.compile(r'<Key\s+Name="([^"]*)"\s*(/)?>|</Key>')
+_DUP_PORT_RE = re.compile(rf"(?:{re.escape(REQ_PORT_NAME)}|{re.escape(RES_PORT_NAME)}) #\d+")
+
+
+def _xml_subkey(node: ET.Element, parts: tuple[str, ...] | list[str]) -> ET.Element | None:
+    cur: ET.Element | None = node
+    for part in parts:
+        cur = next((k for k in cur.findall("Key") if k.get("Name") == part), None) if cur is not None else None
+    return cur
+
+
+def _reg_xml_state(text: str) -> Literal["ok", "stale", "no_fl", "invalid"]:
+    try:
+        xml_root = ET.fromstring(text)
+    except ET.ParseError:
+        return "invalid"
+    seen: set[tuple[str, ...]] = set()
+    versions: list[tuple[int, tuple[str, ...], ET.Element]] = []
+
+    def walk(node: ET.Element, path: tuple[str, ...] = ()) -> None:
+        for child in node.findall("Key"):
+            cur = (*path, child.get("Name", ""))
+            if cur not in seen:
+                seen.add(cur)
+                if len(cur) > 1 and cur[-2] == "Image-Line" and (m := _FL_SETTINGS_KEY.fullmatch(cur[-1])):
+                    versions.append((int(m.group(1)), cur, child))
+            walk(child, cur)
+
+    walk(xml_root)
+    if not versions:
+        return "no_fl"
+    _, _, fl_node = max(versions, key=lambda item: (item[0], item[1]))
+    for section in ("MIDI input", "MIDI output"):
+        sec = _xml_subkey(fl_node, ("Devices", section))
+        if sec is not None and any(_DUP_PORT_RE.fullmatch(k.get("Name", "")) for k in sec.findall("Key")):
+            return "stale"
+    for subkey, expected in {**MACOS_ASSIGNMENT, **FL_OPTIONS}.items():
+        target = _xml_subkey(fl_node, subkey.split("\\"))
+        if target is None:
+            return "stale"
+        for name, val in expected.items():
+            matches = [v for v in target.findall("Value") if v.get("Name") == name]
+            if len(matches) != 1 or matches[0].get("Type") != "2" or (matches[0].text or "") != val:
+                return "stale"
+    return "ok"
 
 
 def _reg_xml_keys(data: str) -> dict[tuple[str, ...], tuple[int, int]]:
-    """Each key's path of names from the top and the span of its body, by tag
-    depth (the first of duplicate paths)."""
+    """Each key's path of names from the top and the span of its body, by tag depth."""
     spans: dict[tuple[str, ...], tuple[int, int]] = {}
     open_keys: list[tuple[str, int]] = []
     for m in _REG_XML_TAG.finditer(data):
         if m.group(1) is not None:
-            open_keys.append((m.group(1), m.end()))
+            if m.group(2) != "/":
+                open_keys.append((m.group(1), m.end()))
         elif open_keys:
             path = tuple(name for name, _ in open_keys)
             spans.setdefault(path, (open_keys.pop()[1], m.start()))
     return spans
 
 
-def _own_value(data: str, body: tuple[int, int], name: str) -> re.Match[str] | None:
-    """The key's own <Value Name=name>, never one in a key nested inside it."""
+def _own_values(data: str, body: tuple[int, int], name: str) -> list[re.Match[str]]:
+    """The key's own <Value Name=name> elements, never one in a key nested inside it."""
     depth = 0
-    pattern = re.compile(r'<Key Name="[^"]*">|</Key>|<Value Name="' + re.escape(name) + r'" Type="\d+">[^<]*</Value>')
+    found: list[re.Match[str]] = []
+    pattern = re.compile(
+        r'<Key\s+Name="[^"]*"\s*(/)?>|</Key>|'
+        r'<Value\s+Name="' + re.escape(name) + r'"[^>]*?(?:\s*/>|>[^<]*</Value>)'
+    )
     for m in pattern.finditer(data, *body):
-        if m.group().startswith("<Value") and depth == 0:
-            return m
-        depth += 1 if m.group().startswith("<Key") else -1 if m.group() == "</Key>" else 0
-    return None
+        tok = m.group()
+        if tok.startswith("<Value") and depth == 0:
+            found.append(m)
+        elif tok.startswith("<Key") and m.group(1) != "/":
+            depth += 1
+        elif tok == "</Key>":
+            depth -= 1
+    return found
 
 
-def _set_fl_options(data: str) -> str | None:
-    """reg.xml with FL_OPTIONS set under the newest FL Studio <N> key, creating
-    the keys they live in; None when FL never wrote its settings key."""
+def _patch_reg_xml(data: str) -> str:
+    """Set MACOS_ASSIGNMENT and FL_OPTIONS inside the newest FL Studio <N> key."""
+    data = re.sub(r'<Key\s+Name="(FL Studio \d+)"\s*/>', r'<Key Name="\1"></Key>', data)
     versions = [(int(m.group(1)), path) for path in _reg_xml_keys(data)
                 if len(path) > 1 and path[-2] == "Image-Line" and (m := _FL_SETTINGS_KEY.fullmatch(path[-1]))]
-    if not versions:
-        return None
     root = max(versions)[1]
-    for subkey, values in FL_OPTIONS.items():
+    r0, r1 = _reg_xml_keys(data)[root]
+    target_names = "|".join(
+        re.escape(part) for sub in (*MACOS_ASSIGNMENT, *FL_OPTIONS) for part in sub.split("\\")
+    )
+    body = re.sub(rf'<Key\s+Name="({target_names})"\s*/>', r'<Key Name="\1"></Key>', data[r0:r1])
+    body = re.sub(
+        rf'\s*<Key\s+Name="{_DUP_PORT_RE.pattern}"(?:\s*/>|>(?:(?!</Key>).)*?</Key>)', "", body, flags=re.DOTALL
+    )
+    data = data[:r0] + body + data[r1:]
+    for subkey, values in {**MACOS_ASSIGNMENT, **FL_OPTIONS}.items():
         path = root + tuple(subkey.split("\\"))
+        spans = _reg_xml_keys(data)
+        if path not in spans:
+            have = max(i for i in range(len(path)) if path[:i] in spans)
+            block = "".join(f'\n<Value Name="{k}" Type="2">{v}</Value>' for k, v in values.items())
+            for key in reversed(path[have:]):
+                block = f'\n<Key Name="{key}">{block}\n</Key>'
+            pos = spans[path[:have]][0]
+            data = data[:pos] + block + data[pos:]
+            continue
         for name, value in values.items():
             spans = _reg_xml_keys(data)
             element = f'<Value Name="{name}" Type="2">{value}</Value>'
-            if path in spans:
-                own = _own_value(data, spans[path], name)
-                start, end = own.span() if own else (spans[path][0], spans[path][0])
-                data = data[:start] + (element if own else "\n" + element) + data[end:]
-                continue
-            have = max(i for i in range(len(path)) if path[:i] in spans)
-            for key in reversed(path[have:]):
-                element = f'\n<Key Name="{key}">{element}\n</Key>'
-            data = data[:spans[path[:have]][0]] + element + data[spans[path[:have]][0]:]
+            matches = _own_values(data, spans[path], name)
+            if matches:
+                for extra in reversed(matches[1:]):
+                    data = data[: extra.start()] + data[extra.end() :]
+                first = matches[0]
+                data = data[: first.start()] + element + data[first.end() :]
+            else:
+                pos = spans[path][1]
+                data = data[:pos] + element + "\n" + data[pos:]
     return data
 
 
