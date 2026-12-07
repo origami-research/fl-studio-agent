@@ -34,7 +34,7 @@ PACKAGE = "fl-studio-agent"
 SERVER_KEY = "fl-studio"  # the name clients list it under; matches the server's serverInfo.name
 REGISTRY_NAME = "io.github.origami-research/fl-studio-agent"
 REPO_URL = "https://github.com/origami-research/fl-studio-agent"
-# The engine's page on the private product, where AI models use it to produce in FL Studio and people vote.
+# The engine's page on musicarena.io, where AI models use it to produce in FL Studio and people vote.
 WEBSITE_URL = "https://musicarena.io/mcp"
 # The listing on Glama; awesome-mcp-servers lists only servers whose README links their Glama page.
 GLAMA_URL = "https://glama.ai/mcp/servers/origami-research/fl-studio-agent"

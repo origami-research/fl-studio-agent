@@ -40,7 +40,7 @@ def test_install_sh_is_executable_and_valid_posix_syntax():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX sh tests run on macOS and Linux")
-def test_install_sh_runs_uvx_with_forwarded_args_and_prints_finish_steps(tmp_path):
+def test_install_sh_runs_uvx_with_forwarded_args_without_duplicate_footer(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     bin_dir = _base_bin(tmp_path, "Darwin")
@@ -64,8 +64,7 @@ def test_install_sh_runs_uvx_with_forwarded_args_and_prints_finish_steps(tmp_pat
         "fl-mcp-install",
         "--no-bridge",
     ]
-    assert f'open "{home}/Documents/Image-Line/FL Studio/Projects/FLMCP Agent.flp"' in res.stdout
-    assert "Claude Desktop, Claude Code, Codex, Antigravity, OpenCode, Cursor, VS Code, or Windsurf" in res.stdout
+    assert res.stdout == ""
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX sh tests run on macOS and Linux")

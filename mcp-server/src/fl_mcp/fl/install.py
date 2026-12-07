@@ -93,12 +93,19 @@ class McpClientSpec:
     def is_present(self) -> bool:
         return self.detect_dir.is_dir() or (self.also_if_file and self.path.is_file())
 
-    def server_entry(self, uvx_cmd: str, *, opencode_v2: bool = False) -> dict[str, object]:
+    def server_entry(
+        self, uvx_cmd: str, existing: Mapping[str, object] | None = None, *, opencode_v2: bool = False
+    ) -> dict[str, object]:
+        prior = dict(existing) if isinstance(existing, Mapping) else {}
         if self.fmt == "opencode":
-            entry: dict[str, object] = {"type": "local", "command": [uvx_cmd, *MCP_SERVER_ARGS]}
-            return entry if opencode_v2 else {**entry, "enabled": True, "timeout": OPENCODE_TIMEOUT_MS}
-        base: dict[str, object] = {"command": uvx_cmd, "args": list(MCP_SERVER_ARGS)}
-        return {"type": "stdio", **base} if self.with_stdio_type else base
+            owned: dict[str, object] = {"type": "local", "command": [uvx_cmd, *MCP_SERVER_ARGS]}
+            defaults: dict[str, object] = {} if opencode_v2 else {"enabled": True, "timeout": OPENCODE_TIMEOUT_MS}
+        else:
+            owned = {"command": uvx_cmd, "args": list(MCP_SERVER_ARGS)}
+            if self.with_stdio_type:
+                owned = {"type": "stdio", **owned}
+            defaults = {}
+        return {**owned, **{k: v for k, v in {**defaults, **prior}.items() if k not in owned}}
 
 
 def mcp_client_configs(home: Path | None = None, *, env: Mapping[str, str] | None = None) -> list[McpClientSpec]:
@@ -117,31 +124,12 @@ def mcp_client_configs(home: Path | None = None, *, env: Mapping[str, str] | Non
         claude_dir = app_support / "Claude"
         configs.append(McpClientSpec("Claude Desktop", claude_dir / "claude_desktop_config.json", claude_dir))
     configs.extend((
+        McpClientSpec("Claude Code", base / ".claude.json", base / ".claude", also_if_file=True, with_stdio_type=True),
+        McpClientSpec("Codex", base / ".codex" / "config.toml", base / ".codex", fmt="toml", root_key="mcp_servers"),
+        McpClientSpec("Antigravity", base / ".gemini" / "config" / "mcp_config.json", base / ".gemini"),
         McpClientSpec(
-            "Claude Code",
-            base / ".claude.json",
-            base / ".claude",
-            also_if_file=True,
-            with_stdio_type=True,
-        ),
-        McpClientSpec(
-            "Codex",
-            base / ".codex" / "config.toml",
-            base / ".codex",
-            fmt="toml",
-            root_key="mcp_servers",
-        ),
-        McpClientSpec(
-            "Antigravity",
-            base / ".gemini" / "config" / "mcp_config.json",
-            base / ".gemini",
-        ),
-        McpClientSpec(
-            "OpenCode",
-            base / ".config" / "opencode" / "opencode.json",
-            base / ".config" / "opencode",
-            fmt="opencode",
-            root_key="mcp",
+            "OpenCode", base / ".config" / "opencode" / "opencode.json", base / ".config" / "opencode",
+            fmt="opencode", root_key="mcp",
         ),
         McpClientSpec("Cursor", base / ".cursor" / "mcp.json", base / ".cursor"),
     ))
@@ -214,111 +202,100 @@ def _toml_scan_lines(lines: list[str]) -> tuple[list[tuple[int, str]], list[bool
     return headers, multiline_cont
 
 
+def _toml_key(key: str) -> str:
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else json.dumps(key, ensure_ascii=False)
+
+
+def _toml_value(val: object) -> str:
+    if isinstance(val, float) and (val != val or val in (float("inf"), float("-inf"))):
+        return str(val)
+    if isinstance(val, bool | int | float | str):
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, list):
+        return f"[{', '.join(_toml_value(item) for item in val)}]"
+    if isinstance(val, Mapping):
+        return "{ " + ", ".join(f"{_toml_key(str(k))} = {_toml_value(v)}" for k, v in val.items()) + " }" if val else "{}"
+    return str(val.isoformat()) if hasattr(val, "isoformat") else json.dumps(str(val), ensure_ascii=False)
+
+
 def _upsert_toml_server(raw: str, root_key: str, server_key: str, entry: Mapping[str, object]) -> str:
-    block_lines = [f"[{root_key}.{server_key}]"]
-    for key, val in entry.items():
-        if isinstance(val, list):
-            block_lines.append(f"{key} = [{', '.join(json.dumps(item) for item in val)}]")
-        else:
-            block_lines.append(f"{key} = {json.dumps(val)}")
-    if not raw:
-        return "\n".join(block_lines) + "\n"
-    lines = raw.splitlines()
-    headers, multiline_cont = _toml_scan_lines(lines)
-    target_re = re.compile(
-        rf"^\[\s*{re.escape(root_key)}\s*\.\s*"
-        rf"(?:{re.escape(server_key)}|\"{re.escape(server_key)}\"|'{re.escape(server_key)}')"
-        rf"\s*\]\s*(?:#.*)?$"
+    lines = raw.splitlines() if raw else []
+    headers, multiline_cont = _toml_scan_lines(lines) if lines else ([], [])
+    q_srv = rf"(?:{re.escape(server_key)}|\"{re.escape(server_key)}\"|'{re.escape(server_key)}')"
+    target_re = re.compile(rf"^\[\s*{re.escape(root_key)}\s*\.\s*{q_srv}\s*\]\s*(?:#.*)?$")
+    sub_re = re.compile(
+        rf"^\[\[?\s*{re.escape(root_key)}\s*\.\s*{q_srv}\s*\.\s*([A-Za-z0-9_-]+|\"(?:\\.|[^\"\\])*\"|'[^']*')"
     )
+    subkeys = {
+        next(iter(tomllib.loads(f"{m.group(1)} = 1"))) for _, s in headers if (m := sub_re.match(s))
+    } - {"command", "args"}
+    block = [f"[{root_key}.{server_key}]", *(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in entry.items() if k not in subkeys)]
+    if not raw:
+        return "\n".join(block) + "\n"
     for pos, (start, stripped) in enumerate(headers):
         if not target_re.match(stripped):
             continue
-        next_hdr = headers[pos + 1][0] if pos + 1 < len(headers) else len(lines)
-        end = next_hdr
-        while end > start + 1 and not multiline_cont[end - 1]:
-            tail = lines[end - 1].lstrip(" \t")
-            if tail == "" or tail.startswith("#"):
-                end -= 1
-            else:
-                break
-        merged = [*lines[:start], *block_lines, *lines[end:]]
-        return "\n".join(merged) + "\n"
-    return raw.rstrip("\r\n") + "\n\n" + "\n".join(block_lines) + "\n"
+        end = headers[pos + 1][0] if pos + 1 < len(headers) else len(lines)
+        while end > start + 1 and not multiline_cont[end - 1] and lines[end - 1].lstrip(" \t")[:1] in ("", "#"):
+            end -= 1
+        return "\n".join([*lines[:start], *block, *lines[end:]]) + "\n"
+    return raw.rstrip("\r\n") + "\n\n" + "\n".join(block) + "\n"
+
+
+def _is_opencode_v2(root_map: Mapping[str, object]) -> bool:
+    sv = root_map.get("servers")
+    return isinstance(sv, dict) and not ({"type", "command", "url"} & sv.keys())
 
 
 def _install_one_mcp_client(spec: McpClientSpec, uvx_cmd: str) -> tuple[Literal["ok", "warn", "fail"], str]:
     path = spec.path
     existed = path.is_file()
+    raw, doc = "", {}
     if existed:
         try:
             raw = path.read_text(encoding="utf-8")
-        except OSError as exc:
-            return "warn", f"{spec.label} ({path}): could not read ({exc}); left untouched"
-        if spec.fmt == "toml":
-            try:
-                doc = tomllib.loads(raw)
-            except tomllib.TOMLDecodeError as exc:
-                return "warn", f"{spec.label} ({path}): invalid TOML ({exc}); left untouched"
-        else:
-            try:
-                doc = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                return "warn", f"{spec.label} ({path}): invalid JSON ({exc.msg}); left untouched"
+            doc = tomllib.loads(raw) if spec.fmt == "toml" else json.loads(raw)
+        except (OSError, tomllib.TOMLDecodeError, json.JSONDecodeError) as exc:
+            return "warn", f"{spec.label} ({path}): could not parse ({exc}); left untouched"
         if not isinstance(doc, dict) or (spec.root_key in doc and not isinstance(doc[spec.root_key], dict)):
             return "warn", f"{spec.label} ({path}): expected {spec.root_key} map; left untouched"
-        if (
-            spec.fmt == "opencode"
-            and isinstance(doc.get(spec.root_key), dict)
-            and "servers" in doc[spec.root_key]
-            and not isinstance(doc[spec.root_key]["servers"], dict)
-        ):
+        if spec.fmt == "opencode" and not isinstance(doc.get(spec.root_key, {}).get("servers", {}), dict):
             return "warn", f"{spec.label} ({path}): expected {spec.root_key}.servers map; left untouched"
     elif path.exists():
         return "warn", f"{spec.label} ({path}): not a regular file; left untouched"
-    else:
-        raw = ""
-        doc = {}
 
     root_map = doc.get(spec.root_key) or {}
-    opencode_v2 = spec.fmt == "opencode" and isinstance(root_map.get("servers"), dict)
-    entry = spec.server_entry(uvx_cmd, opencode_v2=opencode_v2)
+    opencode_v2 = spec.fmt == "opencode" and _is_opencode_v2(root_map)
     servers = root_map["servers"] if opencode_v2 else root_map
-    if servers.get(MCP_SERVER_KEY) == entry:
+    existing = servers.get(MCP_SERVER_KEY)
+    entry = spec.server_entry(uvx_cmd, existing if isinstance(existing, dict) else None, opencode_v2=opencode_v2)
+    if existing == entry:
         return "ok", f"{spec.label}: {path} (already current)"
 
     if spec.fmt == "toml":
         rendered = _upsert_toml_server(raw, spec.root_key, MCP_SERVER_KEY, entry)
-        if existed and rendered == raw:
-            return "ok", f"{spec.label}: {path} (already current)"
         try:
             tomllib.loads(rendered)
         except tomllib.TOMLDecodeError as exc:
             return "warn", f"{spec.label} ({path}): could not update {MCP_SERVER_KEY} table ({exc}); left untouched"
-    elif opencode_v2:
-        updated = {**doc, spec.root_key: {**root_map, "servers": {**servers, MCP_SERVER_KEY: entry}}}
-        rendered = json.dumps(updated, indent=2) + "\n"
     else:
-        updated = {**doc, spec.root_key: {**servers, MCP_SERVER_KEY: entry}}
-        rendered = json.dumps(updated, indent=2) + "\n"
+        next_servers = {**servers, MCP_SERVER_KEY: entry}
+        next_root = {**root_map, "servers": next_servers} if opencode_v2 else next_servers
+        rendered = json.dumps({**doc, spec.root_key: next_root}, indent=2) + "\n"
 
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         if existed:
             shutil.copy2(path, path.with_name(f"{path.name}.bak"))
         path.write_text(rendered, encoding="utf-8")
-        readback_raw = path.read_text(encoding="utf-8")
-        stored = tomllib.loads(readback_raw) if spec.fmt == "toml" else json.loads(readback_raw)
+        readback = path.read_text(encoding="utf-8")
+        stored = tomllib.loads(readback) if spec.fmt == "toml" else json.loads(readback)
     except OSError as exc:
         return "warn", f"{spec.label} ({path}): could not write ({exc})"
 
     stored_root = stored.get(spec.root_key, {})
     stored_servers = stored_root.get("servers", {}) if opencode_v2 else stored_root
-    stored_entry = stored_servers.get(MCP_SERVER_KEY)
-    if spec.fmt == "toml":
-        ok = isinstance(stored_entry, dict) and {k: stored_entry.get(k) for k in entry} == entry
-    else:
-        ok = stored_entry == entry
-    if not ok:
+    if stored_servers.get(MCP_SERVER_KEY) != entry:
         return "fail", f"{path} did not read back the {MCP_SERVER_KEY} entry"
     return "ok", f"{spec.label}: {path} ({'installed, backup written' if existed else 'installed'})"
 

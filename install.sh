@@ -2,11 +2,11 @@
 # One-command macOS setup for FL Studio Agent:
 #   curl -fsSL https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.sh | sh
 #
-# Ensures uv is installed, runs fl-mcp-install (FL scripts, MIDI assignment,
+# Ensures uv is installed and runs fl-mcp-install (FL scripts, MIDI assignment,
 # checksum-verified Bridge plugin, CC0 sound packs, CLAP + Spleeter models,
 # FLMCP Agent.flp, and detected MCP clients: Claude Desktop, Claude Code, Codex,
-# Antigravity, OpenCode, Cursor, VS Code, and Windsurf), and prints the two-step launch
-# hint. Safe to rerun; close FL Studio first.
+# Antigravity, OpenCode, Cursor, VS Code, and Windsurf). Safe to rerun; close FL
+# Studio first.
 set -eu
 
 os="$(uname -s)"
@@ -44,16 +44,3 @@ if ! command -v uvx >/dev/null 2>&1; then
 fi
 
 uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install "$@"
-
-json_mode=false
-for arg in "$@"; do
-  if [ "$arg" = "--json" ]; then
-    json_mode=true
-  fi
-done
-
-if [ "$json_mode" = false ]; then
-  printf '\nReady:\n'
-  printf '  1. Open FLMCP Agent.flp in FL Studio: open "%s/Documents/Image-Line/FL Studio/Projects/FLMCP Agent.flp"\n' "$HOME"
-  printf '  2. Start or restart your MCP client (Claude Desktop, Claude Code, Codex, Antigravity, OpenCode, Cursor, VS Code, or Windsurf) and ask for a track.\n'
-fi

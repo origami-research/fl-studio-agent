@@ -442,6 +442,74 @@ def test_upgrades_bare_uvx_to_resolved_path_and_rerun_is_already_current(client_
     assert claude_cfg.with_name("claude_desktop_config.json.bak").read_text(encoding="utf-8") == before
 
 
+def test_reinstall_preserves_user_env_enabled_timeout_across_json_toml_and_opencode(client_home):
+    trial_env = {"FLMCP_FL_LICENSE": "trial"}
+    claude_cfg = client_home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+    code_cfg = client_home / ".claude.json"
+    agy_cfg = client_home / ".gemini" / "config" / "mcp_config.json"
+    codex_cfg = client_home / ".codex" / "config.toml"
+    opencode_cfg = client_home / ".config" / "opencode" / "opencode.json"
+
+    claude_before = json.dumps({"mcpServers": {"fl-studio": {"command": "uvx", "args": _ARGS, "env": trial_env}}})
+    codex_before = (
+        '[mcp_servers.fl-studio]\ncommand = "uvx"\nargs = ["--python", "3.11", "fl-studio-agent"]\n'
+        'enabled = false\nenv = { FLMCP_FL_LICENSE = "trial" }\n'
+    )
+    for path, content in (
+        (claude_cfg, claude_before),
+        (code_cfg, json.dumps({"mcpServers": {"fl-studio": {"command": "/old/uvx", "args": [], "env": trial_env}}})),
+        (agy_cfg, json.dumps({"mcpServers": {"fl-studio": {"command": "uvx", "args": _ARGS, "env": trial_env, "disabled": True}}})),
+        (codex_cfg, codex_before),
+        (
+            opencode_cfg,
+            json.dumps({
+                "mcp": {
+                    "servers": {"type": "local", "command": ["npx", "other"], "enabled": True},
+                    "fl-studio": {"type": "local", "command": ["uvx", *_ARGS], "enabled": False, "timeout": 600000, "environment": trial_env},
+                }
+            }),
+        ),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    first = install.install_mcp_clients()
+    snapshots = {p: p.read_text(encoding="utf-8") for p in (claude_cfg, code_cfg, agy_cfg, codex_cfg, opencode_cfg)}
+    second = install.install_mcp_clients()
+
+    assert first.status == "OK" and first.detail.count("installed, backup written") == 5
+    assert second.status == "OK" and second.detail.count("(already current)") == 5
+    assert {p: p.read_text(encoding="utf-8") for p in snapshots} == snapshots
+    assert claude_cfg.with_name("claude_desktop_config.json.bak").read_text(encoding="utf-8") == claude_before
+    assert codex_cfg.with_name("config.toml.bak").read_text(encoding="utf-8") == codex_before
+    assert json.loads(snapshots[claude_cfg])["mcpServers"]["fl-studio"] == {"command": _UVX, "args": _ARGS, "env": trial_env}
+    assert json.loads(snapshots[code_cfg])["mcpServers"]["fl-studio"] == {"type": "stdio", "command": _UVX, "args": _ARGS, "env": trial_env}
+    assert json.loads(snapshots[agy_cfg])["mcpServers"]["fl-studio"] == {"command": _UVX, "args": _ARGS, "env": trial_env, "disabled": True}
+    assert tomllib.loads(snapshots[codex_cfg])["mcp_servers"]["fl-studio"] == {"command": _UVX, "args": _ARGS, "enabled": False, "env": trial_env}
+    assert json.loads(snapshots[opencode_cfg])["mcp"] == {
+        "servers": {"type": "local", "command": ["npx", "other"], "enabled": True},
+        "fl-studio": {"type": "local", "command": [_UVX, *_ARGS], "enabled": False, "timeout": 600000, "environment": trial_env},
+    }
+
+
+def test_codex_preserves_subtable_env_section_without_duplicate_key(client_home):
+    codex_cfg = client_home / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir()
+    codex_cfg.write_text(
+        '[mcp_servers.fl-studio]\ncommand = "uvx"\nargs = []\nenabled = false\n\n'
+        '[mcp_servers.fl-studio.env]\nFLMCP_FL_LICENSE = "trial"\n',
+        encoding="utf-8",
+    )
+
+    first = install.install_mcp_clients()
+    second = install.install_mcp_clients()
+
+    assert first.status == "OK" and second.status == "OK" and "(already current)" in second.detail
+    assert tomllib.loads(codex_cfg.read_text(encoding="utf-8"))["mcp_servers"]["fl-studio"] == {
+        "command": _UVX, "args": _ARGS, "enabled": False, "env": {"FLMCP_FL_LICENSE": "trial"},
+    }
+
+
 def test_falls_back_to_uvx_when_not_found_on_path(client_home, monkeypatch):
     monkeypatch.setattr(install.shutil, "which", lambda _cmd: None)
     cursor_dir = client_home / ".cursor"
