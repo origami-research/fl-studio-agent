@@ -24,6 +24,10 @@ for a stale controller. Done with FL closed:
      checkpoint as ONNX, CC0; numbers per FL stock sound, none of FL's audio) and the
      stem model fl.separate splits with (Deezer's Spleeter 4stems as ONNX, MIT), each
      file pinned by SHA-256 (fl/sound_search.py)
+  9. desktop MCP clients (Claude Desktop and Cursor, only when their config
+     folders already exist on this machine; ``--no-clients`` skips this step) ->
+     registers ``fl-studio`` with the resolved ``uvx`` path so GUI clients do
+     not need the user's shell PATH
 
 FL only loads these from fixed locations under the user's Image-Line data
 folder (and the Bridge from inside FL's own install), so they are copied there
@@ -69,6 +73,81 @@ REQ_PORT_NAME = "FLMCP Req"
 RES_PORT_NAME = "FLMCP Res"
 SCRIPT_NAME = "FLMCP Bridge Script"
 CONTROL_PORT = 1  # any matching int; input and output must agree
+MCP_SERVER_KEY = "fl-studio"
+MCP_SERVER_ARGS = ["--python", "3.12", "fl-studio-agent"]
+
+
+def mcp_client_configs(home: Path | None = None, *, env: Mapping[str, str] | None = None) -> list[tuple[str, Path]]:
+    """Desktop MCP client config files, checked only when their parent folder exists."""
+    base = Path.home() if home is None else home
+    environ = os.environ if env is None else env
+    configs: list[tuple[str, Path]] = []
+    if sys.platform == "darwin":
+        configs.append(("Claude Desktop", base / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"))
+    elif sys.platform == "win32":
+        appdata = environ.get("APPDATA")
+        roaming = Path(appdata) if appdata else base / "AppData" / "Roaming"
+        configs.append(("Claude Desktop", roaming / "Claude" / "claude_desktop_config.json"))
+    configs.append(("Cursor", base / ".cursor" / "mcp.json"))
+    return configs
+
+
+def install_mcp_clients() -> InstallStep:
+    """Register ``fl-studio`` in Claude Desktop and Cursor when their folders exist.
+
+    Uses the full path ``shutil.which("uvx")`` resolves so macOS GUI apps (which do
+    not inherit shell PATH) never fail with ``spawn uvx ENOENT``. Preserves all other
+    keys and servers, writes a ``.bak`` before changing an existing file, and returns
+    WARN without touching a file whose JSON is unreadable.
+    """
+    present = [(label, path) for label, path in mcp_client_configs() if path.parent.is_dir()]
+    if not present:
+        return InstallStep(status="OK", detail="no desktop MCP client folders found (skipped)")
+    uvx_cmd = shutil.which("uvx") or "uvx"
+    entry = {"command": uvx_cmd, "args": list(MCP_SERVER_ARGS)}
+    notes: list[str] = []
+    warnings: list[str] = []
+    for label, path in present:
+        existed = path.is_file()
+        if existed:
+            try:
+                raw = path.read_text(encoding="utf-8")
+            except OSError as exc:
+                warnings.append(f"{label} ({path}): could not read ({exc}); left untouched")
+                continue
+            try:
+                doc = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                warnings.append(f"{label} ({path}): invalid JSON ({exc.msg}); left untouched")
+                continue
+            if not isinstance(doc, dict) or ("mcpServers" in doc and not isinstance(doc["mcpServers"], dict)):
+                warnings.append(f"{label} ({path}): expected JSON object with mcpServers map; left untouched")
+                continue
+        elif path.exists():
+            warnings.append(f"{label} ({path}): not a regular file; left untouched")
+            continue
+        else:
+            doc = {}
+        servers = doc.get("mcpServers") or {}
+        if servers.get(MCP_SERVER_KEY) == entry:
+            notes.append(f"{label}: {path} (already current)")
+            continue
+        updated = {**doc, "mcpServers": {**servers, MCP_SERVER_KEY: entry}}
+        rendered = json.dumps(updated, indent=2) + "\n"
+        try:
+            if existed:
+                shutil.copy2(path, path.with_name(f"{path.name}.bak"))
+            path.write_text(rendered, encoding="utf-8")
+            stored = json.loads(path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            warnings.append(f"{label} ({path}): could not write ({exc})")
+            continue
+        if stored.get("mcpServers", {}).get(MCP_SERVER_KEY) != entry:
+            return InstallStep(status="FAIL", detail=f"{path} did not read back the {MCP_SERVER_KEY} entry")
+        notes.append(f"{label}: {path} ({'installed, backup written' if existed else 'installed'})")
+    if warnings:
+        return _warn("; ".join([*warnings, *notes]))
+    return InstallStep(status="OK", detail="; ".join(notes))
 
 
 def _ok(where: str) -> InstallStep:
@@ -487,7 +566,12 @@ def warm(cache: Path | None = None) -> InstallStep:
     )
 
 
-def install_all(bridge_library: Path | None = None, *, with_bridge: bool = True) -> dict[str, InstallStep]:
+def install_all(
+    bridge_library: Path | None = None,
+    *,
+    with_bridge: bool = True,
+    with_clients: bool = True,
+) -> dict[str, InstallStep]:
     """Full FL-side install, each step independent: one failing never skips the rest."""
     results: dict[str, InstallStep] = {}
     for name, step in (
@@ -509,12 +593,14 @@ def install_all(bridge_library: Path | None = None, *, with_bridge: bool = True)
     results["sound_packs"] = sound_packs.install()
     results["sound_search"] = sound_search.install()
     results["warm"] = warm()
+    if with_clients:
+        results["mcp_clients"] = install_mcp_clients()
     return results
 
 
 NEXT_STEPS = (
     "Next: open FLMCP Agent.flp in FL Studio (File > Open, FL's Projects folder), "
-    "then start your MCP client (it launches the server). "
+    "then start or restart your MCP client (it launches the server). "
     "Check the connection any time with fl-mcp-doctor."
 )
 
@@ -522,10 +608,12 @@ NEXT_STEPS = (
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Install what FL Studio needs for FL MCP, for this user: the scripts, the MIDI "
-        "assignment, the agent project, and the Bridge plugin the engine requires. "
+        "assignment, the agent project, the Bridge plugin, and desktop MCP client entries. "
         "Safe to rerun; close FL Studio first."
     )
     parser.add_argument("--json", action="store_true", help="print one JSON object of step results")
+    parser.add_argument("--no-clients", action="store_true",
+                        help="skip registering fl-studio in desktop MCP clients (Claude Desktop, Cursor)")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--bridge", type=Path, metavar="PATH",
                         help=f"install this Bridge library ({bridge_binary_name()}) instead of the prebuilt release")
@@ -533,7 +621,7 @@ def main(argv: list[str] | None = None) -> None:
                         help="for hosts that install their own Bridge build (CI, provisioned boxes): skip the "
                         "Bridge step. The engine still needs a Bridge in FL; a normal install never uses this")
     args = parser.parse_args(argv)
-    results = install_all(args.bridge, with_bridge=not args.no_bridge)
+    results = install_all(args.bridge, with_bridge=not args.no_bridge, with_clients=not args.no_clients)
     failed = any(step.status == "FAIL" for step in results.values())
     waiting = [name for name, step in results.items() if step.status == "WARN"]
     if args.json:

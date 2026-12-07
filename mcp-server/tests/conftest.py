@@ -65,6 +65,9 @@ def _no_real_sound_folders(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(sound_packs, "download", offline)
     monkeypatch.setattr(sound_search, "download", offline)
     monkeypatch.setattr(install, "warm", lambda: InstallStep(status="OK", detail="not in tests"))
+    clients = tmp_path_factory.mktemp("mcp-clients")
+    real_client_configs = install.mcp_client_configs
+    monkeypatch.setattr(install, "mcp_client_configs", lambda: real_client_configs(clients, env={}))
 
 
 @pytest.fixture

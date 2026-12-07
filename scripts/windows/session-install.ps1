@@ -58,7 +58,8 @@ try {
     while ((Get-Process -Name FL64 -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
 
     # --no-bridge: provision.ps1 owns the Bridge DLL (pinned by sha256), so the release download stays out.
-    $install = Invoke-Native (Join-Path $scripts 'fl-mcp-install.exe') @('--json', '--no-bridge')
+    # --no-clients: provisioned boxes run the engine directly, with no desktop MCP client.
+    $install = Invoke-Native (Join-Path $scripts 'fl-mcp-install.exe') @('--json', '--no-bridge', '--no-clients')
     $report = $install.Output | ConvertFrom-Json
     # sound_packs and sound_search: the CC0 packs fl.sounds lists and the model and index it ranks
     # by, each checked file by file, so every box lists and ranks the same sounds.

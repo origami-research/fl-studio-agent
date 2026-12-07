@@ -1,7 +1,7 @@
 # Setup
 
-The [README quick start](README.md#quick-start) installs the released package with uv: install uv (and loopMIDI on Windows), run `fl-mcp-install` once, open `FLMCP Agent.flp` in FL, and add the server to your MCP client.
-This page covers what that does on each OS, the Bridge plugin the server requires, and working from a source checkout.
+The [README quick start](README.md#quick-start) sets up the released package: on macOS, one command (`curl -fsSL https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.sh | sh`) installs uv if needed, runs `fl-mcp-install`, and configures Claude Desktop and Cursor; on Windows, install loopMIDI and run `fl-mcp-install` from an Administrator PowerShell, then open `FLMCP Agent.flp` in FL Studio.
+This page covers what `fl-mcp-install` does on each OS, the Bridge plugin the server requires, and working from a source checkout.
 
 **Requirements:** FL Studio 2026 on macOS or Windows, and [uv](https://docs.astral.sh/uv/).
 The server works on the live session, so FL must be open with the agent project.
@@ -12,7 +12,7 @@ Run it with FL Studio closed (start FL once first if you never have, so its sett
 Use **Run as administrator** on your own account: the scripts and MIDI settings go into the profile of the account that runs the command, so a separate administrator account would set up its own FL instead of yours.
 
 ```bash
-uvx --python 3.12 --from fl-studio-agent fl-mcp-install
+uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install
 ```
 
 Each step prints `OK`, `WARN` (needs you), or `FAIL` (the command then exits nonzero), and says `installed` or `already current`, so it is safe to rerun:
@@ -20,7 +20,7 @@ Each step prints `OK`, `WARN` (needs you), or `FAIL` (the command then exits non
 1. `agent_project`: creates `FLMCP Agent.flp` in FL's Projects folder from the packaged template, only if it is missing.
    It is the only project the agent modifies; your own work is never touched, and a backup is written before every change.
 2. `note_script` and `controller_script`: copies FL's piano-roll script and the FLMCP controller script into FL's Settings folder.
-   The server derives its expected controller version from the exact controller source this deploys, so to update, run `uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install` (`@latest` makes uvx fetch the newest release instead of reusing its cached one) and restart FL and your client.
+   The server derives its expected controller version from the exact controller source this deploys, so to update, rerun `uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install` (`@latest` makes uvx fetch the newest release instead of reusing its cached one) and restart FL and your client.
    Until then the server sends a stale controller nothing: every live call says which version is installed and which it needs, and `fl-mcp-doctor` reports it.
    A controller older than 0.2.9 could freeze FL.
 3. `midi_assignment`: assigns the controller to the `FLMCP Req` / `FLMCP Res` ports in FL's MIDI settings, in `reg.xml` on macOS (a `reg.xml.bak` is written before any change) or in `HKCU\Software\Image-Line\FL Studio <N>` on Windows.
@@ -30,10 +30,15 @@ Each step prints `OK`, `WARN` (needs you), or `FAIL` (the command then exits non
 5. `bridge`: downloads the prebuilt Bridge plugin for this OS from the GitHub release matching the package version, checks it against that release's `SHA256SUMS`, and installs it into FL's plugin folder (below).
    `--bridge PATH` installs your own build instead.
    `--no-bridge` skips this step; it is only for hosts that install their own Bridge build (CI and the provisioned boxes below), because the server needs a Bridge in FL.
+6. `sound_packs` and `sound_search`: downloads the CC0 sample packs (`fl.sounds` lists them under `CC0/...`), the LAION CLAP sound-search model and stock-sound index (`fl.sounds`), and the Spleeter 4-stem separation model (`fl.separate`), checking every file against its pinned SHA-256 ([NOTICE.md](NOTICE.md)).
+7. `warm`: runs a session's first imports, sound search, and numba time-stretch compile once so the server's first `fl.playlist.place` call does not wait.
+8. `mcp_clients`: registers `fl-studio` in **Claude Desktop** (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows) and **Cursor** (`~/.cursor/mcp.json`) whenever their parent config folder already exists on this machine (it never creates `Claude/` or `.cursor/` when the app is absent).
+   It records the full path `uvx` resolves to on `PATH` so GUI apps never fail with `spawn uvx ENOENT`, preserves all other keys and servers, writes a `.bak` backup before changing an existing file, and warns without overwriting if a file contains invalid JSON.
+   `--no-clients` skips this step.
 
 `--json` prints the same results as one JSON object.
 
-Then open `FLMCP Agent.flp` in FL Studio (File > Open, FL's Projects folder), and only then start your MCP client, which starts the server.
+Then open `FLMCP Agent.flp` in FL Studio (File > Open, FL's Projects folder), and start or restart your MCP client, which launches the server.
 The engine never opens a project itself, and only a project carrying the Bridge takes notes and renders: with FL's default song open, `fl-mcp-doctor` reports that no Bridge is running.
 Check everything with `fl-mcp-doctor` while FL is open: its `status` is `ok` only when every part, the Bridge included, is connected, and `not_ready` otherwise, with a `fix` for each part that is not.
 
@@ -46,7 +51,7 @@ Windows has no virtual MIDI ports, so [loopMIDI](https://www.tobias-erichsen.de/
 3. Tick **Autostart loopMIDI** in its tray menu: loopMIDI does not start with Windows otherwise, and without it the ports are gone after a restart.
 4. Keep loopMIDI running whenever FL runs, then run `fl-mcp-install`; its `midi_ports` step confirms both ports open.
 
-Production boxes are provisioned unattended by `scripts/windows/provision.ps1` and `session-install.ps1`, which run the same `fl-mcp-install` (with `--no-bridge`: the box pins its own Bridge DLL) and pin the DLL and loopMIDI by sha256.
+Production boxes are provisioned unattended by `scripts/windows/provision.ps1` and `session-install.ps1`, which run the same `fl-mcp-install` (with `--no-bridge --no-clients`: the box pins its own Bridge DLL and runs no desktop MCP client) and pin the DLL and loopMIDI by sha256.
 
 ## The Bridge plugin
 

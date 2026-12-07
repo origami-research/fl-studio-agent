@@ -1,6 +1,12 @@
 # FL Studio Agent
 
-Drive FL Studio from an AI agent: an MCP server that writes notes, sets tempo, levels and plugin parameters, checks which channels sound, and renders the mix, in your own FL Studio.
+`fl-studio-agent` lets an AI agent produce music live in your own FL Studio — an MCP server, a Python SDK, and a native Bridge plugin:
+
+- **Find sounds by ear or name (`fl.sounds`, `fl.audition`):** Search ~10,500 FL Studio stock presets, samples, demo stems, and CC0 instruments by how they sound or by name, and audition presets before loading.
+- **Compose & arrange (`fl.pattern`, `fl.playlist.place`):** Write piano-roll notes and patterns, arrange clips on the playlist, and place audio clips or tempo-stretched loops.
+- **Build & mix (`fl.channels.add`, `fl.mixer`, `fl.pattern(...).automate`):** Add instrument and sampler channels, load presets and samples, route mixer tracks, set levels, sends, and effects, and automate parameters.
+- **Split stems, listen & iterate (`fl.separate`, `fl.render`, `fl.undo`, `fl.draft`):** Split any audio into 4 stems — vocals, drums, bass, other — check live mixer meters, render mixes or stems, and undo or draft safely.
+
 Source, docs, and the native Bridge plugin: https://github.com/origami-research/fl-studio-agent
 
 On [the private product](https://musicarena.io/leaderboard), AI models use it to produce tracks in FL Studio, and people rank them by blind vote.
@@ -27,24 +33,33 @@ claude mcp add --scope user fl-studio -- uvx --python 3.12 fl-studio-agent
 
 ## Quick start
 
-You need FL Studio 2026 on macOS or Windows and [uv](https://docs.astral.sh/uv/getting-started/installation/).
+You need FL Studio 2026 on macOS or Windows (start FL Studio once first if you never have, so its Settings folder exists, then close it).
 
-1. **Install uv** if you don't have it.
-   macOS: `curl -LsSf https://astral.sh/uv/install.sh | sh`.
-   Windows: `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`, then open a new terminal so `uvx` is on your PATH.
-   Also on Windows, install [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html), add two ports named exactly `FLMCP Req` and `FLMCP Res`, and tick **Autostart loopMIDI** in its tray menu so the ports come back after a restart (Windows has no virtual MIDI ports; macOS needs nothing).
-2. **Set up FL Studio once.** Start FL once if you never have, close it, then run (on Windows, in a terminal opened as administrator, because FL's plugin folder is under Program Files):
+### macOS (one command)
 
-   ```bash
-   uvx --python 3.12 --from fl-studio-agent fl-mcp-install
+```bash
+curl -fsSL https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.sh | sh
+```
+
+It installs [uv](https://docs.astral.sh/uv/getting-started/installation/) if needed and runs `fl-mcp-install`, which sets up the FL controller and piano-roll scripts, assigns the MIDI ports, creates `FLMCP Agent.flp` (your other projects are never touched), downloads the checksum-verified [Bridge plugin](https://github.com/origami-research/fl-studio-agent/blob/main/SETUP.md#the-bridge-plugin), CC0 sample packs, and CLAP + Spleeter models, and automatically configures **Claude Desktop** and **Cursor** (with the full `uvx` path, so GUI apps never fail with `spawn uvx ENOENT`) when installed. Safe to rerun to update.
+
+### Windows
+
+1. Install [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html), add two ports named `FLMCP Req` and `FLMCP Res`, and tick **Autostart loopMIDI** in its tray menu so the ports come back after a restart (Windows has no virtual MIDI ports; macOS needs nothing).
+2. In PowerShell opened **as Administrator** (FL's plugin folder is under Program Files):
+
+   ```powershell
+   irm https://astral.sh/uv/install.ps1 | iex
+   uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install
    ```
 
-   It installs the controller and note scripts, assigns the controller's MIDI ports, creates the agent's own project (`FLMCP Agent.flp`; your other projects are never touched), and downloads the prebuilt [Bridge plugin](https://github.com/origami-research/fl-studio-agent/blob/main/SETUP.md#the-bridge-plugin), the native FL effect the server requires to write notes and render, checking it against the release's SHA-256 sums.
-   It is safe to rerun.
-   To update later, run it with `fl-studio-agent@latest` in place of `fl-studio-agent` and restart FL and your client.
-3. **Open the agent project in FL Studio**: File > Open, `FLMCP Agent.flp` in FL's Projects folder (`Documents/Image-Line/FL Studio/Projects`).
+   (If `uv` was just installed, open a new Administrator PowerShell before the second line so `uvx` is on `PATH`.) `fl-mcp-install` installs the scripts, MIDI assignment, `FLMCP Agent.flp`, Bridge plugin, sound packs and models, and registers `fl-studio` in Claude Desktop and Cursor when installed.
+
+### Start producing
+
+1. **Open `FLMCP Agent.flp` in FL Studio**: File > Open in `Documents/Image-Line/FL Studio/Projects` (macOS: `open "$HOME/Documents/Image-Line/FL Studio/Projects/FLMCP Agent.flp"`).
    It carries the Bridge on its Master insert; in any other song there is no Bridge running, so notes and `render` are refused.
-4. **Add the server to your client** with a button above or a config below, and ask for "a 4-bar chord loop in A minor".
+2. **Start (or restart) Claude Desktop or Cursor** — already configured by `fl-mcp-install` (`--no-clients` skips that step) — or add another client below, and ask for "a 4-bar chord loop in A minor".
 
 <details>
 <summary><b>Claude Code</b></summary>
@@ -59,10 +74,9 @@ Check it with `claude mcp list`.
 <details>
 <summary><b>Claude Desktop</b></summary>
 
-Download [fl-studio-agent.mcpb](https://github.com/origami-research/fl-studio-agent/releases/latest/download/fl-studio-agent.mcpb) and open it (or drag it into Settings > Extensions).
-Claude Desktop installs the package itself; you still run step 2 once, which also installs the Bridge plugin the server requires into FL.
+`fl-mcp-install` automatically adds `fl-studio` to `claude_desktop_config.json` with the full `uvx` path when Claude Desktop is installed — just restart Claude Desktop.
 
-Or add this to `claude_desktop_config.json` (Settings > Developer > Edit Config):
+Alternatively, download [fl-studio-agent.mcpb](https://github.com/origami-research/fl-studio-agent/releases/latest/download/fl-studio-agent.mcpb) and open it (you still run `fl-mcp-install` once for the FL-side scripts and Bridge), or add this manually to `claude_desktop_config.json` (Settings > Developer > Edit Config, replacing `"uvx"` with the full path from `which uvx` or `where uvx` if Claude Desktop reports `spawn uvx ENOENT`):
 
 ```json
 {
@@ -78,14 +92,12 @@ Or add this to `claude_desktop_config.json` (Settings > Developer > Edit Config)
   }
 }
 ```
-
-If Claude Desktop reports `spawn uvx ENOENT`, it cannot see your shell's PATH: replace `"uvx"` with the full path that `which uvx` (macOS) or `where uvx` (Windows) prints.
 </details>
 
 <details>
 <summary><b>Cursor</b></summary>
 
-Use the **Install in Cursor** button above, or add this to `~/.cursor/mcp.json`:
+`fl-mcp-install` automatically adds `fl-studio` to `~/.cursor/mcp.json` when Cursor is installed — or use the **Install in Cursor** button above, or add manually:
 
 ```json
 {
@@ -144,12 +156,12 @@ uvx --python 3.12 --from fl-studio-agent fl-mcp-doctor
 
 It prints one JSON report of the control plane (controller script and MIDI ports), the note plane (the Bridge), and the agent project.
 Its `status` is `ok` only when all of them are connected, and `not_ready` otherwise, with a `fix` for each one that is not.
-The usual fixes: open `FLMCP Agent.flp` in FL Studio before your client starts the server (the doctor reports no running Bridge when another song is open, and rerunning step 2 when none is installed); after an upgrade rerun step 2 with `fl-studio-agent@latest` (until then the server refuses a stale controller and says so); on Windows, keep loopMIDI running with both ports.
-Using the FL Studio trial? Set `FLMCP_FL_LICENSE=trial` in the server's `env`, and answer **No** when FL asks to save `FLMCP Agent.flp`: the trial cannot reopen a song it saved. If it was saved, delete it and rerun step 2, which creates it again.
+The usual fixes: open `FLMCP Agent.flp` in FL Studio before your client starts the server (the doctor reports no running Bridge when another song is open, and rerunning `fl-mcp-install` when none is installed); after an upgrade rerun `uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install` and restart FL and your client (until then the server refuses a stale controller and says so); on Windows, keep loopMIDI running with both ports.
+Using the FL Studio trial? Set `FLMCP_FL_LICENSE=trial` in the server's `env`, and answer **No** when FL asks to save `FLMCP Agent.flp`: the trial cannot reopen a song it saved. If it was saved, delete it and rerun `fl-mcp-install`, which creates it again.
 `uvx --python 3.12 fl-studio-agent --version` prints the installed version.
 <!-- install:end -->
 
 ## Tools
 
-One tool, `run`: Python against the live FL session through the `fl` object (read the song, write, read the meters, render and listen), with numpy, scipy, librosa and matplotlib installed. Its description is the short manual; `help(fl.x)` and `fl.guide()` in `run` give the detail.
+One tool, `run`: Python against the live FL session through the `fl` object (sound search, channels and presets, notes and tempo-stretched playlist audio, mixer routing/sends/effects/automation, 4-stem separation, live meters, renders, undo and drafts), with numpy, scipy, librosa and matplotlib installed. Its description is the short manual; `help(fl.x)` and `fl.guide()` in `run` give the detail.
 The full description is in the [repository README](https://github.com/origami-research/fl-studio-agent#tools).
