@@ -315,16 +315,24 @@ class AppContainerLauncher:
             self._runtime_ready.add(directory)
 
     def _grant_stock(self, sid: str) -> None:
-        """Let the container read FL's stock content, once per server. Optional: when it
-        is not readable and this user cannot grant it, the kernel starts without it and
-        fl.sounds still searches it; only reading a sample from run is refused."""
+        """Let the container read FL's stock content and the CC0 packs, once per server.
+        Optional: when it is not readable and this user cannot grant it, the kernel starts
+        without it and fl.sounds still searches it; only reading a sample from run is refused.
+
+        Under the engine's sounds folder (``CC0/...``, ~120 files), a staged or swapped-in
+        pack tree can carry its own non-inheriting ACL even when ``sounds`` itself grants
+        the container, so every file there is checked and granted explicitly like the runtime."""
         for folder in self.stock:
             if folder in self._stock_ready:
                 continue
             self._stock_ready.add(folder)
+            has_packs = (folder / "CC0").is_dir()
             try:
-                if not self.api.readable(folder, sid):
+                needs_grant = bool(self._unreadable(folder, sid)) if has_packs else not self.api.readable(folder, sid)
+                if needs_grant:
                     self.api.grant(folder, sid, STOCK_GRANT)
+                    if has_packs:
+                        self.api.grant(folder, sid, RUNTIME_FILE_GRANT, recursive=True)
             except (OSError, subprocess.SubprocessError) as exc:
                 log.warning("FL's stock content %s is not readable by the kernel and could not be granted: %s", folder, exc)
 

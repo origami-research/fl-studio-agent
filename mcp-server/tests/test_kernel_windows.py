@@ -168,6 +168,28 @@ def test_fls_stock_content_is_granted_read_only_when_the_container_cannot_read_i
     assert STOCK_GRANT == "(OI)(CI)RX"  # read, never write; what readable() checks for
 
 
+def test_a_cc0_pack_file_its_sounds_folder_does_not_cover_is_granted_recursively(workspace, tmp_path):
+    """When CC0 packs are swapped into sounds/CC0 from a staged archive, sounds itself can
+    grant the container while a WAV below CC0 keeps a non-inheriting ACL, raising
+    PermissionError on fl.read_wav(sound). Every file under a CC0 sounds folder is checked
+    and granted RX explicitly."""
+    sounds = tmp_path / "sounds"
+    wav = sounds / "CC0" / "VCSL" / "Hand Percussion" / "Vibraslap.wav"
+    wav.parent.mkdir(parents=True)
+    wav.write_bytes(b"RIFF")
+    api = FakeWin32(unreadable={wav})
+    launcher = AppContainerLauncher(api, runtime=(), stock=(sounds,))
+    for _ in range(2):
+        launcher(["python"], workspace=workspace, env={})
+    assert wav in [c[1] for c in api.calls if c[0] == "readable"]
+    assert [c for c in api.calls if c[0] == "grant" and c[1] == sounds] == [
+        ("grant", sounds, SID, STOCK_GRANT),
+        ("grant", sounds, SID, RUNTIME_FILE_GRANT, "recursive"),
+    ]
+    names = [c[0] for c in api.calls]
+    assert names.index("grant") < names.index("create_process")
+
+
 def test_stock_content_this_user_cannot_grant_leaves_the_kernel_running_without_it(workspace):
     """Stock content is optional, unlike the runtime: fl.sounds still searches it server-side."""
 

@@ -276,6 +276,7 @@ There is no launch-mode setting: on Windows the kernel is always an AppContainer
    Repeat after the venv is recreated.
    The FL user cannot rewrite this ACL, so the launcher's own runtime grant (above) only checks it; a runtime the container cannot read and the user cannot grant makes `run` fail with `kernel_unavailable` naming the folder.
    `C:\Program Files\Python312` already grants `ALL APPLICATION PACKAGES` read and execute through `Program Files`; confirm with `icacls`, or grant the SID the same way.
+   When the CC0 sample packs (`sounds\CC0`) are pre-staged by an administrator rather than downloaded by the FL user, grant the FL user full control on `sounds` (or grant `*<SID>:(OI)(CI)RX` recursively on `sounds`, never on its parent folder) so every file below `CC0` is readable by the kernel while `sound-search` and `spool` stay denied.
 3. Metadata block: `New-NetFirewallRule -DisplayName "FLMCP kernel: no instance metadata" -Direction Outbound -Action Block -RemoteAddress 169.254.169.254,fd00:ec2::254 -Package <SID> -Profile Any`.
 4. Windows Firewall: the `mpssvc` service running and the active profile enabled.
    AppContainer network isolation and the rule above both depend on it.

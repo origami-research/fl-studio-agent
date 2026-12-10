@@ -73,3 +73,40 @@ def test_devnull_works_in_the_container_though_the_null_device_does_not(host):
     # The child read end of file from DEVNULL, a Python it started used DEVNULL too, no
     # stand-in file outlived its process, and NUL itself (cmd's > NUL) is still refused.
     assert result.result == repr(("''", [], "denied", True))
+
+
+@sandbox
+def test_cc0_pack_files_with_protected_acls_are_readable_and_read_only_in_the_container(tmp_path):
+    """A CC0 pack file swapped in under sounds/CC0 with protected inheritance (while sounds
+    itself already grants the container) still gets an explicit RX grant and stays read-only."""
+    import subprocess
+
+    icacls = icacls_path(os.environ)
+    api = CtypesWin32(icacls)
+    sid = api.appcontainer_sid("FLMCP.Kernel")
+    sounds = tmp_path / "sounds"
+    wav = sounds / "CC0" / "VCSL" / "Hand Percussion" / "Vibraslap.wav"
+    wav.parent.mkdir(parents=True)
+    wav.write_bytes(b"RIFF\x04\x00\x00\x00WAVE")
+    # Grant the top sounds folder first, then break inheritance on CC0 and strip container grants
+    # so only a file-level recursive check notices Vibraslap.wav is unreadable.
+    api.grant(sounds, sid, "(OI)(CI)RX")
+    subprocess.run([str(icacls), str(sounds / "CC0"), "/inheritance:d", "/Q"], check=True, capture_output=True)
+    subprocess.run(
+        [str(icacls), str(sounds / "CC0"), "/remove:g", f"*{sid}", "*S-1-15-2-1", "/T", "/C", "/Q"],
+        check=True,
+        capture_output=True,
+    )
+    assert api.readable(sounds, sid) and not api.readable(wav, sid)
+
+    workspace = Workspace.create(tmp_path / "kernel-cc0")
+    launcher = AppContainerLauncher(api, stock=(sounds,))
+    kernel = started_ahead(KernelHost(None, workspace, launcher, os.environ, run_budget=120.0), seconds=300.0)
+    try:
+        read_res = kernel.run(f"open({str(wav)!r}, 'rb').read(4)")
+        assert read_res.outcome == "ok", read_res.traceback
+        assert read_res.result == repr(b"RIFF")
+        write_res = kernel.run(f"open({str(wav)!r}, 'wb')")
+        assert write_res.outcome == "error" and "PermissionError" in (write_res.traceback or "")
+    finally:
+        kernel.close()
