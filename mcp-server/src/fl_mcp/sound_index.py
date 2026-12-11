@@ -105,18 +105,49 @@ def _pitch(x: np.ndarray, sample_rate: int) -> float | None:
 @dataclass(frozen=True)
 class SoundIndex:
     paths: tuple[str, ...]
-    embeddings: np.ndarray  # (n, 512) float32, unit rows
-    names: np.ndarray  # (n, 512) float32, unit rows
+    embeddings: np.ndarray  # (n, 512) float32, unit rows (zeros when not embedded)
+    names: np.ndarray  # (n, 512) float32, unit rows (zeros when not embedded)
     measures: dict[str, np.ndarray]
     meta: dict[str, Any]
+    embedded: np.ndarray | None = None  # (n,) bool; None means every row has a CLAP embedding
 
     @functools.cached_property
     def row(self) -> dict[str, int]:
         return {path: i for i, path in enumerate(self.paths)}
 
+    @functools.cached_property
+    def any_embedded(self) -> bool:
+        return bool(self.paths) and (True if self.embedded is None else bool(self.embedded.any()))
+
+    def has_embedding(self, path: str) -> bool:
+        i = self.row.get(path)
+        return i is not None and (True if self.embedded is None else bool(self.embedded[i]))
+
     def measures_of(self, i: int) -> dict[str, float | None]:
         # Stored as float32; reported as measured (to 4 decimals), not as 0.30000001.
         return {name: (None if np.isnan(v := values[i]) else round(float(v), 4)) for name, values in self.measures.items()}
+
+
+def merge(first: SoundIndex | None, second: SoundIndex | None) -> SoundIndex | None:
+    """One SoundIndex over two disjoint sets of library paths (stock + user samples)."""
+    if first is None or not first.paths:
+        return second if second is not None else first
+    if second is None or not second.paths:
+        return first
+    if first.embedded is None and second.embedded is None:
+        embedded = None
+    else:
+        first_emb = np.ones(len(first.paths), dtype=bool) if first.embedded is None else first.embedded
+        second_emb = np.ones(len(second.paths), dtype=bool) if second.embedded is None else second.embedded
+        embedded = np.concatenate([first_emb, second_emb])
+    return SoundIndex(
+        paths=first.paths + second.paths,
+        embeddings=np.concatenate([first.embeddings, second.embeddings], axis=0),
+        names=np.concatenate([first.names, second.names], axis=0),
+        measures={name: np.concatenate([first.measures[name], second.measures[name]], axis=0) for name in MEASURES},
+        meta=first.meta,
+        embedded=embedded,
+    )
 
 
 def write(
@@ -152,18 +183,20 @@ def load(path: Path) -> SoundIndex | None:
     return _load(path, stamp)
 
 
-@functools.lru_cache(maxsize=2)
+@functools.lru_cache(maxsize=8)
 def _load(path: Path, _stamp: int) -> SoundIndex:
     with np.load(path, allow_pickle=False) as data:
         meta = json.loads(str(data["meta"]))
         if meta.get("version") != VERSION:
             raise ValueError(f"{path} is a version {meta.get('version')} sound index; this engine reads version {VERSION}")
+        files = set(data.files)
         return SoundIndex(
             paths=tuple(str(p) for p in data["paths"]),
             embeddings=_unit_rows(data["embeddings"]),
             names=_unit_rows(data["names"]),
             measures={name: data[name] for name in MEASURES},
             meta=meta,
+            embedded=np.asarray(data["embedded"], dtype=bool) if "embedded" in files else None,
         )
 
 

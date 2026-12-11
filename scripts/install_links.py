@@ -49,6 +49,8 @@ UVX_ARGS = ["--python", PYTHON]
 LAUNCH = ["uvx", *UVX_ARGS, PACKAGE]
 INSTALL_SCRIPT_URL = "https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.sh"
 MACOS_INSTALL_COMMAND = f"curl -fsSL {INSTALL_SCRIPT_URL} | sh"
+WINDOWS_INSTALL_SCRIPT_URL = "https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.ps1"
+WINDOWS_INSTALL_COMMAND = f"irm {WINDOWS_INSTALL_SCRIPT_URL} | iex"
 SETUP_COMMAND = f"uvx --python {PYTHON} --from {PACKAGE}@latest fl-mcp-install"
 DOCTOR_COMMAND = f"uvx --python {PYTHON} --from {PACKAGE} fl-mcp-doctor"
 BUNDLE_ASSET = f"{PACKAGE}.mcpb"
@@ -150,7 +152,7 @@ def bundle_manifest(ver: str) -> dict:
             "and patterns, place audio clips and tempo-stretched loops (fl.playlist.place), add channels, mix, route, "
             "add effects and automate parameters, split audio into 4 stems (fl.separate), render mixes or stems, and "
             "undo or draft safely (fl.undo, fl.draft). Before first use, close FL Studio and run "
-            f"`{MACOS_INSTALL_COMMAND}` on macOS or `{SETUP_COMMAND}` in an Administrator PowerShell on Windows: "
+            f"`{MACOS_INSTALL_COMMAND}` on macOS or `{WINDOWS_INSTALL_COMMAND}` in PowerShell on Windows: "
             "it installs the FL-side scripts, models, and checksum-verified Bridge plugin. "
             f"Setup guide: {REPO_URL}#quick-start"
         ),
@@ -239,17 +241,15 @@ You need FL Studio 2026 on macOS or Windows (start FL Studio once first if you n
 
 It installs [uv](https://docs.astral.sh/uv/getting-started/installation/) if needed and runs `fl-mcp-install`, which sets up the FL controller and piano-roll scripts, assigns the MIDI ports, creates `FLMCP Agent.flp` (your other projects are never touched), downloads the checksum-verified [Bridge plugin]({REPO_URL}/blob/main/SETUP.md#the-bridge-plugin), CC0 sample packs, and CLAP + Spleeter models, and automatically configures detected MCP clients (**Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Cursor**, **VS Code**, and **Windsurf**, with the full `uvx` path so GUI apps never fail with `spawn uvx ENOENT`; **Conductor** automatically inherits your Claude Code `~/.claude.json` and Codex `~/.codex/config.toml` setup). Safe to rerun to update.
 
-### Windows
+### Windows (one command)
 
-1. Install [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html), add two ports named `FLMCP Req` and `FLMCP Res`, and tick **Autostart loopMIDI** in its tray menu so the ports come back after a restart (Windows has no virtual MIDI ports; macOS needs nothing).
-2. In PowerShell opened **as Administrator** (FL's plugin folder is under Program Files):
+In PowerShell (with FL Studio closed):
 
-   ```powershell
-   irm https://astral.sh/uv/install.ps1 | iex
-   {SETUP_COMMAND}
-   ```
+```powershell
+{WINDOWS_INSTALL_COMMAND}
+```
 
-   (If `uv` was just installed, open a new Administrator PowerShell before the second line so `uvx` is on `PATH`.) `fl-mcp-install` installs the scripts, MIDI assignment, `FLMCP Agent.flp`, Bridge plugin, sound packs and models, and registers `fl-studio` in detected MCP clients (**Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Cursor**, **VS Code**, and **Windsurf**).
+It prompts for Administrator privileges if needed (approve under your own Windows account), installs [uv](https://docs.astral.sh/uv/getting-started/installation/) and [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html) (verified by SHA-256) if missing, adds the `FLMCP Req` and `FLMCP Res` virtual MIDI ports without touching any existing ports, enables loopMIDI autostart, and runs `fl-mcp-install` (FL scripts, MIDI assignment, `FLMCP Agent.flp`, Bridge plugin, sound packs and models, and detected MCP clients: **Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Cursor**, **VS Code**, and **Windsurf**). Safe to rerun to update.
 
 ### Start producing
 

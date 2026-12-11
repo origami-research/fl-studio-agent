@@ -190,6 +190,41 @@ def test_a_cc0_pack_file_its_sounds_folder_does_not_cover_is_granted_recursively
     assert names.index("grant") < names.index("create_process")
 
 
+def test_user_registered_sample_roots_are_granted_read_only_dynamically(workspace, tmp_path, monkeypatch):
+    """User sample folders registered with fl-mcp-samples are granted read-only RX access
+    (including non-inheriting files inside them), never modify access, while user-sounds/
+    metadata itself stays outside stock_dirs()."""
+    from fl_mcp import user_sounds
+    from fl_mcp.kernel import launch as launch_mod
+
+    store = tmp_path / "app-data" / "user-sounds"
+    samples = tmp_path / "my-samples"
+    wav = samples / "Kicks" / "Punchy.wav"
+    wav.parent.mkdir(parents=True)
+    wav.write_bytes(b"RIFF")
+
+    monkeypatch.setattr(user_sounds, "user_sounds_dir", lambda: store)
+    monkeypatch.setattr(launch_mod, "fl_patches_dir", lambda: tmp_path / "no-patches")
+    monkeypatch.setattr(launch_mod, "sound_library_dir", lambda: tmp_path / "no-cc0")
+
+    user_sounds.add_root(samples, name="MyKicks", index=False, store_dir=store)
+    resolved_samples = samples.resolve()
+    assert launch_mod.stock_dirs() == (resolved_samples,)
+    assert store not in launch_mod.stock_dirs()
+
+    api = FakeWin32(unreadable={wav.resolve()})
+    launcher = AppContainerLauncher(api, runtime=())  # stock=None -> queries stock_dirs() dynamically
+    for _ in range(2):
+        launcher(["python"], workspace=workspace, env={})
+
+    sample_grants = [c for c in api.calls if c[0] == "grant" and c[1] == resolved_samples]
+    assert sample_grants == [
+        ("grant", resolved_samples, SID, STOCK_GRANT),
+        ("grant", resolved_samples, SID, RUNTIME_FILE_GRANT, "recursive"),
+    ]
+    assert not any(c[0] == "grant" and c[1] == store for c in api.calls)
+
+
 def test_stock_content_this_user_cannot_grant_leaves_the_kernel_running_without_it(workspace):
     """Stock content is optional, unlike the runtime: fl.sounds still searches it server-side."""
 

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import IO, Any, ClassVar, Protocol
 
 from fl_mcp.kernel.launch import KERNEL_JOB, JobLimits, Workspace, stock_dirs
+from fl_mcp.user_sounds import user_sample_dirs
 
 if sys.platform == "win32":
     import msvcrt
@@ -222,8 +223,10 @@ class AppContainerLauncher:
     # AppContainer can read, so the first launch grants what is not readable yet.
     runtime: tuple[Path, ...] = field(default_factory=runtime_dirs)
     _runtime_ready: set[Path] = field(default_factory=set, compare=False, repr=False)
-    # FL's stock content (Data/Patches), which the kernel may read, never change.
-    stock: tuple[Path, ...] = field(default_factory=stock_dirs)
+    # FL's stock content (Data/Patches), the CC0 packs, and user-registered sample folders,
+    # which the kernel may read, never change. None queries stock_dirs() on each launch so a
+    # folder added with fl-mcp-samples becomes readable without restarting the server.
+    stock: tuple[Path, ...] | None = None
     _stock_ready: set[Path] = field(default_factory=set, compare=False, repr=False)
 
     def __call__(
@@ -315,23 +318,26 @@ class AppContainerLauncher:
             self._runtime_ready.add(directory)
 
     def _grant_stock(self, sid: str) -> None:
-        """Let the container read FL's stock content and the CC0 packs, once per server.
-        Optional: when it is not readable and this user cannot grant it, the kernel starts
-        without it and fl.sounds still searches it; only reading a sample from run is refused.
+        """Let the container read FL's stock content, the CC0 packs, and user-registered sample
+        folders, once per folder. Optional: when it is not readable and this user cannot grant it,
+        the kernel starts without it and fl.sounds still searches it; only reading a sample from
+        run is refused.
 
         Under the engine's sounds folder (``CC0/...``, ~120 files), a staged or swapped-in
         pack tree can carry its own non-inheriting ACL even when ``sounds`` itself grants
         the container, so every file there is checked and granted explicitly like the runtime."""
-        for folder in self.stock:
+        folders = stock_dirs() if self.stock is None else self.stock
+        user_roots = set(user_sample_dirs())
+        for folder in folders:
             if folder in self._stock_ready:
                 continue
             self._stock_ready.add(folder)
-            has_packs = (folder / "CC0").is_dir()
+            check_tree = (folder / "CC0").is_dir() or folder in user_roots
             try:
-                needs_grant = bool(self._unreadable(folder, sid)) if has_packs else not self.api.readable(folder, sid)
+                needs_grant = bool(self._unreadable(folder, sid)) if check_tree else not self.api.readable(folder, sid)
                 if needs_grant:
                     self.api.grant(folder, sid, STOCK_GRANT)
-                    if has_packs:
+                    if check_tree:
                         self.api.grant(folder, sid, RUNTIME_FILE_GRANT, recursive=True)
             except (OSError, subprocess.SubprocessError) as exc:
                 log.warning("FL's stock content %s is not readable by the kernel and could not be granted: %s", folder, exc)

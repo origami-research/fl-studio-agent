@@ -12,7 +12,7 @@ import sys
 import pytest
 from sdk_fakes import DEFAULT_CHANNELS, FakeControl, FakeSession
 
-from fl_mcp import sounds
+from fl_mcp import sounds, user_sounds
 from fl_mcp.fl import install, sound_packs, sound_search
 from fl_mcp.fl.steps import InstallStep
 from fl_mcp.store import Store
@@ -55,9 +55,13 @@ def _no_real_sound_folders(tmp_path_factory, monkeypatch):
     stretch into this machine's numba cache (test_session_loading tests that step itself)."""
     root = tmp_path_factory.mktemp("sounds")
     search = tmp_path_factory.mktemp("sound-search")
+    user = tmp_path_factory.mktemp("user-sounds")
     monkeypatch.setattr(sound_packs, "sound_library_dir", lambda: root)
     monkeypatch.setattr(sound_search, "sound_search_dir", lambda: search)
     monkeypatch.setattr(sounds, "sound_search_dir", lambda: search)
+    monkeypatch.setattr(sounds, "user_sounds_dir", lambda: user)
+    monkeypatch.setattr(user_sounds, "user_sounds_dir", lambda: user)
+    monkeypatch.setattr(user_sounds, "sound_search_dir", lambda: search)
 
     def offline(url: str) -> bytes:
         raise OSError(f"no network in tests: {url}")

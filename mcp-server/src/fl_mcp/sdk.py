@@ -528,7 +528,8 @@ class FL:
         by: SearchBy = "both",
     ) -> list[Sound]:
         """The library's sounds, best match first: FL's stock samples, instrument and
-        effect presets, and the CC0 packs' samples ("CC0/...").
+        effect presets, the CC0 packs' samples ("CC0/..."), and any sample folders the
+        user added ("User/...").
 
         ``query`` describes the sound ("punchy dry kick", "warm pad with a slow
         attack") or names it; ``like`` is a reference to match instead or as well: a

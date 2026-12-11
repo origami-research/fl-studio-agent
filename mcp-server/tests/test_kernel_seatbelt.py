@@ -138,6 +138,34 @@ def _fake_fl(root: Path) -> Path:
     return patches
 
 
+def test_user_registered_sample_roots_are_read_only_data_never_writable_or_runnable(workspace, tmp_path, monkeypatch):
+    """Registered user sample folders join stock_dirs() as read-only data subpaths in Seatbelt,
+    while user-sounds/ metadata and the user's home remain excluded."""
+    from fl_mcp import user_sounds
+    from fl_mcp.kernel import launch as launch_mod
+
+    store = tmp_path / "app-data" / "user-sounds"
+    samples = tmp_path / "external-samples"
+    (samples / "Drums").mkdir(parents=True)
+    (samples / "Drums" / "Snare.wav").write_bytes(b"RIFF....WAVE")
+
+    monkeypatch.setattr(user_sounds, "user_sounds_dir", lambda: store)
+    monkeypatch.setattr(launch_mod, "fl_patches_dir", lambda: tmp_path / "no-patches")
+    monkeypatch.setattr(launch_mod, "sound_library_dir", lambda: tmp_path / "no-cc0")
+
+    user_sounds.add_root(samples, name="ExtDrums", index=False, store_dir=store)
+    dirs = launch_mod.stock_dirs()
+    assert dirs == (samples.resolve(),)
+
+    profile = build_profile(workspace, (), dirs)
+    lines = profile.text.splitlines()
+    user_param = f'(subpath (param "{_param(profile, samples.resolve())}"))'
+    assert user_param in next(line for line in lines if line.startswith('(allow file-read* (literal "/")'))
+    assert user_param not in next(line for line in lines if line.startswith("(allow file-write*"))
+    assert user_param not in next(line for line in lines if line.startswith("(allow process-exec"))
+    assert all(value != str(store) for _, value in profile.params)
+
+
 def test_fls_stock_folder_is_read_only_data_never_the_whole_bundle(workspace, tmp_path):
     """The kernel reads stock samples to choose one (docs/38); the folder must not widen to
     the .app bundle (as a runtime path would) or become runnable."""

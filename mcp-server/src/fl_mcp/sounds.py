@@ -1,6 +1,6 @@
-"""The sound library: FL's stock sounds and the CC0 packs, searched by how they sound.
+"""The sound library: FL's stock sounds, the CC0 packs and user sample folders, searched by how they sound.
 
-Two sources, one listing and one path form (a sound's ``path``, "/"-separated, is
+Three sources, one listing and one path form (a sound's ``path``, "/"-separated, is
 what the loaders and ``fl.read_wav`` take):
 
 - FL's stock content, plain files under its install's ``Data/Patches`` folder:
@@ -10,6 +10,8 @@ what the loaders and ``fl.read_wav`` take):
   folder is the listing, so it is exactly what this FL install has.
 - The CC0 sample packs fl-mcp-install downloads (fl/sound_packs.py), under the
   engine's data folder: ``CC0/<pack>/<category>/<sample>.wav``.
+- External sample folders the user registers with ``fl-mcp-samples`` (user_sounds.py):
+  ``User/<Alias>/<sample>.wav``.
 
 A search ranks by sound: the sound index (sound_index.py) holds each sample's and
 each instrument preset's CLAP embedding, and a query is embedded with the same model
@@ -47,8 +49,8 @@ from typing import Literal
 
 import numpy as np
 
-from fl_mcp import sound_index, sound_model
-from fl_mcp.fl.paths import fl_patches_dir, sound_library_dir, sound_search_dir
+from fl_mcp import sound_index, sound_model, user_sounds
+from fl_mcp.fl.paths import fl_patches_dir, sound_library_dir, sound_search_dir, user_sounds_dir
 from fl_mcp.schemas import LoadKind, SearchBy, Sound
 
 PRESETS_DIR = "Plugin presets"
@@ -57,13 +59,14 @@ SAMPLES_DIR = "Packs"
 # folder outside Packs that holds audio to build with.
 DEMO_DIR = "Misc/Used by demo projects"
 PACKS_DIR = "CC0"
+USER_DIR = user_sounds.USER_DIR
 # Plugin presets/<group>/<plugin>/...: what loading a preset of each group does to a channel.
 PRESET_GROUPS: dict[str, Literal["instrument", "effect"]] = {"Generators": "instrument", "Effects": "effect"}
 PRESET_SUFFIXES = frozenset({".fst"})
 SAMPLE_SUFFIXES = frozenset({".wav", ".wv", ".flac", ".ogg", ".mp3", ".aif", ".aiff"})
 SEARCH_LIMIT_MAX = 200
 # The first folder of a sample's path, and which root it is under.
-SAMPLE_TOPS = (SAMPLES_DIR, DEMO_DIR.split("/")[0], PACKS_DIR)
+SAMPLE_TOPS = (SAMPLES_DIR, DEMO_DIR.split("/")[0], PACKS_DIR, USER_DIR)
 # A sound whose path holds the query's words gets up to this much on top of its similarity by
 # sound: about the spread between a close and a middling candidate. CLAP alone does not know
 # "phonk" or "808", and the folders do: on FL 26.1.6.5639, "phonk cowbell" ranked one cowbell in
@@ -84,25 +87,32 @@ LOOP_BPM_LOW = 90.0
 # Where a name's words split: "CrunchKick", "OHat", "Kick20".
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])")
 # Folders that say where a sound is kept, not what it is.
-_ROOTS = frozenset({SAMPLES_DIR, *DEMO_DIR.split("/"), PACKS_DIR, PRESETS_DIR, *PRESET_GROUPS})
+_ROOTS = frozenset({SAMPLES_DIR, *DEMO_DIR.split("/"), PACKS_DIR, USER_DIR, PRESETS_DIR, *PRESET_GROUPS})
 
 
 @dataclass(frozen=True)
 class Library:
     """Where the library's files are on this machine: FL's Data/Patches, the engine's
-    sound folder (absent until fl-mcp-install downloads the packs), and the sound
-    model and index (likewise)."""
+    sound folder (absent until fl-mcp-install downloads the packs), the sound
+    model and index (likewise), and optional user-registered sample folders."""
 
     stock: Path
     packs: Path
     search: Path
+    user: Path | None = None
 
     def root(self, top: str) -> Path:
         return self.packs if top == PACKS_DIR else self.stock
 
 
 def library() -> Library:
-    return Library(stock=fl_patches_dir(), packs=sound_library_dir(), search=sound_search_dir())
+    return Library(stock=fl_patches_dir(), packs=sound_library_dir(), search=sound_search_dir(), user=user_sounds_dir())
+
+
+def _combined_index(lib: Library) -> sound_index.SoundIndex | None:
+    stock_idx = sound_index.load(lib.search / sound_index.INDEX_FILE)
+    user_idx = None if lib.user is None else user_sounds.load_index(lib.user)
+    return sound_index.merge(stock_idx, user_idx)
 
 
 def search_mode(lib: Library) -> str:
@@ -117,7 +127,9 @@ def search_mode(lib: Library) -> str:
         return f"by name only: the sound index is not installed in {lib.search}"
     if (problem := sound_model.encoder(lib.search).unavailable()) is not None:
         return f"by name only: {problem}"
-    return f"by sound: {len(index.paths)} sounds indexed for FL {index.meta.get('fl_build', '(unknown build)')}"
+    user_idx = None if lib.user is None else user_sounds.load_index(lib.user)
+    extra = f" (+ {len(user_idx.paths)} user samples)" if user_idx is not None and user_idx.paths else ""
+    return f"by sound: {len(index.paths)} sounds indexed for FL {index.meta.get('fl_build', '(unknown build)')}{extra}"
 
 
 def is_library_path(path: str) -> bool:
@@ -133,14 +145,14 @@ def is_preset_path(path: str) -> bool:
 
 
 @functools.lru_cache(maxsize=4)
-def listing(lib: Library) -> tuple[Sound, ...]:
+def _stock_listing(stock: Path, packs: Path) -> tuple[Sound, ...]:
     """Every stock preset and sample, demo-song sample and pack sample, read once per process, in folder order."""
     files: list[Sound] = []
     for kind, root, folder, suffixes in (
-        ("preset", lib.stock, PRESETS_DIR, PRESET_SUFFIXES),
-        ("sample", lib.stock, SAMPLES_DIR, SAMPLE_SUFFIXES),
-        ("sample", lib.stock, DEMO_DIR, SAMPLE_SUFFIXES),
-        ("sample", lib.packs, PACKS_DIR, SAMPLE_SUFFIXES),
+        ("preset", stock, PRESETS_DIR, PRESET_SUFFIXES),
+        ("sample", stock, SAMPLES_DIR, SAMPLE_SUFFIXES),
+        ("sample", stock, DEMO_DIR, SAMPLE_SUFFIXES),
+        ("sample", packs, PACKS_DIR, SAMPLE_SUFFIXES),
     ):
         for directory, subdirs, names in os.walk(root / folder):
             subdirs.sort()
@@ -153,6 +165,12 @@ def listing(lib: Library) -> tuple[Sound, ...]:
                 plugin = relative.parts[2] if kind == "preset" and len(relative.parts) > 3 else None
                 files.append(Sound(kind=kind, name=path.stem, plugin=plugin, path=str(relative)))
     return tuple(files)
+
+
+def listing(lib: Library) -> tuple[Sound, ...]:
+    """Every stock preset and sample, demo-song sample, pack sample and registered user sample."""
+    base = _stock_listing(lib.stock, lib.packs)
+    return base if lib.user is None else base + user_sounds.listing(lib.user)
 
 
 def search(
@@ -189,12 +207,13 @@ def search(
     limit = min(limit, SEARCH_LIMIT_MAX)
     if by == "name" and like is not None:
         raise ValueError("by='name' ranks by the query's words alone; pass like= with by='sound' or by='both'")
-    index = sound_index.load(lib.search / sound_index.INDEX_FILE)
-    if like is not None and index is None:
+    index = _combined_index(lib)
+    has_embeddings = index is not None and index.any_embedded
+    if like is not None and not has_embeddings:
         raise ValueError("the sound index is not installed here, so nothing can be matched by sound; run fl-mcp-install")
     target = None if like is None else np.asarray(like, dtype=np.float32)
     text = None
-    if by != "name" and words and index is not None:
+    if by != "name" and words and has_embeddings:
         try:
             text = sound_model.encoder(lib.search).text(query)
         except sound_model.ModelMissing:
@@ -208,7 +227,7 @@ def search(
             raise ValueError("the sound model or index is not installed here, so by='sound' cannot rank; run fl-mcp-install, or search by='name'")
         return _by_name(pool, words, tempo, index, limit)
     assert index is not None
-    indexed = [s for s in pool if s.path in index.row]
+    indexed = [s for s in pool if index.has_embedding(s.path)]
     rows = np.fromiter((index.row[s.path] for s in indexed), dtype=np.int64, count=len(indexed))
     scores = index.embeddings[rows] @ target
     if by == "sound":
@@ -225,7 +244,7 @@ def search(
     unranked = [
         _described(s, index)
         for s in pool
-        if words and s.path not in index.row and _named(words, s.path) == 1 and _at(tempo, s.path, index)
+        if words and not index.has_embedding(s.path) and _named(words, s.path) == 1 and _at(tempo, s.path, index)
     ]
     return (ranked[:named] + unranked + ranked[named:])[:limit]
 
@@ -311,11 +330,11 @@ def reference_embedding(lib: Library, path: str | None = None, audio: tuple[np.n
     """The embedding of a reference sound: a library ``path`` (its index row, or the file
     embedded now) or decoded ``audio`` (frames, sample rate). Raises ValueError when it
     cannot be embedded here."""
-    index = sound_index.load(lib.search / sound_index.INDEX_FILE)
-    if index is None:
+    index = _combined_index(lib)
+    if index is None or not index.any_embedded:
         raise ValueError("the sound index is not installed here, so nothing can be matched by sound; run fl-mcp-install")
     if path is not None:
-        if path in index.row:
+        if index.has_embedding(path):
             return index.embeddings[index.row[path]]
         kind: LoadKind = "preset" if path.replace("\\", "/").startswith(PRESETS_DIR + "/") else "sample"
         if kind == "preset":
@@ -360,6 +379,26 @@ def resolve(lib: Library, sound: str, kind: LoadKind) -> Path:
             f"{sound!r} is not a {kind} in the library{mine}; use one from fl.sounds().{render}"
             f"{did_you_mean(lib, sound, kind)}"
         )
+    if relative.parts[0] == USER_DIR:
+        if len(relative.parts) < 3 or relative.suffix.lower() not in user_sounds.USER_SAMPLE_SUFFIXES:
+            raise ValueError(f"{sound!r} is not a library sound path; use a path from fl.sounds()")
+        alias = relative.parts[1]
+        roots = {} if lib.user is None else user_sounds.load_roots(lib.user)
+        user_root = roots.get(alias)
+        if user_root is None or not user_sounds.is_safe_sample_root(user_root):
+            raise ValueError(
+                f"no user sample folder {alias!r} is registered for {sound!r}."
+                f"{did_you_mean(lib, sound, kind) or ' Search fl.sounds() for one.'}"
+            )
+        path = user_root.joinpath(*relative.parts[2:])
+        if not path.resolve().is_relative_to(user_root.resolve()):
+            raise ValueError(f"{sound!r} is not a library sound path; use a path from fl.sounds()")
+        if not path.is_file():
+            raise ValueError(
+                f"user folder {alias!r} has no {kind} at {sound!r}."
+                f"{did_you_mean(lib, sound, kind) or ' Search fl.sounds() for one.'}"
+            )
+        return path
     root = lib.root(relative.parts[0])
     path = root.joinpath(*relative.parts)
     # A part like "D:x.wav" makes a Windows path leave the folder; only a path inside it is a library sound.

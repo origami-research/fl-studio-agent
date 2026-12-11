@@ -21,6 +21,7 @@ from typing import IO, ClassVar, Protocol
 
 from fl_mcp import errors
 from fl_mcp.fl.paths import fl_patches_dir, sound_library_dir
+from fl_mcp.user_sounds import user_sample_dirs
 
 # Server environment the kernel needs to run programs and reach the network;
 # everything else (credentials, FLMCP_* session wiring) stays with the server.
@@ -51,10 +52,14 @@ _WINDOWS_DEVICES = frozenset(
 
 def stock_dirs() -> tuple[Path, ...]:
     """The sound library's folders that exist on this machine: FL's stock content
-    (Data/Patches) and the CC0 packs fl-mcp-install downloads. The kernel may read the
-    presets and samples there to choose one (fl.read_wav), and nothing else of FL or of
-    the engine's data (docs/38)."""
-    return tuple(folder for folder in (fl_patches_dir(), sound_library_dir()) if folder.is_dir())
+    (Data/Patches), the CC0 packs fl-mcp-install downloads, and user-registered sample
+    folders (fl-mcp-samples). The kernel may read the presets and samples there to
+    choose one (fl.read_wav), and nothing else of FL or of the engine's data (docs/38)."""
+    seen: list[Path] = []
+    for folder in (fl_patches_dir(), sound_library_dir(), *user_sample_dirs()):
+        if folder.is_dir() and folder not in seen:
+            seen.append(folder)
+    return tuple(seen)
 
 
 @dataclass(frozen=True)

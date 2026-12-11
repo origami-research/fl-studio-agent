@@ -607,8 +607,8 @@ SearchBy = Literal["both", "name", "sound"]
 
 
 class Sound(BaseModel):
-    """One sound of the library: a stock plugin preset, or a stock or CC0 pack sample,
-    with measurements of how it sounds.
+    """One sound of the library: a stock plugin preset, or a stock, CC0 pack or user
+    sample, with measurements of how it sounds.
 
     ``score`` is how well it matches the search, by sound (higher is closer; None when
     it matched by name only: an effect preset, or no sound index here). The
@@ -619,7 +619,8 @@ class Sound(BaseModel):
     name: str
     plugin: str | None = None  # the plugin a preset is for; None for samples
     # "/"-separated: "Packs/...", "Misc/..." and "Plugin presets/..." in FL's Data/Patches folder,
-    # "CC0/..." in the engine's sound folder; what the loaders and read_wav take.
+    # "CC0/..." in the engine's sound folder, "User/<Alias>/..." in registered user sample folders;
+    # what the loaders and read_wav take.
     path: str
     score: float | None = None
     seconds: float | None = None  # length

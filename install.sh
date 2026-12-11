@@ -14,9 +14,8 @@ case "$os" in
   Darwin) ;;
   MINGW*|MSYS*|CYGWIN*)
     cat <<'EOF'
-Windows detected. Run these two lines in an Administrator PowerShell (with loopMIDI's FLMCP Req and FLMCP Res ports running):
-  irm https://astral.sh/uv/install.ps1 | iex
-  uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install
+Windows detected. Run this command in PowerShell (close FL Studio first):
+  irm https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.ps1 | iex
 EOF
     exit 0
     ;;

@@ -8,6 +8,7 @@ CONTRIBUTING.md
 docs/
 fl_re/
 glama.json
+install.ps1
 install.sh
 LICENSE
 mcpb/

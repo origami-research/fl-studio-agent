@@ -1,6 +1,6 @@
 # Setup
 
-The [README quick start](README.md#quick-start) sets up the released package: on macOS, one command (`curl -fsSL https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.sh | sh`) installs uv if needed, runs `fl-mcp-install`, and configures detected MCP clients (Claude Desktop, Claude Code, Codex, Antigravity, OpenCode, Cursor, VS Code, and Windsurf); on Windows, install loopMIDI and run `fl-mcp-install` from an Administrator PowerShell, then open `FLMCP Agent.flp` in FL Studio.
+The [README quick start](README.md#quick-start) sets up the released package in one command: `curl -fsSL https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.sh | sh` on macOS, or `irm https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.ps1 | iex` in PowerShell on Windows (it prompts for Administrator privileges if needed, installs uv and loopMIDI if missing, adds the `FLMCP Req` and `FLMCP Res` ports, runs `fl-mcp-install`, and configures detected MCP clients: Claude Desktop, Claude Code, Codex, Antigravity, OpenCode, Cursor, VS Code, and Windsurf), then open `FLMCP Agent.flp` in FL Studio.
 This page covers what `fl-mcp-install` does on each OS, the Bridge plugin the server requires, and working from a source checkout.
 
 **Requirements:** FL Studio 2026 on macOS or Windows, and [uv](https://docs.astral.sh/uv/).
@@ -42,14 +42,37 @@ Then open `FLMCP Agent.flp` in FL Studio (File > Open, FL's Projects folder), an
 The engine never opens a project itself, and only a project carrying the Bridge takes notes and renders: with FL's default song open, `fl-mcp-doctor` reports that no Bridge is running.
 Check everything with `fl-mcp-doctor` while FL is open: its `status` is `ok` only when every part, the Bridge included, is connected, and `not_ready` otherwise, with a `fix` for each part that is not.
 
+## Your own sample folders
+
+Register external sample libraries (Splice, drum kits, recordings) so `fl.sounds` searches them by sound and name under `User/<Alias>/...` and `fl.read_wav`, `Channel.load`, `fl.channels.add`, and `fl.playlist.place` can load them directly:
+
+```bash
+uvx --python 3.12 --from fl-studio-agent fl-mcp-samples add ~/Music/Splice --name Splice
+uvx --python 3.12 --from fl-studio-agent fl-mcp-samples list
+uvx --python 3.12 --from fl-studio-agent fl-mcp-samples sync
+uvx --python 3.12 --from fl-studio-agent fl-mcp-samples remove Splice
+```
+
+`fl-mcp-samples` stores its folder list (`roots.json`) and incremental CLAP + acoustic index (`user-index.npz`) outside the `run` workspace and grants the sandbox read-only access only to each registered sample folder (refusing `/`, your home folder itself, system roots, and the engine's app-data folder).
+
 ## Windows
 
-Windows has no virtual MIDI ports, so [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html) provides the two ports the controller talks over:
+Windows has no built-in virtual MIDI ports, so [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html) provides the `FLMCP Req` and `FLMCP Res` ports the controller talks over.
+
+The one-command PowerShell bootstrap handles all of this automatically (with FL Studio closed):
+
+```powershell
+irm https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.ps1 | iex
+```
+
+`install.ps1` prompts for Administrator privileges under your current Windows user if needed, installs `uv` and `loopMIDI` (checking the `loopMIDISetup_1_0_16_27.zip` SHA-256 before running it) when absent, adds `FLMCP Req` and `FLMCP Res` under `HKCU\Software\Tobias Erichsen\loopMIDI\Ports` without touching any ports you already created, registers loopMIDI under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` so the ports come back after a reboot, starts (or restarts) loopMIDI minimized, and runs `fl-mcp-install`.
+
+If you prefer to set up loopMIDI manually before running `fl-mcp-install` yourself:
 
 1. Install loopMIDI (`winget install TobiasErichsen.loopMIDI` on Windows 10 and 11, or the installer from its site; Windows Server has no winget) and start it.
-2. Add exactly two ports named `FLMCP Req` and `FLMCP Res`: type each name into "New port-name" and click **+**.
+2. Add two ports named `FLMCP Req` and `FLMCP Res`: type each name into "New port-name" and click **+**.
 3. Tick **Autostart loopMIDI** in its tray menu: loopMIDI does not start with Windows otherwise, and without it the ports are gone after a restart.
-4. Keep loopMIDI running whenever FL runs, then run `fl-mcp-install`; its `midi_ports` step confirms both ports open.
+4. Keep loopMIDI running whenever FL runs, then run `fl-mcp-install` from an Administrator PowerShell; its `midi_ports` step confirms both ports open.
 
 Production boxes are provisioned unattended by `scripts/windows/provision.ps1` and `session-install.ps1`, which run the same `fl-mcp-install` (with `--no-bridge --no-clients`: the box pins its own Bridge DLL and runs no desktop MCP client) and pin the DLL and loopMIDI by sha256.
 

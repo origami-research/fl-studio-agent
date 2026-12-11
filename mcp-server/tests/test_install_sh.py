@@ -140,8 +140,7 @@ def test_install_sh_prints_powershell_instructions_on_git_bash_and_rejects_linux
         check=False,
     )
     assert mingw.returncode == 0
-    assert "irm https://astral.sh/uv/install.ps1 | iex" in mingw.stdout
-    assert "uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install" in mingw.stdout
+    assert "irm https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.ps1 | iex" in mingw.stdout
 
     linux_bin = _base_bin(tmp_path / "linux", "Linux")
     linux = subprocess.run(

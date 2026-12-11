@@ -4,12 +4,13 @@ The kernel and every workspace-tool call start under ``sandbox-exec`` with a
 profile generated here. Like the Windows AppContainer (kernel.windows) it
 denies by default and allows what the kernel needs:
 
-- files: read and write its workspace (``work``), read ``renders`` and FL's
-  stock content (``Data/Patches``: presets and sample packs, read only and
-  never run), read and run the engine's own Python (found by asking that
-  interpreter, so a venv, uv's managed Pythons and an editable checkout all
-  work) and the system's software folders. The user's home, other kernels'
-  workspaces, the canary, the rest of FL and everything else are denied.
+- files: read and write its workspace (``work``), read ``renders``, FL's
+  stock content (``Data/Patches``: presets and sample packs), the CC0 packs and
+  any user-registered sample folders (read only and never run), read and run
+  the engine's own Python (found by asking that interpreter, so a venv, uv's
+  managed Pythons and an editable checkout all work) and the system's software
+  folders. The user's home, other kernels' workspaces, the canary, the rest of
+  FL and everything else are denied.
 - network: outbound internet (pip), but nothing on this machine: Seatbelt's
   ``localhost`` covers loopback and the machine's own addresses, so the FL
   control broker, the Bridge ports and every local service are unreachable.

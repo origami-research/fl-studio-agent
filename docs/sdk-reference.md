@@ -117,7 +117,8 @@ A new list with every note's start snapped to the nearest ``grid`` multiple.
 ### `fl.sounds(query: str = '', like: Sound | str | Path | None = None, kind: LoadKind | None = None, plugin: str | None = None, limit: int = 20, by: SearchBy = 'both') -> list[Sound]`
 
 The library's sounds, best match first: FL's stock samples, instrument and
-effect presets, and the CC0 packs' samples ("CC0/...").
+effect presets, the CC0 packs' samples ("CC0/..."), and any sample folders the
+user added ("User/...").
 
 ``query`` describes the sound ("punchy dry kick", "warm pad with a slow
 attack") or names it; ``like`` is a reference to match instead or as well: a
@@ -499,8 +500,8 @@ Fields: wrote: int, track: str, pattern: int, mode: Literal['merge', 'replace'],
 
 ### `Sound`
 
-One sound of the library: a stock plugin preset, or a stock or CC0 pack sample,
-with measurements of how it sounds.
+One sound of the library: a stock plugin preset, or a stock, CC0 pack or user
+sample, with measurements of how it sounds.
 
 ``score`` is how well it matches the search, by sound (higher is closer; None when
 it matched by name only: an effect preset, or no sound index here). The

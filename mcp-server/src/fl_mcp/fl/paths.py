@@ -18,6 +18,7 @@ Two distinct trees, easy to conflate:
       +-- projects/<project-key>/    shadow.json, actions.jsonl, manifest.json,
                                      params/<plugin>.json
       +-- sounds/CC0/<pack>/...      the CC0 sample packs (sound_packs.py)
+      +-- user-sounds/               roots.json, user-index.npz (user_sounds.py)
 
   The Bridge plugin and the store are native/host code with no sandbox
   restriction, so their data lives in the conventional location.
@@ -193,6 +194,13 @@ def sound_search_dir() -> Path:
     sound index fl.sounds ranks by, and the stem model fl.separate splits with. Read by the
     server only, never the run kernel."""
     return app_data_root() / "sound-search"
+
+
+def user_sounds_dir() -> Path:
+    """User-registered external sample folders and their index (user_sounds.py):
+    ``roots.json`` and ``user-index.npz``. Read by the server only, never the run kernel;
+    each registered folder itself is granted read-only to the kernel (docs/38)."""
+    return app_data_root() / "user-sounds"
 
 
 def projects_dir() -> Path:
