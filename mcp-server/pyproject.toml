@@ -1,6 +1,6 @@
 [project]
 name = "fl-studio-agent"
-version = "0.1.38"
+version = "0.1.39"
 description = "FL Studio MCP server: Claude, Codex, Cursor or VS Code makes music in your own FL Studio."
 readme = "README.md"
 license = "MIT"
