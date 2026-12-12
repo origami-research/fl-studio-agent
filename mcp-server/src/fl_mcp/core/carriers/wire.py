@@ -88,7 +88,8 @@ class MidiControl:
 
         self._ids = itertools.count(1)
         self._call_lock = threading.Lock()  # serializes send_request round trips
-        self._lock = threading.Lock()  # the pending/response maps + port writes
+        self._lock = threading.Lock()  # port writes
+        self._state_lock = threading.Lock()  # pending/responses/events/listeners across C callback & worker threads
         self._pending: dict[int, ControlRequest] = {}
         self._responses: dict[int, dict[str, Any]] = {}
         self._events: deque[dict[str, Any]] = deque(maxlen=EVENT_BUFFER_SIZE)
@@ -135,8 +136,9 @@ class MidiControl:
 
     def send(self, cmd: ControlRequest) -> None:
         """Frame and transmit one request, without waiting."""
-        with self._lock:
+        with self._state_lock:
             self._pending[cmd.id] = cmd
+        with self._lock:
             for frame in encode_message(TYPE_REQUEST, cmd.model_dump(), msg_id=cmd.id):
                 self._out.send_message(list(frame))
 
@@ -147,19 +149,20 @@ class MidiControl:
         for OnIdle retry, and OnIdle freezes under modal dialogs - callers see
         that as a timeout, not an error (live-observed 2026-08-27).
         """
-        op = self._pending[cmd_id].op
+        with self._state_lock:
+            op = self._pending[cmd_id].op
         try:
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
-                if cmd_id in self._responses:
-                    return ControlResponse.model_validate(self._responses.pop(cmd_id))
+                with self._state_lock:
+                    raw = self._responses.pop(cmd_id, None)
+                if raw is not None:
+                    return ControlResponse.model_validate(raw)
                 time.sleep(RESPONSE_POLL_SECONDS)
         finally:
-            # Pop both: on timeout the callback may have written a late
-            # response between the poll's last check and here; dropping it
-            # prevents an unbounded per-timeout leak (ids are never reused).
-            self._pending.pop(cmd_id, None)
-            self._responses.pop(cmd_id, None)
+            with self._state_lock:
+                self._pending.pop(cmd_id, None)
+                self._responses.pop(cmd_id, None)
         # Same category either way, but the language distinguishes the
         # two live-measured failure modes (docs/21 A6): no hello means
         # no controller is attached; hello + timeout usually means FL
@@ -231,12 +234,14 @@ class MidiControl:
         return hello
 
     def add_event_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
-        self._event_listeners.append(fn)
+        with self._state_lock:
+            self._event_listeners.append(fn)
 
     def drain_events(self) -> list[dict[str, Any]]:
-        events = list(self._events)
-        self._events.clear()
-        return events
+        with self._state_lock:
+            events = list(self._events)
+            self._events.clear()
+            return events
 
     @property
     def dropped_frames(self) -> int:
@@ -278,7 +283,9 @@ class MidiControl:
         if frame_type == TYPE_RESPONSE or (frame_type == TYPE_CHUNK and "ok" in reassembled):
             self._correlate(reassembled)
             return
-        self._events.append(reassembled)
+        with self._state_lock:
+            self._events.append(reassembled)
+            listeners = list(self._event_listeners)
         if reassembled.get("op") == "hello":
             try:
                 self._hello = HelloEvent.model_validate(reassembled)
@@ -286,7 +293,7 @@ class MidiControl:
                 self._dropped_frames += 1
                 return
             self._hello_event.set()
-        for fn in self._event_listeners:
+        for fn in listeners:
             try:
                 fn(reassembled)
             except Exception:  # U3: an escaping listener would cross the C boundary
@@ -295,8 +302,9 @@ class MidiControl:
     def _correlate(self, response: dict[str, Any]) -> None:
         """Match a response frame to its pending request by id."""
         msg_id = response.get("id")
-        if msg_id in self._pending:
-            self._responses[msg_id] = response
+        with self._state_lock:
+            if msg_id in self._pending:
+                self._responses[msg_id] = response
         # else: orphan (the call already timed out and was abandoned) -> drop.
 
 

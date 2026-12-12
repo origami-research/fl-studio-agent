@@ -58,7 +58,6 @@ class AudioEndpoint:
         self._udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
         self._udp.settimeout(0.1)
         self._tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._tcp.bind(("127.0.0.1", 0))
         self._tcp.listen()
         self._tcp.settimeout(0.1)
@@ -88,7 +87,8 @@ class AudioEndpoint:
         temporary = path.with_suffix(".tmp")
         temporary.write_text(
             json.dumps({"host": "127.0.0.1", "port": self.tcp_port, "proto": 1, "sample_rate": sample_rate})
-            + "\n"
+            + "\n",
+            encoding="utf-8",
         )
         temporary.replace(path)
 
@@ -120,7 +120,7 @@ class AudioEndpoint:
                 except OSError:
                     pass
                 else:
-                    client.setblocking(False)
+                    client.settimeout(0.05)
                     self._clients.append(client)
             if self._udp not in readable:
                 continue
@@ -148,7 +148,7 @@ class AudioEndpoint:
 
 
 def _endpoint_from_file(path: Path) -> tuple[str, int]:
-    payload = json.loads(path.read_text())
+    payload = json.loads(path.read_text(encoding="utf-8"))
     return str(payload["host"]), int(payload["port"])
 
 
@@ -167,9 +167,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         buffered = b""
         while time.monotonic() < deadline:
             try:
-                buffered += conn.recv(65536)
+                piece = conn.recv(65536)
             except TimeoutError:
                 continue
+            if not piece:
+                break
+            buffered += piece
             while len(buffered) >= HEADER.size:
                 _, _, _, channels, frames, _ = HEADER.unpack_from(buffered)
                 length = HEADER.size + channels * frames * 2

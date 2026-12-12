@@ -193,6 +193,7 @@ class Observer:
                         # FL stores 0..128; this SDK exposes 0..1, where 127 is full.
                         velocity=min(n.velocity / 127, 1.0),
                         pan=n.pan / 128,
+                        color=int(getattr(n, "color", 0)),
                     )
                 )
         except (flp.FlpError, OSError, ValidationError) as exc:
@@ -231,7 +232,18 @@ class Observer:
         try:
             with self._lock:
                 if self._baseline is not None:
-                    self._baseline[(target.pattern, target.channel)] = list(notes)
+                    quantized = [
+                        Note(
+                            key=n.key,
+                            start=n.start,
+                            length=n.length,
+                            velocity=min(round(n.velocity * 127) / 127, 1.0),
+                            pan=max(-1.0, min(1.0, round(n.pan * 128) / 128)),
+                            color=n.color,
+                        )
+                        for n in notes
+                    ]
+                    self._baseline[(target.pattern, target.channel)] = quantized
         except Exception:
             # This is bookkeeping after an applied write.  A malformed
             # observer baseline must never turn that write into a failure.

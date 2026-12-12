@@ -96,12 +96,26 @@ void BuildSpoolState() {
 
 void WriteSmall(const char *name, const char *text) {
   if (gSpoolDir[0] == '\0') return;
-  char path[600];
-  snprintf(path, sizeof(path), "%s/%s", gSpoolDir, name);
-  FILE *f = fopen(path, "w");
+  const std::string target = std::string(gSpoolDir) + "/" + name;
+  const std::string tmp = target + ".tmp";
+  FILE *f = fopen(tmp.c_str(), "wb");
   if (f == nullptr) return;
-  fputs(text, f);
+  const size_t len = strlen(text);
+  const size_t written = fwrite(text, 1, len, f);
   fclose(f);
+  if (written != len) {
+    remove(tmp.c_str());
+    return;
+  }
+#if defined(_WIN32)
+  if (!MoveFileExA(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    remove(tmp.c_str());
+  }
+#else
+  if (rename(tmp.c_str(), target.c_str()) != 0) {
+    remove(tmp.c_str());
+  }
+#endif
 }
 
 void WriteStatus(const char *status) {
@@ -117,19 +131,19 @@ void WriteStatus(const char *status) {
 // records the calling thread, which is how an offset is classified (G) or (M).
 constexpr int kExtSlotCount = 64;
 constexpr int kExtLogCapPerSlot = 4;
-int gExtSlotHits[kExtSlotCount] = {0};
+std::atomic<int> gExtSlotHits[kExtSlotCount] = {};
 
 void LogExtSlot(int slot, intptr_t a, intptr_t b, intptr_t c) {
   if (slot < 0 || slot >= kExtSlotCount) return;
-  if (gExtSlotHits[slot] >= kExtLogCapPerSlot) return;
-  gExtSlotHits[slot]++;
+  if (!bridge_gui::OnGuiThread()) return;
+  const int prev = gExtSlotHits[slot].fetch_add(1, std::memory_order_relaxed);
+  if (prev >= kExtLogCapPerSlot) return;
   if (gSpoolDir[0] == '\0') return;
-  char path[600];
-  snprintf(path, sizeof(path), "%s/bridge_ext_slots.txt", gSpoolDir);
-  FILE *f = fopen(path, "a");
+  const std::string path = std::string(gSpoolDir) + "/bridge_ext_slots.txt";
+  FILE *f = fopen(path.c_str(), "a");
   if (f == nullptr) return;
   fprintf(f, "ext slot=%d a=%lld b=%lld c=%lld gui=%d\n", slot, (long long)a, (long long)b,
-          (long long)c, bridge_gui::OnGuiThread() ? 1 : 0);
+          (long long)c, 1);
   fclose(f);
 }
 
@@ -660,11 +674,8 @@ void _stdcall Bridge::DestroyObject() {
 // untouched, so this plugin is sonically inert).
 intptr_t _stdcall Bridge::Dispatcher(intptr_t id, intptr_t index, intptr_t value) {
   // VMT +208. Live, FL sends the ordinary FPD_* setup messages here
-  // (FPD_SetBlockSize with 128, FPD_SetSampleRate with 44100). The Bridge needs
-  // none of them to write notes, so everything but the MIDI-resolution query
-  // answers 0 ("not handled") - the same answer the pad build returned when it
-  // loaded and ran stably. Logged so a future need is visible.
-  LogExtSlot(26, id, index, value);
+  // (FPD_SetBlockSize with 128, FPD_SetSampleRate with 44100). Some FPD_* run
+  // on the real-time mixing thread (GM), so Dispatcher never performs file I/O.
   state_->abi.ObserveDispatcher(id, value);
   // Forward the subscribed push events to the ring (docs/27 s5-6). This runs on
   // whatever thread FL sends the message on - some FPD_* are (GM), i.e. the

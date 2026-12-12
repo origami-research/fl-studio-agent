@@ -59,7 +59,17 @@ SYSTEM_READABLE = (
     "/var/select",  # which shell /bin/sh runs
     "/opt/homebrew",
 )
-SYSTEM_DATA = ("/opt/homebrew/var", "/usr/local/var")
+SYSTEM_DATA = ("/opt/homebrew/var", "/usr/local/var", "/opt/homebrew/etc", "/usr/local/etc")
+SYSTEM_TLS_CERTS = (
+    "/opt/homebrew/etc/openssl@4",
+    "/opt/homebrew/etc/openssl@3",
+    "/opt/homebrew/etc/openssl@1.1",
+    "/opt/homebrew/etc/ca-certificates",
+    "/usr/local/etc/openssl@4",
+    "/usr/local/etc/openssl@3",
+    "/usr/local/etc/openssl@1.1",
+    "/usr/local/etc/ca-certificates",
+)
 # Devices any program opens; /dev/fd is the process's own descriptors.
 READ_WRITE_DEVICES = ("/dev/null", "/dev/zero", "/dev/dtracehelper")
 READ_DEVICES = ("/dev/random", "/dev/urandom")
@@ -206,6 +216,10 @@ def build_profile(workspace: Workspace, runtime: Iterable[Path], stock: Iterable
 (allow file-read* {" ".join(f'(literal "{d}")' for d in READ_DEVICES)})
 (allow file-read-metadata (literal "/dev"))
 (deny file-read* process-exec {p.subpaths(SYSTEM_DATA)})
+(allow file-read-metadata {p.literals(("/opt/homebrew/etc", "/usr/local/etc"))})
+(allow file-read* {p.subpaths(SYSTEM_TLS_CERTS)})
+(allow file-read* (regex #"^/(opt/homebrew|usr/local)/etc/(openssl(@[0-9.]+)?|ca-certificates)(/|$)"))
+(deny file-read* (regex #"/\\.env(\\.[^/]+)?$"))
 
 ; System services.
 (allow sysctl-read {sysctls})

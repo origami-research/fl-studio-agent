@@ -60,9 +60,17 @@ class ShownImage(BaseModel):
 
         try:
             with Image.open(io.BytesIO(self.data)) as decoded:
-                decoded.load()
+                decoded_fmt, decoded_size = decoded.format, decoded.size
+                if decoded_fmt == ("PNG" if self.format == "png" else "JPEG") and decoded_size == (
+                    self.width,
+                    self.height,
+                ):
+                    decoded.load()
         except Exception as exc:
             raise ValueError(f"image does not decode: {exc}") from exc
+        expected_fmt = "PNG" if self.format == "png" else "JPEG"
+        if decoded_fmt != expected_fmt or decoded_size != (self.width, self.height):
+            raise ValueError("decoded image disagrees with declared format or dimensions")
         return self
 
     @property
@@ -91,15 +99,31 @@ def image_size(fmt: str, data: bytes) -> tuple[int, int] | None:
         return struct.unpack(">II", data[16:24])
     if fmt == "jpeg" and data[:3] == _JPEG_MAGIC:
         index = 2
-        while index + 9 <= len(data):
+        n = len(data)
+        while index < n:
             if data[index] != 0xFF:
                 return None
-            marker = data[index + 1]
-            length = struct.unpack(">H", data[index + 2 : index + 4])[0]
+            while index < n and data[index] == 0xFF:
+                index += 1
+            if index >= n:
+                return None
+            marker = data[index]
+            index += 1
+            if marker in (0xD9, 0xDA):  # EOI or SOS (scan entropy data follows)
+                return None
+            if marker == 0x01 or 0xD0 <= marker <= 0xD8:  # standalone markers with no length field
+                continue
+            if index + 2 > n:
+                return None
+            length = struct.unpack(">H", data[index : index + 2])[0]
+            if length < 2 or index + length > n:
+                return None
             if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):  # a start-of-frame
-                height, width = struct.unpack(">HH", data[index + 5 : index + 9])
+                if length < 7 or index + 7 > n:
+                    return None
+                height, width = struct.unpack(">HH", data[index + 3 : index + 7])
                 return width, height
-            index += 2 + length
+            index += length
     return None
 
 

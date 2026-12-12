@@ -28,6 +28,11 @@ void Put32(FILE *f, std::uint32_t value) { fwrite(&value, sizeof(value), 1, f); 
 void Put16(FILE *f, std::uint16_t value) { fwrite(&value, sizeof(value), 1, f); }
 }
 
+Capture::Capture()
+    : ring_(static_cast<size_t>(kMinFrames * 2), 0.0f),
+      stream_ring_(static_cast<size_t>(kStreamSlots * kStreamFrames * 2), 0),
+      stream_partial_(static_cast<size_t>(kStreamFrames * 2), 0) {}
+
 Capture::~Capture() { StreamStop(); Stop(); }
 
 std::uint64_t NowNanos() {
@@ -49,8 +54,12 @@ bridge_core::CaptureReceipt Capture::Start(double seconds, int sample_rate_hint,
   if (armed_.load()) return {false, "", 0, 0, 0, sample_rate_.load(), "a capture is already armed"};
   if (sample_rate_hint >= 8000 && sample_rate_hint <= 192000) SetSampleRate(sample_rate_hint);
   const int sample_rate = sample_rate_.load();
-  const std::uint64_t frames = std::min(kMaxFrames, std::max(kMinFrames,
-      static_cast<std::uint64_t>(seconds * sample_rate)));
+  const std::uint64_t requested_frames =
+      std::min(kMaxFrames, static_cast<std::uint64_t>(seconds * sample_rate));
+  const std::uint64_t frames = std::max(kMinFrames, requested_frames);
+  while (active_pushes_.load(std::memory_order_acquire) > 0) {
+    std::this_thread::yield();
+  }
   ring_.assign(static_cast<size_t>(frames * 2), 0.0f);
   write_ = read_ = dropped_ = frames_written_ = 0;
   const std::string captures = root + "/captures";
@@ -67,7 +76,7 @@ bridge_core::CaptureReceipt Capture::Start(double seconds, int sample_rate_hint,
   }
   WriteHeader(0);
   stopping_.store(false);
-  frames_requested_.store(static_cast<std::uint64_t>(seconds * sample_rate));
+  frames_requested_.store(requested_frames);
   armed_.store(true, std::memory_order_release);
   recording_.store(false, std::memory_order_release);
   writer_ = std::thread(&Capture::Writer, this);
@@ -78,6 +87,9 @@ bridge_core::CaptureReceipt Capture::Stop() {
   std::lock_guard<std::mutex> lock(control_mu_);
   const bool was_armed = armed_.exchange(false, std::memory_order_acq_rel);
   recording_.store(false, std::memory_order_release);
+  while (active_pushes_.load(std::memory_order_acquire) > 0) {
+    std::this_thread::yield();
+  }
   stopping_.store(true, std::memory_order_release);
   if (writer_.joinable()) writer_.join();
   const std::uint64_t requested = frames_requested_.load();
@@ -102,8 +114,11 @@ bridge_core::CaptureReceipt Capture::Stop() {
 bridge_core::CaptureReceipt Capture::StreamStart(int port) {
   std::lock_guard<std::mutex> lock(control_mu_);
   if (streaming_.load()) return {false, "", 0, 0, 0, sample_rate_.load(), "a stream is already active"};
-  stream_ring_.assign(static_cast<size_t>(kStreamSlots * kStreamFrames * 2), 0);
-  stream_partial_.assign(static_cast<size_t>(kStreamFrames * 2), 0);
+  while (active_pushes_.load(std::memory_order_acquire) > 0) {
+    std::this_thread::yield();
+  }
+  std::fill(stream_ring_.begin(), stream_ring_.end(), 0);
+  std::fill(stream_partial_.begin(), stream_partial_.end(), 0);
   stream_write_ = stream_read_ = stream_sequence_ = stream_sent_ = stream_dropped_ = 0;
   stream_partial_frames_ = 0;
   stream_port_ = port;
@@ -117,6 +132,9 @@ bridge_core::CaptureReceipt Capture::StreamStart(int port) {
 bridge_core::CaptureReceipt Capture::StreamStop() {
   std::lock_guard<std::mutex> lock(control_mu_);
   const bool active = streaming_.exchange(false, std::memory_order_acq_rel);
+  while (active_pushes_.load(std::memory_order_acquire) > 0) {
+    std::this_thread::yield();
+  }
   stream_stopping_.store(true, std::memory_order_release);
   if (stream_writer_.joinable()) stream_writer_.join();
   bridge_core::CaptureReceipt receipt{active, "", stream_sent_.load(), 0, stream_dropped_.load(), stream_rate_.load(), ""};
@@ -125,13 +143,23 @@ bridge_core::CaptureReceipt Capture::StreamStop() {
 }
 
 void Capture::Push(const float *samples, int frames) {
+  struct ActiveGuard {
+    std::atomic<int> &counter;
+    explicit ActiveGuard(std::atomic<int> &c) : counter(c) {
+      counter.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~ActiveGuard() { counter.fetch_sub(1, std::memory_order_release); }
+  } guard(active_pushes_);
+
   StreamPush(samples, frames);
   if (!recording_.load(std::memory_order_acquire) || samples == nullptr || frames <= 0) return;
   const std::uint64_t capacity = ring_.size() / 2;
+  if (capacity == 0) return;
   std::uint64_t write = write_.load(std::memory_order_relaxed);
   const std::uint64_t read = read_.load(std::memory_order_acquire);
   const std::uint64_t free = capacity - std::min(capacity, write - read);
-  const std::uint64_t remaining = frames_requested_.load() - frames_written_.load() - (write - read);
+  const std::uint64_t requested = frames_requested_.load(std::memory_order_relaxed);
+  const std::uint64_t remaining = (requested > write) ? (requested - write) : 0;
   // The block that completes the capture is usually partial: frames past the
   // requested count are not wanted, so they are never "dropped". Only frames
   // we wanted and had no ring space for count as an overrun.
@@ -177,21 +205,25 @@ void Capture::StreamWriter() {
 #if defined(_WIN32)
   WSADATA data;
   if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return;
-#endif
-  const int fd = static_cast<int>(socket(AF_INET, SOCK_DGRAM, 0));
+  const SOCKET fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd == INVALID_SOCKET) { stream_dropped_.fetch_add(1); WSACleanup(); return; }
+#else
+  const int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) { stream_dropped_.fetch_add(1); return; }
+#endif
   sockaddr_in destination{};
   destination.sin_family = AF_INET;
   destination.sin_port = htons(static_cast<unsigned short>(stream_port_.load()));
   destination.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   struct Header { char magic[4]; std::uint32_t sequence; std::uint32_t sample_rate; std::uint16_t channels; std::uint16_t frames; std::uint64_t drops; };
+  static_assert(sizeof(Header) == 24, "FLAU UDP packet header must match Python HEADER (<4sIIHHQ)");
   std::vector<unsigned char> packet(sizeof(Header) + kStreamFrames * 2 * sizeof(std::int16_t));
   for (;;) {
     const std::uint64_t read = stream_read_.load(std::memory_order_relaxed);
     const std::uint64_t write = stream_write_.load(std::memory_order_acquire);
     if (read == write) {
       if (stream_stopping_.load(std::memory_order_acquire)) break;
-      std::this_thread::yield();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
       continue;
     }
     Header header{{'F', 'L', 'A', 'U'}, static_cast<std::uint32_t>(stream_sequence_.fetch_add(1)),
@@ -221,7 +253,7 @@ void Capture::Writer() {
     const std::uint64_t available = write - read;
     if (available == 0) {
       if (stopping_.load(std::memory_order_acquire)) break;
-      std::this_thread::yield();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
       continue;
     }
     const std::uint64_t take = std::min<std::uint64_t>(available, 4096);

@@ -458,7 +458,9 @@ class FLSession:
         """Yield live master-mix chunks; every gap remains visible in metadata."""
         if self.session_spool_root is None:
             raise errors.ToolError(
-                "audio_stream_unavailable", "Live audio streaming is only available during a match."
+                "audio_stream_unavailable",
+                "Live audio streaming is only available during a match.",
+                "Use fl.render() to record the mix instead.",
             )
         endpoint = AudioEndpoint(self.session_spool_root)
         endpoint.start(publish=False)
@@ -470,6 +472,7 @@ class FLSession:
             raise errors.ToolError(
                 "audio_stream_unavailable",
                 "FL Studio could not start streaming audio.",
+                "Wait a moment and retry, or use fl.render() to record the mix.",
                 retryable=True,
             )
         endpoint.publish(response.sample_rate or 44_100)

@@ -75,7 +75,8 @@
       "fl_relaunch_required",
       "file_lane_requires_reload",
       "fl_trial_unsupported",
-      "unsupported_fl_build"
+      "unsupported_fl_build",
+      "audio_stream_unavailable"
     ],
     "delivery": "ToolErrorResult JSON is delivered as the text content of isError tool results.",
     "shape": {
@@ -224,5 +225,5 @@
       }
     }
   ],
-  "version": "0.1.41"
+  "version": "0.1.42"
 }

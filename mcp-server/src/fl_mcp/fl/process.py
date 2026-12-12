@@ -84,6 +84,19 @@ def pid_alive(pid: int | None) -> bool:
     """Whether a concrete process PID is still alive, without naming its image."""
     if pid is None or pid <= 0:
         return False
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong(0)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            return bool(ok and exit_code.value == 259)  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -94,13 +107,25 @@ def pid_alive(pid: int | None) -> bool:
 
 
 def bridge_pid(spool_root: Path) -> int | None:
-    """Read the current Bridge owner PID from one session's port file."""
+    """Read the current Bridge owner PID from one session's port or heartbeat file."""
     try:
-        payload = json.loads((spool_root / "bridge_udp.json").read_text())
+        payload = json.loads((spool_root / "bridge_udp.json").read_text(encoding="utf-8"))
+        pid = payload.get("pid")
+        if isinstance(pid, int) and pid > 0:
+            return pid
     except (OSError, ValueError):
+        pass
+    try:
+        hb_text = (spool_root / "bridge_heartbeat.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return None
-    pid = payload.get("pid")
-    return pid if isinstance(pid, int) and pid > 0 else None
+    for line in hb_text.splitlines():
+        key, sep, val = line.partition("=")
+        if sep and key.strip() == "pid":
+            with contextlib.suppress(ValueError):
+                parsed = int(val.strip())
+                return parsed if parsed > 0 else None
+    return None
 
 
 def wait_for_bridge_pid(spool_root: Path, killed_pid: int | None, deadline: float) -> int | None:

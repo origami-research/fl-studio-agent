@@ -8,10 +8,17 @@ import subprocess
 import sys
 from pathlib import Path
 from time import monotonic, sleep
+from typing import Any, TextIO
 
 from fl_mcp.contract import BRIDGE_PORT_FILE
-from fl_mcp.core.carriers.control_broker import _read_endpoint, broker_version, default_endpoint
+from fl_mcp.core.carriers.control_broker import (
+    _makefile_utf8,
+    _read_endpoint,
+    broker_version,
+    default_endpoint,
+)
 from fl_mcp.errors import ToolError, control_plane_unavailable
+from fl_mcp.fl.process import bridge_pid
 from fl_mcp.platform.runtime import BrokerEndpoint
 from fl_mcp.schemas import ControlResponse, HelloEvent
 
@@ -38,10 +45,12 @@ class BrokerControl:
 
     def target_pid(self) -> int | None:
         try:
-            pid = json.loads((self._session_spool_root / BRIDGE_PORT_FILE).read_text()).get("pid")
+            pid = json.loads((self._session_spool_root / BRIDGE_PORT_FILE).read_text(encoding="utf-8")).get("pid")
+            if isinstance(pid, int) and pid > 0:
+                return pid
         except (OSError, ValueError):
-            return None
-        return pid if isinstance(pid, int) and pid > 0 else None
+            pass
+        return bridge_pid(self._session_spool_root)
 
     def is_live(self) -> bool:
         return self._hello is not None
@@ -65,7 +74,7 @@ class BrokerControl:
                 "Wait for FL to finish loading, then retry.",
                 retryable=True,
             )
-        conn = self._connect()
+        conn, reader = self._connect()
         try:
             conn.sendall(
                 (
@@ -73,11 +82,12 @@ class BrokerControl:
                         {"pid": pid, "op": op, "args": args or [], "kwargs": kwargs or {}, "timeout": timeout}
                     )
                     + "\n"
-                ).encode()
+                ).encode("utf-8")
             )
             conn.settimeout(timeout + 5)
-            payload = conn.makefile("r").readline()
+            payload = reader.readline()
         finally:
+            reader.close()
             conn.close()
         if not payload:
             raise control_plane_unavailable(op, timeout)
@@ -88,25 +98,30 @@ class BrokerControl:
             )
         return ControlResponse.model_validate(data["response"])
 
-    def _connect(self) -> socket.socket:
+    def _connect(self) -> tuple[socket.socket, TextIO]:
         deadline = monotonic() + _BROKER_START_TIMEOUT
         while monotonic() < deadline:
             endpoint = _read_endpoint(self._endpoint.port_file) or (
                 self._endpoint if self._endpoint.port else None
             )
             if endpoint:
+                conn: socket.socket | None = None
+                reader: TextIO | None = None
                 try:
                     conn = socket.create_connection((endpoint.host, endpoint.port), timeout=0.5)
+                    conn.settimeout(1.0)
+                    reader = _makefile_utf8(conn)
                     conn.sendall(
-                        (json.dumps({"kind": "broker_auth", "token": endpoint.token}) + "\n").encode()
+                        (json.dumps({"kind": "broker_auth", "token": endpoint.token}) + "\n").encode("utf-8")
                     )
-                    if json.loads(conn.makefile("r").readline()).get("ok") and self._matches_broker_version(
-                        conn
-                    ):
-                        return conn
-                    conn.close()
+                    if json.loads(reader.readline()).get("ok") and self._matches_broker_version(conn, reader):
+                        return conn, reader
                 except (OSError, ValueError):
                     pass
+                if reader is not None:
+                    reader.close()
+                if conn is not None:
+                    conn.close()
             if not self._broker_spawned:
                 self._start_broker()
             sleep(0.1)
@@ -128,10 +143,11 @@ class BrokerControl:
             )
 
     @staticmethod
-    def _matches_broker_version(conn: socket.socket) -> bool:
-        conn.sendall((json.dumps({"kind": "broker_hello", "version": broker_version()}) + "\n").encode())
+    def _matches_broker_version(conn: Any, reader: TextIO | None = None) -> bool:
+        conn.sendall((json.dumps({"kind": "broker_hello", "version": broker_version()}) + "\n").encode("utf-8"))
+        active_reader = reader if reader is not None else _makefile_utf8(conn)
         try:
-            data = json.loads(conn.makefile("r").readline())
+            data = json.loads(active_reader.readline())
         except ValueError:
             return False
         return data == {"kind": "broker_hello", "version": broker_version()}

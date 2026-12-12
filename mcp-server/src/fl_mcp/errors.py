@@ -43,6 +43,7 @@ ErrorCategory = Literal[
     "file_lane_requires_reload",
     "fl_trial_unsupported",
     "unsupported_fl_build",
+    "audio_stream_unavailable",
 ]
 
 
@@ -257,8 +258,8 @@ def kernel_unavailable(detail: str) -> ToolError:
     return ToolError(
         "kernel_unavailable",
         f"The Python kernel for run could not start: {detail}",
-        "This is an engine setup problem on this host, not your code. FL and the project are "
-        "unaffected; the other tools still work. Retry once, then report it.",
+        "This is an engine setup problem on this host, not your code. FL Studio and the song are "
+        "unaffected. Retry once, then report it.",
         retryable=True,
     )
 

@@ -17,12 +17,31 @@
 #ifndef FLMCP_MINIJSON_H
 #define FLMCP_MINIJSON_H
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <locale.h>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 #include <string>
 #include <vector>
 
 namespace minijson {
+
+constexpr int kMaxParseDepth = 32;
+
+inline double ParseDoubleCLocale(const char* p, char** end) {
+#if defined(_WIN32)
+  static const _locale_t c_loc = _create_locale(LC_NUMERIC, "C");
+  return _strtod_l(p, end, c_loc);
+#elif defined(__APPLE__)
+  return strtod_l(p, end, nullptr);
+#else
+  static const locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(0));
+  return strtod_l(p, end, c_loc);
+#endif
+}
 
 class Value;
 using Object = std::vector<std::pair<std::string, Value>>;
@@ -74,7 +93,7 @@ class Parser {
 
   bool Parse(Value* out) {
     SkipSpace();
-    if (!ParseValue(out)) return false;
+    if (!ParseValue(out, 0)) return false;
     SkipSpace();
     return true;  // trailing bytes tolerated; the payload we care about is read
   }
@@ -174,7 +193,8 @@ class Parser {
     return true;
   }
 
-  bool ParseValue(Value* out) {
+  bool ParseValue(Value* out, int depth) {
+    if (depth > kMaxParseDepth) return false;
     SkipSpace();
     switch (*p_) {
       case '\0':
@@ -192,7 +212,7 @@ class Parser {
           if (*p_ != ':') return false;
           ++p_;
           Value child;
-          if (!ParseValue(&child)) return false;
+          if (!ParseValue(&child, depth + 1)) return false;
           out->object.emplace_back(key, child);
           SkipSpace();
           if (*p_ == ',') { ++p_; continue; }
@@ -207,7 +227,7 @@ class Parser {
         if (*p_ == ']') { ++p_; return true; }
         while (true) {
           Value child;
-          if (!ParseValue(&child)) return false;
+          if (!ParseValue(&child, depth + 1)) return false;
           out->array.push_back(child);
           SkipSpace();
           if (*p_ == ',') { ++p_; continue; }
@@ -234,7 +254,7 @@ class Parser {
         return true;
       default: {
         char* end = nullptr;
-        double value = strtod(p_, &end);
+        double value = ParseDoubleCLocale(p_, &end);
         if (end == p_) return false;
         p_ = end;
         out->type = Type::Number;
@@ -247,17 +267,31 @@ class Parser {
 
 inline bool Parse(const char* text, Value* out) { return Parser(text).Parse(out); }
 
-// Minimal escaping for the strings we emit (paths, error messages).
+// Complete RFC 8259 string escaping for paths and error messages.
 inline std::string Escape(const std::string& in) {
   std::string out;
-  for (char c : in) {
+  out.reserve(in.size());
+  for (char raw : in) {
+    const unsigned char c = static_cast<unsigned char>(raw);
     if (c == '"' || c == '\\') {
       out.push_back('\\');
-      out.push_back(c);
+      out.push_back(raw);
     } else if (c == '\n') {
       out += "\\n";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else if (c == '\t') {
+      out += "\\t";
+    } else if (c == '\b') {
+      out += "\\b";
+    } else if (c == '\f') {
+      out += "\\f";
+    } else if (c < 0x20) {
+      char buf[7];
+      std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+      out += buf;
     } else {
-      out.push_back(c);
+      out.push_back(raw);
     }
   }
   return out;

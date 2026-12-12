@@ -115,23 +115,52 @@ def reg_xml_path() -> Path:
 _SHARED_DATA = re.compile(r'<Value Name="Shared data"[^>]*>([^<]*)</Value>')
 
 
+def _windows_registry_user_data_dir() -> Path | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Image-Line\Shared\Paths") as key:
+            raw, _ = winreg.QueryValueEx(key, "Shared data")
+    except OSError:
+        return None
+    cleaned = str(raw).strip().rstrip("/\\") if raw else ""
+    return Path(cleaned) if cleaned else None
+
+
 def _registered_user_data_dir() -> Path | None:
     """The folder FL records as its user data folder (Options > File settings),
-    or None when reg.xml or the value is missing."""
+    or None when reg.xml / HKCU Shared\\Paths or the value is missing."""
+    win_reg = _windows_registry_user_data_dir()
+    if win_reg is not None:
+        return win_reg
     try:
         text = reg_xml_path().read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     match = _SHARED_DATA.search(text)
-    value = unescape(match.group(1)).strip() if match else ""
+    value = unescape(match.group(1)).strip().rstrip("/\\") if match else ""
     return Path(value) if value else None
 
 
 def fl_user_data_dir() -> Path:
-    """FL's user data folder: what FL's reg.xml records (the user can move it),
-    else the default ~/Documents/Image-Line. Windows keeps it in the registry
-    and is not read here, so it takes the default or the candidates below."""
-    return _registered_user_data_dir() or Path.home() / "Documents" / "Image-Line"
+    """FL's user data folder: what FL's registry/reg.xml records (the user can move it),
+    else OneDrive Documents on Windows 11 when active, else ~/Documents/Image-Line."""
+    registered = _registered_user_data_dir()
+    if registered is not None:
+        return registered
+    home = Path.home()
+    default = home / "Documents" / "Image-Line"
+    if sys.platform == "win32":
+        one_drive = os.environ.get("ONEDRIVE")
+        od_root = (Path(one_drive) if one_drive else home / "OneDrive") / "Documents" / "Image-Line"
+        if (od_root / "FL Studio" / "Settings").is_dir() or (not default.is_dir() and od_root.is_dir()):
+            return od_root
+    return default
 
 
 def fl_settings_dirs() -> list[Path]:
@@ -143,13 +172,18 @@ def fl_settings_dirs() -> list[Path]:
         settings = registered / "FL Studio" / "Settings"
         return [settings] if settings.is_dir() else []
     home = Path.home()
-    roots = [home / "Documents" / "Image-Line"]
     if sys.platform == "win32":
         one_drive = os.environ.get("ONEDRIVE")
-        roots.append((Path(one_drive) if one_drive else home / "OneDrive") / "Documents" / "Image-Line")
+        od_root = (Path(one_drive) if one_drive else home / "OneDrive") / "Documents" / "Image-Line"
+        roots = [od_root, home / "Documents" / "Image-Line"]
     else:
-        roots.append(home / "Image-Line")
-    return [r / "FL Studio" / "Settings" for r in roots if (r / "FL Studio" / "Settings").is_dir()]
+        roots = [home / "Documents" / "Image-Line", home / "Image-Line"]
+    seen: list[Path] = []
+    for r in roots:
+        candidate = r / "FL Studio" / "Settings"
+        if candidate.is_dir() and candidate not in seen:
+            seen.append(candidate)
+    return seen
 
 
 def primary_settings_dir() -> Path | None:

@@ -105,18 +105,45 @@ class Reassembler:
     the last piece lands, then return the reassembled payload dict.
     """
 
+    MAX_PENDING = 32
+    MAX_CHUNKS = 4096
+
     def __init__(self):
         self._pending = {}  # msg_id -> {seq: data_piece}
 
     def feed(self, frame_type, payload):
         if frame_type != TYPE_CHUNK:
             return payload
-        msg_id, seq, of, data = payload["id"], payload["seq"], payload["of"], payload["data"]
+        try:
+            msg_id, seq, of, data = payload["id"], payload["seq"], payload["of"], payload["data"]
+        except (KeyError, TypeError) as exc:
+            raise FrameError(f"missing chunk envelope field: {exc}") from exc
+        if (
+            isinstance(seq, bool)
+            or isinstance(of, bool)
+            or not isinstance(seq, int)
+            or not isinstance(of, int)
+            or not isinstance(data, str)
+            or of <= 0
+            or of > self.MAX_CHUNKS
+            or seq < 0
+            or seq >= of
+        ):
+            raise FrameError(f"invalid chunk envelope seq={seq!r} of={of!r}")
+        if msg_id not in self._pending and len(self._pending) >= self.MAX_PENDING:
+            oldest = next(iter(self._pending))
+            del self._pending[oldest]
         parts = self._pending.setdefault(msg_id, {})
         parts[seq] = data
         if len(parts) < of:
             return None
         del self._pending[msg_id]
-        b64_str = "".join(parts[i] for i in range(of))
-        json_bytes = base64.b64decode(b64_str.encode("ascii"))
-        return json.loads(json_bytes.decode("utf-8"))
+        try:
+            b64_str = "".join(parts[i] for i in range(of))
+            json_bytes = base64.b64decode(b64_str.encode("ascii"))
+            assembled = json.loads(json_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise FrameError(f"malformed chunked payload: {type(exc).__name__}: {exc}") from exc
+        if not isinstance(assembled, dict):
+            raise FrameError(f"chunked payload is not a JSON object: {type(assembled).__name__}")
+        return assembled

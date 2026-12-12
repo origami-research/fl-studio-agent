@@ -19,14 +19,20 @@ A program that opens NUL itself is still refused, for example cmd's ``> NUL``.
 
 from __future__ import annotations
 
+import contextlib
 import uuid
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 
 def share_null_device(os_module: ModuleType, subprocess_module: ModuleType, folder: str) -> None:
     """Point ``os.devnull`` and ``subprocess.DEVNULL`` at files in ``folder``."""
-    os_module.devnull = os_module.path.join(folder, "devnull")
+    os_module.makedirs(folder, exist_ok=True)
+    stand_in = os_module.path.join(folder, "devnull")
+    os_module.devnull = stand_in
+    with contextlib.suppress(OSError):
+        Path(stand_in).touch(exist_ok=True)
 
     def _get_devnull(self: Any) -> int:
         if not hasattr(self, "_devnull"):

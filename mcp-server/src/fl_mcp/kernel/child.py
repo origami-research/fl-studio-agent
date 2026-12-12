@@ -94,6 +94,7 @@ class Channel:
 
     def _on_interrupt(self, signum: int, frame: object) -> None:
         if self._running and self._running == self._interrupted:
+            self._running = 0
             raise KeyboardInterrupt
 
     def send(self, message: wire.Ready | wire.Call | wire.Done) -> None:
@@ -105,7 +106,9 @@ class Channel:
             self._running = number
             if self._interrupted != number:  # else it came before the cell started
                 importlib.invalidate_caches()  # packages installed since the last cell import
-                return run_cell(cell.code, namespace)
+                result = run_cell(cell.code, namespace)
+                self._running = 0
+                return result
         except KeyboardInterrupt:  # before the user code, or in run_cell's own frame after it
             pass
         finally:

@@ -10,6 +10,7 @@
 #include "bridge_core.h"
 
 #if defined(_WIN32)
+#include <windows.h>
 #include <direct.h>
 #else
 #include <sys/stat.h>
@@ -52,11 +53,22 @@ bool ReadFile(const std::string &path, std::string *out) {
 }
 
 bool WriteFile(const std::string &path, const std::string &text) {
-  FILE *f = fopen(path.c_str(), "wb");
+  const std::string tmp = path + ".tmp";
+  FILE *f = fopen(tmp.c_str(), "wb");
   if (f == nullptr) return false;
-  size_t written = fwrite(text.data(), 1, text.size(), f);
+  const size_t written = fwrite(text.data(), 1, text.size(), f);
   fclose(f);
-  return written == text.size();
+  if (written != text.size()) {
+    std::remove(tmp.c_str());
+    return false;
+  }
+  std::error_code ec;
+  std::filesystem::rename(std::filesystem::u8path(tmp), std::filesystem::u8path(path), ec);
+  if (ec) {
+    std::remove(tmp.c_str());
+    return false;
+  }
+  return true;
 }
 
 // Pending ids listed by any root's queue index. The queue - never a directory
@@ -205,21 +217,97 @@ std::string FormatHeartbeat(const HeartbeatState &s) {
   return out;
 }
 
-std::string UserDataDir(const char *home) {
-  const std::string fallback = std::string(home) + "/Documents/Image-Line";
-  std::string xml;
-  if (!ReadFile(std::string(home) + "/Library/Preferences/Image-Line/reg.xml", &xml)) return fallback;
-  const std::string open = "<Value Name=\"Shared data\"";
-  size_t at = xml.find(open);
-  if (at == std::string::npos) return fallback;
-  size_t start = xml.find('>', at);
-  size_t end = start == std::string::npos ? start : xml.find('<', start);
-  if (end == std::string::npos) return fallback;
-  std::string value = xml.substr(start + 1, end - start - 1);
-  while (!value.empty() && (value.back() == '/' || value.back() == '\\' || isspace(static_cast<unsigned char>(value.back())))) value.pop_back();
-  size_t lead = value.find_first_not_of(" \t\r\n");
-  if (lead == std::string::npos) return fallback;
+std::string TrimUserDataValue(std::string value) {
+  // Unescape standard XML entities from reg.xml Shared data paths.
+  const struct {
+    const char *entity;
+    const char *plain;
+  } kEntities[] = {{"&quot;", "\""}, {"&apos;", "'"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&amp;", "&"}};
+  for (const auto &item : kEntities) {
+    size_t pos = 0;
+    const size_t elen = std::strlen(item.entity);
+    const size_t plen = std::strlen(item.plain);
+    while ((pos = value.find(item.entity, pos)) != std::string::npos) {
+      value.replace(pos, elen, item.plain);
+      pos += plen;
+    }
+  }
+  while (!value.empty() &&
+         (value.back() == '/' || value.back() == '\\' || std::isspace(static_cast<unsigned char>(value.back())))) {
+    value.pop_back();
+  }
+  const size_t lead = value.find_first_not_of(" \t\r\n");
+  if (lead == std::string::npos) return "";
   return value.substr(lead);
+}
+
+bool DirExistsUtf8(const std::string &utf8_path) {
+  if (utf8_path.empty()) return false;
+  std::error_code ec;
+  return std::filesystem::is_directory(std::filesystem::u8path(utf8_path), ec) && !ec;
+}
+
+#if defined(_WIN32)
+std::string WindowsRegistrySharedDataDir() {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Image-Line\\Shared\\Paths", 0, KEY_READ, &key) != ERROR_SUCCESS) {
+    return "";
+  }
+  wchar_t wbuf[1024] = {0};
+  DWORD bytes = sizeof(wbuf) - sizeof(wchar_t);
+  DWORD type = 0;
+  const LONG rc = RegQueryValueExW(key, L"Shared data", nullptr, &type, reinterpret_cast<LPBYTE>(wbuf), &bytes);
+  RegCloseKey(key);
+  if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || wbuf[0] == L'\0') {
+    return "";
+  }
+  const int needed = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, nullptr, 0, nullptr, nullptr);
+  if (needed <= 1) return "";
+  std::string utf8(static_cast<size_t>(needed - 1), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, utf8.data(), needed, nullptr, nullptr);
+  return TrimUserDataValue(utf8);
+}
+#endif
+
+std::string UserDataDir(const char *home) {
+  const std::string home_str = home != nullptr ? std::string(home) : "";
+  const std::string fallback = home_str + "/Documents/Image-Line";
+  std::string xml;
+  if (ReadFile(home_str + "/Library/Preferences/Image-Line/reg.xml", &xml)) {
+    const std::string open = "<Value Name=\"Shared data\"";
+    const size_t at = xml.find(open);
+    if (at != std::string::npos) {
+      const size_t start = xml.find('>', at);
+      const size_t end = start == std::string::npos ? start : xml.find('<', start);
+      if (end != std::string::npos) {
+        const std::string cleaned = TrimUserDataValue(xml.substr(start + 1, end - start - 1));
+        if (!cleaned.empty()) return cleaned;
+      }
+    }
+  }
+#if defined(_WIN32)
+  const char *env_home = std::getenv("HOME");
+  const char *user_profile = std::getenv("USERPROFILE");
+  const bool is_live_home =
+      !home_str.empty() &&
+      ((user_profile != nullptr && home_str == user_profile) || (env_home != nullptr && home_str == env_home));
+  if (is_live_home) {
+    const std::string reg_dir = WindowsRegistrySharedDataDir();
+    if (!reg_dir.empty() && DirExistsUtf8(reg_dir)) return reg_dir;
+    const char *onedrive = std::getenv("ONEDRIVE");
+    if (onedrive != nullptr && onedrive[0] != '\0') {
+      const std::string od_dir = std::string(onedrive) + "/Documents/Image-Line";
+      if (DirExistsUtf8(od_dir + "/FL Studio/Settings") || (!DirExistsUtf8(fallback) && DirExistsUtf8(od_dir))) {
+        return od_dir;
+      }
+    }
+  }
+#endif
+  const std::string onedrive_sub = home_str + "/OneDrive/Documents/Image-Line";
+  if (DirExistsUtf8(onedrive_sub + "/FL Studio/Settings") || (!DirExistsUtf8(fallback) && DirExistsUtf8(onedrive_sub))) {
+    return onedrive_sub;
+  }
+  return fallback;
 }
 
 std::vector<std::string> SpoolRoots(const char *home, const char *spool_root) {

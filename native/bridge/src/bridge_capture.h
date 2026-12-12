@@ -16,7 +16,7 @@ namespace bridge_capture {
 
 class Capture final : public bridge_core::CaptureControl {
  public:
-  Capture() = default;
+  Capture();
   ~Capture() override;
   bridge_core::CaptureReceipt Start(double seconds, int sample_rate_hint, const std::string &root,
                                     int command_id) override;
@@ -41,6 +41,7 @@ class Capture final : public bridge_core::CaptureControl {
   std::vector<float> ring_;
   std::atomic<std::uint64_t> write_{0}, read_{0}, dropped_{0}, frames_written_{0};
   std::atomic<bool> armed_{false}, recording_{false}, stopping_{false};
+  std::atomic<int> active_pushes_{0};
   std::atomic<std::uint64_t> frames_requested_{0}, last_block_nanos_{0};
   std::thread writer_;
   std::mutex control_mu_;

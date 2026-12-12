@@ -482,7 +482,7 @@ BUILTIN_FALLBACK = CapabilityProfile(
 
 def _load_file(path: Path) -> CapabilityProfile:
     try:
-        doc = json.loads(path.read_text())
+        doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ProfileError(f"cannot read profile {path}: {exc}") from exc
     return parse_profile(doc)
@@ -490,11 +490,16 @@ def _load_file(path: Path) -> CapabilityProfile:
 
 def _spool_profile_path() -> Path | None:
     """<spool>/profile.json in the preferred existing spool root, if present."""
-    for settings in flpaths.fl_settings_dirs():
-        for sub in flpaths.SPOOL_SUBDIRS:
-            candidate = settings / sub / PROFILE_FILENAME
-            if candidate.is_file():
-                return candidate
+    override = os.environ.get("FLMCP_SPOOL_ROOT")
+    roots = (
+        [Path(override)]
+        if override
+        else [settings / sub for settings in flpaths.fl_settings_dirs() for sub in flpaths.SPOOL_SUBDIRS]
+    )
+    for root in roots:
+        candidate = root / PROFILE_FILENAME
+        if candidate.is_file():
+            return candidate
     return None
 
 
@@ -521,7 +526,7 @@ def packaged_profiles() -> dict[str, dict]:
     root = resources.files(__package__) / "profiles"
     for entry in root.iterdir():
         if entry.name.endswith(".json"):
-            out[entry.name] = json.loads(entry.read_text())
+            out[entry.name] = json.loads(entry.read_text(encoding="utf-8"))
     return out
 
 

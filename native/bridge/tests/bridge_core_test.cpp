@@ -259,6 +259,55 @@ int main() {
     fclose(f);
     CHECK(bridge_core::UserDataDir(other.c_str()) == "/Users/x/Documents/Music/Image-Line");
     CHECK(Contains(bridge_core::SpoolRoots(other.c_str())[0], "/Users/x/Documents/Music/Image-Line/FL Studio/Settings/"));
+
+    // XML entity unescaping + OneDrive Documents fallback when ~/Documents/Image-Line is absent.
+    f = fopen(reg.c_str(), "wb");
+    fputs("<Value Name=\"Shared data\" Type=\"2\">/Users/x/R&amp;B Beats/Image-Line/</Value>", f);
+    fclose(f);
+    CHECK(bridge_core::UserDataDir(other.c_str()) == "/Users/x/R&B Beats/Image-Line");
+
+    const std::string od_home = TempDir("bridge_core_test_onedrive");
+    CHECK(MakeDirs(od_home + "/OneDrive/Documents/Image-Line/FL Studio/Settings"));
+    CHECK(bridge_core::UserDataDir(od_home.c_str()) == od_home + "/OneDrive/Documents/Image-Line");
+  }
+
+  // --- minijson hardening: recursion cap, control-char escaping, C-locale numbers
+  {
+    std::string deep(40, '[');
+    deep.append(40, ']');
+    minijson::Value too_deep;
+    CHECK(!minijson::Parse(deep.c_str(), &too_deep));
+
+    const std::string escaped = minijson::Escape("a\r\nb\tc\x07");
+    CHECK(escaped == "a\\r\\nb\\tc\\u0007");
+    minijson::Value roundtrip;
+    const std::string wrapped = "{\"s\":\"" + escaped + "\",\"n\":0.5}";
+    CHECK(minijson::Parse(wrapped.c_str(), &roundtrip));
+    CHECK(roundtrip.Str("s", "") == "a\r\nb\tc\x07");
+    CHECK(roundtrip.Num("n", 0.0) == 0.5);
+  }
+
+  // --- Capture audio-thread Push vs control-thread Stop/Start race & underflow check
+  {
+    bridge_capture::Capture race_capture;
+    race_capture.SetSampleRate(48000);
+    const std::string cap_root = TempDir("bridge_capture_race");
+    std::atomic<bool> keep_pushing{true};
+    std::thread audio_thread([&] {
+      float stereo[256 * 2] = {0.1f};
+      while (keep_pushing.load(std::memory_order_relaxed)) {
+        race_capture.Push(stereo, 256);
+      }
+    });
+    for (int round = 0; round < 12; ++round) {
+      auto st = race_capture.Start(4096.0 / 48000.0, 48000, cap_root, 800 + round);
+      CHECK(st.ok);
+      race_capture.SetPlaying(true);
+      std::this_thread::sleep_for(std::chrono::milliseconds(3));
+      (void)race_capture.Stop();
+    }
+    keep_pushing.store(false, std::memory_order_relaxed);
+    audio_thread.join();
   }
   const std::string preferred = roots[0];
   CHECK(MakeDirs(preferred + "/commands"));

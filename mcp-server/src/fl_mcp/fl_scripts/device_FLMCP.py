@@ -158,21 +158,48 @@ class Reassembler:
     the last piece lands, then return the reassembled payload dict.
     """
 
+    MAX_PENDING = 32
+    MAX_CHUNKS = 4096
+
     def __init__(self):
         self._pending = {}  # msg_id -> {seq: data_piece}
 
     def feed(self, frame_type, payload):
         if frame_type != TYPE_CHUNK:
             return payload
-        msg_id, seq, of, data = payload["id"], payload["seq"], payload["of"], payload["data"]
+        try:
+            msg_id, seq, of, data = payload["id"], payload["seq"], payload["of"], payload["data"]
+        except (KeyError, TypeError) as exc:
+            raise FrameError(f"missing chunk envelope field: {exc}") from exc
+        if (
+            isinstance(seq, bool)
+            or isinstance(of, bool)
+            or not isinstance(seq, int)
+            or not isinstance(of, int)
+            or not isinstance(data, str)
+            or of <= 0
+            or of > self.MAX_CHUNKS
+            or seq < 0
+            or seq >= of
+        ):
+            raise FrameError(f"invalid chunk envelope seq={seq!r} of={of!r}")
+        if msg_id not in self._pending and len(self._pending) >= self.MAX_PENDING:
+            oldest = next(iter(self._pending))
+            del self._pending[oldest]
         parts = self._pending.setdefault(msg_id, {})
         parts[seq] = data
         if len(parts) < of:
             return None
         del self._pending[msg_id]
-        b64_str = "".join(parts[i] for i in range(of))
-        json_bytes = base64.b64decode(b64_str.encode("ascii"))
-        return json.loads(json_bytes.decode("utf-8"))
+        try:
+            b64_str = "".join(parts[i] for i in range(of))
+            json_bytes = base64.b64decode(b64_str.encode("ascii"))
+            assembled = json.loads(json_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise FrameError(f"malformed chunked payload: {type(exc).__name__}: {exc}") from exc
+        if not isinstance(assembled, dict):
+            raise FrameError(f"chunked payload is not a JSON object: {type(assembled).__name__}")
+        return assembled
 # === END flmcp_codec.py ===
 
 # ControlResponse.id is a required `int` (not Optional) in schemas.py. A frame
@@ -732,6 +759,9 @@ def _retry_deferred_ops():
     still_pending = []
     for entry in _deferred_ops:
         message, req_id = entry["message"], entry["req_id"]
+        arrived = entry.get("arrived")
+        if arrived is not None and _expired(message, arrived):
+            continue
         fn = _resolve_fn(message.get("op", ""))
         try:
             ret = fn(*message.get("args", []), **message.get("kwargs", {}))
@@ -752,7 +782,7 @@ def _retry_deferred_ops():
     _deferred_ops[:] = still_pending
 
 
-def _dispatch(message):
+def _dispatch(message, arrived=None):
     # Per-session addressing (#150): the shared MIDI wire broadcasts to every
     # FL instance; a request tagged for another FL's process id is not ours.
     # Returning None sends no response, so the addressed FL is the only voice.
@@ -785,7 +815,7 @@ def _dispatch(message):
         ret = fn(*args, **kwargs)
     except RuntimeError as exc:
         if UNSAFE_AT_CURRENT_TIME in str(exc):
-            _deferred_ops.append({"message": message, "req_id": req_id, "ticks": 0})
+            _deferred_ops.append({"message": message, "req_id": req_id, "ticks": 0, "arrived": arrived})
             return None  # no response yet - OnIdle retries and replies when it lands or gives up
         return _error_response(req_id, exc)
     except Exception as exc:
@@ -855,15 +885,18 @@ _inbox = []  # [("run", request, arrived) | ("answer", response, arrived), ...],
 def OnSysEx(event):
     try:
         decoded = decode_frame(event.sysex)
+        if decoded is None:
+            return  # not our traffic
+        frame_type, payload = decoded
+        if frame_type not in (TYPE_REQUEST, TYPE_CHUNK):
+            return  # we only expect requests (and chunks of them) on our input port
+        message = _reassembler.feed(frame_type, payload)
     except FrameError as exc:
         _inbox.append(("answer", {"id": UNKNOWN_ID, "ok": False, "err": str(exc)}, _now()))
         return
-    if decoded is None:
-        return  # not our traffic
-    frame_type, payload = decoded
-    if frame_type not in (TYPE_REQUEST, TYPE_CHUNK):
-        return  # we only expect requests (and chunks of them) on our input port
-    message = _reassembler.feed(frame_type, payload)
+    except Exception as exc:
+        _inbox.append(("answer", {"id": UNKNOWN_ID, "ok": False, "err": f"{type(exc).__name__}: {exc}"}, _now()))
+        return
     if message is not None:  # None: a chunk buffered, awaiting the rest of this message
         _inbox.append(("run", message, _now()))
 
@@ -884,7 +917,7 @@ def _serve_inbox():
             if kind == "run":
                 if not isinstance(item, dict) or _expired(item, arrived):
                     continue
-                response = _dispatch(item)
+                response = _dispatch(item, arrived)
             else:
                 response = item
             if response is not None:  # None: deferred (unsafe at current time); it replies when it lands

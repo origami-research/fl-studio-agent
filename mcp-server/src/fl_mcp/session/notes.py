@@ -413,6 +413,7 @@ def _tool_note(note: flp.FlpNote, ppq: int) -> Note:
         length=note.length / ppq,
         velocity=min(note.velocity / 127, 1.0),
         pan=note.pan / 128,
+        color=int(getattr(note, "color", 0)),
     )
 
 

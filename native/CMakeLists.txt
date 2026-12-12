@@ -122,7 +122,7 @@ if(APPLE)
     set_target_properties(bridge PROPERTIES SUFFIX ".dylib")
 elseif(WIN32)
     set_target_properties(bridge PROPERTIES SUFFIX ".dll")
-    target_link_libraries(bridge PRIVATE ws2_32)
+    target_link_libraries(bridge PRIVATE ws2_32 advapi32)
 endif()
 
 # Bridge core unit test: drives PollOnce/BuildNotesParams and the wp_* discovery
@@ -141,7 +141,7 @@ target_compile_options(bridge_core_test PRIVATE
 )
 target_link_options(bridge_core_test PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fsanitize=address,undefined>)
 if(WIN32)
-    target_link_libraries(bridge_core_test PRIVATE ws2_32)
+    target_link_libraries(bridge_core_test PRIVATE ws2_32 advapi32)
 endif()
 
 add_executable(bridge_abi_test
@@ -173,6 +173,9 @@ target_compile_options(bridge_events_test PRIVATE
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-ignored-attributes>
 )
 target_link_options(bridge_events_test PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fsanitize=address,undefined>)
+if(WIN32)
+    target_link_libraries(bridge_events_test PRIVATE advapi32)
+endif()
 
 # GUI-thread marshal test: the property the FHD_AddNotesToPR deadlock fix rests
 # on - work handed over from a worker thread runs on the MAIN thread, and only
@@ -256,3 +259,6 @@ target_compile_options(bridge_spool_cli PRIVATE
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-macro-redefined>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-deprecated-declarations>
 )
+if(WIN32)
+    target_link_libraries(bridge_spool_cli PRIVATE advapi32)
+endif()

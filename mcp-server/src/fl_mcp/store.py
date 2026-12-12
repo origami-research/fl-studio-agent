@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from collections import Counter
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -145,16 +146,27 @@ def noteset_hash(notes: list[Note]) -> str:
 
 def diff_notes(old: list[Note], new: list[Note]) -> NoteDelta:
     """Structured delta: added/removed, with near-matches paired as moved."""
-    old_by_hash = {note_hash(n): n for n in old}
-    new_by_hash = {note_hash(n): n for n in new}
-    removed = [n for h, n in old_by_hash.items() if h not in new_by_hash]
-    added = [n for h, n in new_by_hash.items() if h not in old_by_hash]
-    moved = _pair_moves(removed, added)
-    paired_from = {note_hash(m.from_) for m in moved}
-    paired_to = {note_hash(m.to) for m in moved}
+    old_hashes = [note_hash(n) for n in old]
+    new_hashes = [note_hash(n) for n in new]
+    rem_old = Counter(old_hashes) - Counter(new_hashes)
+    rem_new = Counter(new_hashes) - Counter(old_hashes)
+
+    removed: list[Note] = []
+    for n, h in zip(old, old_hashes, strict=True):
+        if rem_old[h] > 0:
+            removed.append(n)
+            rem_old[h] -= 1
+
+    added: list[Note] = []
+    for n, h in zip(new, new_hashes, strict=True):
+        if rem_new[h] > 0:
+            added.append(n)
+            rem_new[h] -= 1
+
+    moved, paired_old_idx, paired_new_idx = _pair_moves(removed, added)
     return NoteDelta(
-        added=[n for n in added if note_hash(n) not in paired_to],
-        removed=[n for n in removed if note_hash(n) not in paired_from],
+        added=[n for idx, n in enumerate(added) if idx not in paired_new_idx],
+        removed=[n for idx, n in enumerate(removed) if idx not in paired_old_idx],
         moved=moved,
     )
 
@@ -162,12 +174,12 @@ def diff_notes(old: list[Note], new: list[Note]) -> NoteDelta:
 # -- the one helper ----------------------------------------------------------------
 
 
-def _pair_moves(removed: list[Note], added: list[Note]) -> list[NoteMove]:
+def _pair_moves(removed: list[Note], added: list[Note]) -> tuple[list[NoteMove], set[int], set[int]]:
     """Greedy nearest-match within (MOVE_START_WINDOW_BEATS,
     MOVE_PITCH_WINDOW_SEMITONES) so a dragged note reads as moved."""
-    candidates: list[tuple[float, Note, Note]] = []
-    for old in removed:
-        for new in added:
+    candidates: list[tuple[float, int, int, Note, Note]] = []
+    for old_idx, old in enumerate(removed):
+        for new_idx, new in enumerate(added):
             start_delta = abs(old.start - new.start)
             pitch_delta = abs(old.key - new.key)
             if start_delta > MOVE_START_WINDOW_BEATS or pitch_delta > MOVE_PITCH_WINDOW_SEMITONES:
@@ -176,18 +188,17 @@ def _pair_moves(removed: list[Note], added: list[Note]) -> list[NoteMove]:
             distance = (
                 start_delta / MOVE_START_WINDOW_BEATS + pitch_delta / MOVE_PITCH_WINDOW_SEMITONES
             ) / 2
-            candidates.append((distance, old, new))
-    candidates.sort(key=lambda c: c[0])  # closest first
+            candidates.append((distance, old_idx, new_idx, old, new))
+    candidates.sort(key=lambda c: (c[0], c[1], c[2]))  # closest first
 
     moves: list[NoteMove] = []
-    paired_from: set[str] = set()
-    paired_to: set[str] = set()
-    for distance, old, new in candidates:
-        old_hash, new_hash = note_hash(old), note_hash(new)
-        if old_hash in paired_from or new_hash in paired_to:
+    paired_from: set[int] = set()
+    paired_to: set[int] = set()
+    for distance, old_idx, new_idx, old, new in candidates:
+        if old_idx in paired_from or new_idx in paired_to:
             continue
-        paired_from.add(old_hash)
-        paired_to.add(new_hash)
+        paired_from.add(old_idx)
+        paired_to.add(new_idx)
         confidence = max(round(1.0 - distance, 3), _MIN_MOVE_CONFIDENCE)
         moves.append(NoteMove(from_=old, to=new, confidence=confidence))
-    return moves
+    return moves, paired_from, paired_to
