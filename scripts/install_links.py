@@ -36,6 +36,7 @@ REGISTRY_NAME = "io.github.origami-research/fl-studio-agent"
 REPO_URL = "https://github.com/origami-research/fl-studio-agent"
 # The engine's page on musicarena.io, where AI models use it to produce in FL Studio and people vote.
 WEBSITE_URL = "https://musicarena.io/mcp"
+COPILOT_URL = "https://musicarena.io/copilot"
 # The listing on Glama; awesome-mcp-servers lists only servers whose README links their Glama page.
 GLAMA_URL = "https://glama.ai/mcp/servers/origami-research/fl-studio-agent"
 TITLE = "FL Studio Agent"
@@ -204,6 +205,7 @@ def install_section() -> str:
     agy_cli = f"agy mcp add {SERVER_KEY} -- {' '.join(LAUNCH)}"
     muse_cli = f"muse mcp add {SERVER_KEY} -- {' '.join(LAUNCH)}"
     return f"""{START}
+[![FL Copilot Desktop](https://img.shields.io/badge/FL_Copilot-Windows_%26_macOS-FF6B2C?style=flat-square)]({COPILOT_URL})
 [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)]({cursor_link()})
 [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=flat-square&logo=visualstudiocode&logoColor=white)]({vscode_link()})
 [![Claude Desktop bundle](https://img.shields.io/badge/Claude_Desktop-Download_bundle-D97757?style=flat-square&logo=claude&logoColor=white)]({BUNDLE_URL})
