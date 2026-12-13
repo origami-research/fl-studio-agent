@@ -55,6 +55,7 @@ UNKNOWN_COMPOSITE = "unknown composite op"
 # 2 s reads failed takes. FL can also stay "unsafe at current time" for a few seconds after
 # a load, and the controller's OnIdle deferral needs time to land a write (v1-measured).
 LIVE_ANSWER_SECONDS = 8.0
+HELLO_FRESH_SECONDS = 2.0
 
 # E7 (2026-08-29, 3/3 PASS): FL parks "unsafe at current time" ops for OnIdle
 # retry during boot, and a parked op can land LATE, undoing a newer one
@@ -164,6 +165,8 @@ class ControlLink:
         self._answered_pid: int | None = None
         self._answered_at = float("-inf")
         self._pid_checked_at = float("-inf")
+        self._hello: HelloEvent | None = None
+        self._last_ok_at: float = float("-inf")
         self.stopped_answering = False
 
     def _check_controller_protocol(self, hello: HelloEvent) -> HelloEvent:
@@ -181,7 +184,7 @@ class ControlLink:
             )
         return hello
 
-    def hello(self) -> HelloEvent | None:
+    def hello(self, *, force: bool = False) -> HelloEvent | None:
         """The ONE connectivity probe: the controller's hello, or None. Every
         backend choice keys off this so "connected" cannot drift between
         methods (one canonical function per rule).
@@ -195,6 +198,14 @@ class ControlLink:
         """
         if self.control is None:
             return None
+        now = self._clock()
+        if (
+            not force
+            and self.stale_controller is None
+            and self._hello is not None
+            and now - self._last_ok_at < HELLO_FRESH_SECONDS
+        ):
+            return self._hello
         hello: HelloEvent | None = None
         try:
             hello = self.control.await_hello(timeout=HELLO_PROBE_SECONDS)
@@ -203,15 +214,21 @@ class ControlLink:
             # on the controller's next OnIdle: tens of ms, seconds when FL is loaded) confirms the
             # wire is current before anything trusts it.
             if self.control.send_request("ping", timeout=LIVE_ANSWER_SECONDS).ok:
+                checked = self._check_controller_protocol(hello)
+                self._hello = checked
                 self._answered(self._clock())
-                return self._check_controller_protocol(hello)
+                return checked
+            self._record_error()
         except errors.ToolError as exc:
+            self._record_error()
             # A contended shared wire is LIVE, not dead: another session's op
             # held it. Recycling here (reopening ports) would be wrong and would
             # make every control op flap under load. Trust the hello we have.
             if exc.category == "control_plane_busy":
                 if hello is not None:
-                    return self._check_controller_protocol(hello)
+                    checked = self._check_controller_protocol(hello)
+                    self._hello = checked
+                    return checked
                 # The wire was held before this session ever heard a hello
                 # (two sessions starting at once, run 7). Live, not dead:
                 # report "not connected yet" and let the caller retry; never
@@ -229,6 +246,12 @@ class ControlLink:
             self._pid_checked_at = now
             pids = fl_pids()
             self._answered_pid = pids[0] if len(pids) == 1 else None
+
+    def _record_ok(self) -> None:
+        self._last_ok_at = self._clock()
+
+    def _record_error(self) -> None:
+        self._last_ok_at = float("-inf")
 
     def _recycle(self) -> HelloEvent | None:
         """Recycle a silent wire for a hot-plug bind; ``self.control`` is
@@ -248,6 +271,7 @@ class ControlLink:
             return None  # recycled too recently - one wait per interval, not per call
         self._last_recycle = now
         log.info("FL is running but the wire is silent; recycling ports for a hot-plug bind")
+        self._record_error()
         self.control.close()
         try:
             self.control = self._control_factory()
@@ -273,8 +297,10 @@ class ControlLink:
                 last_error = exc
             else:
                 self._pid_checked_at = float("-inf")  # a new FL may have bound: record its process
+                checked = self._check_controller_protocol(hello)
+                self._hello = checked
                 self._answered(self._clock())
-                return self._check_controller_protocol(hello)
+                return checked
             remaining = deadline - self._clock()
             if remaining <= 0:
                 detail = last_error.message if last_error is not None else "no detail"
@@ -301,6 +327,8 @@ class ControlLink:
         APPEAR after FL is up hit its reliable hot-plug bind (docs/21 A12)."""
         if self.control is None:
             return
+        self._record_error()
+        self._hello = None
         self.control.close()
         try:
             self.control = self._control_factory()
@@ -308,6 +336,12 @@ class ControlLink:
             log.exception("wire re-open after reload failed; live ops degrade")
             self.control = None
         self._last_recycle = float("-inf")
+
+    def close(self) -> None:
+        self._record_error()
+        self._hello = None
+        if self.control is not None:
+            self.control.close()
 
     def request(
         self,
@@ -339,10 +373,15 @@ class ControlLink:
             try:
                 response = self.control.send_request(op, args=args, timeout=timeout)
             except errors.ToolError as exc:
+                self._record_error()
                 if exc.category != "control_plane_busy" or not self._may_retry(delays, deadline):
                     raise
                 why = "the wire is busy"
             else:
+                if response.ok:
+                    self._record_ok()
+                else:
+                    self._record_error()
                 transient = not response.ok and errors.is_operation_unsafe(response.err or "")
                 if not transient or not self._may_retry(delays, deadline):
                     return response
@@ -384,8 +423,10 @@ class ControlLink:
         while self._clock() < deadline:
             try:
                 if self.control.send_request("state.snapshot", timeout=5.0).ok:
+                    self._record_ok()
                     return
             except errors.ToolError as exc:
+                self._record_error()
                 log.debug("settle snapshot probe failed: %s", exc.message)
             self._sleep(SETTLE_POLL_SECONDS)
         log.warning("FL did not settle within %ss of relaunch", FL_BOOT_TIMEOUT_SECONDS)

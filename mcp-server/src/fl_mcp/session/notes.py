@@ -132,12 +132,12 @@ def read_notes(session: FLSession, target: Target) -> list[Note]:
     return notes
 
 
-def all_notes(session: FLSession) -> dict[tuple[int, int], list[Note]]:
+def all_notes(session: FLSession, project: flp.FlpProject | None = None) -> dict[tuple[int, int], list[Note]]:
     """Every (pattern, channel)'s notes as FL has them now: the project FL
     loaded, with each target this session wrote replaced by its confirmed state."""
     by_target: dict[tuple[int, int], list[Note]] = {}
     if session.project is not None and session.project.is_file():
-        project = flp.read(session.project)
+        project = project or flp.read(session.project)
         for note in project.notes:
             by_target.setdefault((note.pattern, note.channel), []).append(_tool_note(note, project.ppq))
     by_target.update(session.store.written(_saved_at(session)))

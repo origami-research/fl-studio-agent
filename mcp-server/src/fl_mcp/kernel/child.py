@@ -68,6 +68,7 @@ class Channel:
         # Cells by number: the last one received, the last one finished, the one running
         # (0 when none), and the one the last interrupt was for.
         self._received = self._finished = self._running = self._interrupted = 0
+        self._mutable_roots: tuple[str, ...] = ()
         signal.signal(signal.SIGINT, self._on_interrupt)
         threading.Thread(target=self._read, args=(inbound,), name="kernel-wire", daemon=True).start()
 
@@ -101,11 +102,22 @@ class Channel:
         with self._send_lock:
             wire.send(self._outbound, message)
 
+    def _invalidate_mutable_finders(self) -> None:
+        if not self._mutable_roots:
+            importlib.invalidate_caches()
+            return
+        for entry, finder in list(sys.path_importer_cache.items()):
+            if finder is not None and entry.startswith(self._mutable_roots) and hasattr(finder, "invalidate_caches"):
+                finder.invalidate_caches()
+
     def run(self, number: int, cell: wire.Exec, namespace: dict[str, Any]) -> RunResult:
         try:
             self._running = number
             if self._interrupted != number:  # else it came before the cell started
-                importlib.invalidate_caches()  # packages installed since the last cell import
+                if "__fl_pip__" in cell.code or "%pip" in cell.code:
+                    importlib.invalidate_caches()
+                else:
+                    self._invalidate_mutable_finders()
                 result = run_cell(cell.code, namespace)
                 self._running = 0
                 return result
@@ -143,6 +155,8 @@ class Channel:
 
 class RemoteSession:
     """Stands in for FLSession inside the kernel: each method is a wire call."""
+
+    carries_audio_paths = True
 
     def __init__(self, channel: Channel) -> None:
         self._channel = channel
@@ -194,7 +208,10 @@ def main(argv: list[str] | None = None) -> None:
     channel = Channel(inbound, outbound)
     # -I keeps the workspace off sys.path while the kernel itself imports;
     # model code then gets it, and the packages it installs, like a notebook.
-    sys.path.extend([str(Path.cwd()), os.environ["PIP_TARGET"]])
+    mutable = [str(Path.cwd()), os.environ["PIP_TARGET"]]
+    sys.path.extend(mutable)
+    importlib.invalidate_caches()
+    channel._mutable_roots = tuple(mutable)
     namespace = new_namespace(sdk.FL(RemoteSession(channel)))
     probe = boundary_probe(args.probe, args.probe_home, args.probe_port) if args.probe else None
     channel.send(wire.Ready(pid=os.getpid(), probe=probe))

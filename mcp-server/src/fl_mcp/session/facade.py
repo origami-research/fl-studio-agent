@@ -250,6 +250,7 @@ class FLSession:
         # clip getter, so the playlist reads the song FL opened plus these.
         self._placed: list[PlacedClip] = []
         self._audio_clips: list[PlaylistClip] = []
+        self._mixer_track_total: int | None = None
         self._history = History(self.link, self._caches, self._restore_caches)
         self._audio_stream_stop = threading.Event()
         self._audio_stream_thread: threading.Thread | None = None
@@ -301,8 +302,7 @@ class FLSession:
         if self._audio_stream_thread is not None:
             self._audio_stream_thread.join(timeout=_AUDIO_STREAM_RESPONSE_TIMEOUT_SECONDS + 1)
         self._stop_audio_stream()
-        if self.control is not None:
-            self.control.close()
+        self.link.close()
 
     def _run_audio_stream_lifecycle(self) -> None:
         while not self._audio_stream_stop.wait(_AUDIO_STREAM_POLL_SECONDS):
@@ -388,8 +388,8 @@ class FLSession:
     def read_notes(self, target: Target) -> list[Note]:
         return note_ops.read_notes(self, target)
 
-    def all_notes(self) -> dict[tuple[int, int], list[Note]]:
-        return note_ops.all_notes(self)
+    def all_notes(self, project: flp.FlpProject | None = None) -> dict[tuple[int, int], list[Note]]:
+        return note_ops.all_notes(self, project)
 
     def _require_note_path(self) -> None:
         """Notes need a live Bridge. Without one FL is not on the agent project (or
@@ -757,12 +757,15 @@ class FLSession:
         A file read on purpose: FL cannot report its playlist's clips, so the song FL
         opened is the only record of them (an added clip's track is None when FL did not
         report it)."""
+        return self._playlist_from_rows(scene.read_clips(self._scene_project()))
+
+    def _playlist_from_rows(self, rows: list[scene.ClipRow]) -> list[PlaylistClip]:
         opened = [
             PlaylistClip(
                 track=c.track, start=c.start_beat, length=c.length_beats, pattern=c.pattern, channel=c.channel,
                 arrangement=c.arrangement,
             )
-            for c in scene.read_clips(self._scene_project())
+            for c in rows
         ]
         known = {(c.pattern, c.start) for c in opened}
         added = [
@@ -790,17 +793,24 @@ class FLSession:
         playlist's clips, the automation clips, the project's notes) comes from the song
         FL opened, with this session's edits; those reads are labelled where they happen."""
         project = self._scene_project()
-        channels = state.named_channels(self.snapshot().channels)
+        project_state = flp.read(project)
+        snap = self.snapshot()
+        channels = state.named_channels(snap.channels)
         guide = self.project_guide([c.name for c in channels])
+        clips = (
+            self._playlist_from_rows(scene.clips_from_project(project_state))
+            if hasattr(self, "_placed")
+            else self.playlist()
+        )
         return SceneSummary.model_validate(
             scene.summarize(
-                scene.rows_from_notes(self.all_notes()),
+                scene.rows_from_notes(self.all_notes(project_state)),
                 state.with_project_guide(channels, guide),
                 patterns=self.patterns(),
-                clips=self.playlist(),
+                clips=clips,
                 mixer=self.mixer_tracks(),
-                automations=scene.read_automations(project),
-                tempo=self.tempo(),
+                automations=scene.automations_from_project(project_state),
+                tempo=snap.tempo_bpm,
                 project_notes=guide.notes,
             )
         )

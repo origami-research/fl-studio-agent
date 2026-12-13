@@ -263,6 +263,10 @@ def _workspace_audio(sound: Sound | str | Path, call: str) -> Path | None:
     return file
 
 
+def _audio_payload(file: Path, session: object) -> bytes | Path:
+    return file.resolve() if getattr(session, "carries_audio_paths", False) else file.read_bytes()
+
+
 class Draft:
     """The handle fl.draft() gives: keep() keeps the block's changes."""
 
@@ -302,7 +306,7 @@ class Playlist(list[PlaylistClip]):
                 "Playlist.place", f"pass a Sound from fl.sounds(), its path, or an audio file's path, not {sound!r}"
             )
         if (file := _workspace_audio(sound, "Playlist.place")) is not None:
-            return self._fl._session.place_audio(file.name, file.read_bytes(), bars_list)
+            return self._fl._session.place_audio(file.name, _audio_payload(file, self._fl._session), bars_list)
         try:
             path = _LoadArgs(sound=sound if isinstance(sound, Sound) else str(sound)).path
         except ValidationError as exc:
@@ -333,7 +337,7 @@ class Channels(list["Channel"]):
                 "Channels.add", f"pass a Sound from fl.sounds(), its path, or an audio file's path, not {sound!r}"
             )
         if (file := _workspace_audio(sound, "Channels.add")) is not None:
-            loaded = self._fl._session.add_channel(file.name, file.read_bytes())
+            loaded = self._fl._session.add_channel(file.name, _audio_payload(file, self._fl._session))
             return self._fl.channel(loaded.channel)
         try:
             args = _LoadArgs(sound=sound if isinstance(sound, Sound) else str(sound))
@@ -563,7 +567,7 @@ class FL:
             args = _SoundsArgs(query=query, kind=kind, plugin=plugin, limit=limit, by=by)
         except ValidationError as exc:
             raise errors.invalid_argument("fl.sounds", str(exc)) from None
-        like_path, like_audio = self._reference(like)
+        like_path, like_audio = self._reference(like, self._session)
         return self._session.sounds(
             args.query,
             like_path=like_path,
@@ -575,7 +579,7 @@ class FL:
         )
 
     @staticmethod
-    def _reference(like: Sound | str | Path | None) -> tuple[str | None, bytes | None]:
+    def _reference(like: Sound | str | Path | None, session: object = None) -> tuple[str | None, bytes | Path | None]:
         """fl.sounds' ``like``: a library sound's path, or the bytes of a file you wrote."""
         if like is None:
             return None, None
@@ -588,7 +592,7 @@ class FL:
             return str(like), None
         if path.stat().st_size > MAX_AUDIO_BYTES:
             raise errors.invalid_argument("fl.sounds", f"{path.name} is over {MAX_AUDIO_BYTES >> 20} MB; pass a shorter file")
-        return None, path.read_bytes()
+        return None, _audio_payload(path, session)
 
     def audition(
         self, preset: Sound | str, notes: Sequence[NoteInput] | None = None, output: str | Path = "audition.wav"
@@ -707,7 +711,7 @@ class FL:
             )
         if output is None:
             output = (re.sub(r"[^A-Za-z0-9._ -]+", "_", path.stem).strip("._ -")[:90] or "stems") + ".wav"
-        return self._session.separate(path.read_bytes(), Path(output))
+        return self._session.separate(_audio_payload(path, self._session), Path(output))
 
     def meters(self, bars: int = 2, start_bar: int = 1) -> CheckResult:
         """Play ``bars`` bars (1 to 8) from ``start_bar`` and report which channels
@@ -817,7 +821,7 @@ class Channel(schemas.Channel):
         # Anything that is not a file in the workspace is a library sound: a guessed name
         # ("909 Kick") is refused by the engine naming the closest real ones.
         if kind == "sample" and (file := _workspace_audio(sound, "Channel.load")) is not None:
-            return self._fl._session.load_audio(self.index, file.name, file.read_bytes())
+            return self._fl._session.load_audio(self.index, file.name, _audio_payload(file, self._fl._session))
         try:
             args = _LoadArgs(sound=path)
         except ValidationError as exc:

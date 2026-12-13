@@ -98,11 +98,21 @@ class _Kernel:
         self.process = process
         self.messages: queue.Queue[wire.Ready | wire.Call | wire.Done | _Exited | _Garbled] = queue.Queue()
         self.stderr_tail: collections.deque[str] = collections.deque(maxlen=_STDERR_TAIL_LINES)
+        self._writes: queue.SimpleQueue[tuple[bytes, threading.Event] | None] = queue.SimpleQueue()
         threading.Thread(target=self._read_wire, args=(process.stdout,), daemon=True).start()
+        threading.Thread(target=self._write_wire, args=(process.stdin,), name="kernel-write", daemon=True).start()
         self._stderr_reader = threading.Thread(target=self._read_stderr, args=(process.stderr,), daemon=True)
         self._stderr_reader.start()
         self._kill_lock = threading.Lock()
         self._exit_code: int | None = None
+
+    def _write_wire(self, stream: IO[bytes]) -> None:
+        while (item := self._writes.get()) is not None:
+            data, finished = item
+            with contextlib.suppress(OSError, ValueError):
+                stream.write(data)
+                stream.flush()
+            finished.set()
 
     def _read_wire(self, stream: IO[bytes]) -> None:
         while line := stream.readline(wire.MAX_MESSAGE_BYTES + 1):
@@ -136,20 +146,13 @@ class _Kernel:
     def send(self, message: wire.Exec | wire.Interrupt | wire.Reply, timeout: float) -> bool:
         """False when the write did not finish in ``timeout``: the kernel stopped reading.
 
-        The write runs on its own thread so a full pipe cannot block the server;
-        killing the kernel unblocks it. A send to a dead kernel is dropped and
-        its reader reports the exit.
+        Writes serialize onto one persistent daemon thread per kernel so a full pipe cannot
+        block the server without spawning a thread per RPC; killing the kernel unblocks it.
         """
-        data = wire.encode(message)
+        if self._exit_code is not None:
+            return False
         finished = threading.Event()
-
-        def write() -> None:
-            with contextlib.suppress(OSError, ValueError):
-                self.process.stdin.write(data)
-                self.process.stdin.flush()
-            finished.set()
-
-        threading.Thread(target=write, name="kernel-write", daemon=True).start()
+        self._writes.put((wire.encode(message), finished))
         return finished.wait(timeout)
 
     def kill(self) -> int:
@@ -160,6 +163,7 @@ class _Kernel:
             if self._exit_code is None:
                 self.process.kill()
                 self._exit_code = self.process.wait()
+                self._writes.put(None)
                 self._stderr_reader.join(timeout=_STDERR_DRAIN_SECONDS)
             return self._exit_code
 
@@ -422,7 +426,10 @@ class KernelHost:
                 "This Python session is not connected to FL Studio.",
                 "Use plain Python here; FL calls need the engine's FL session.",
             )
-        kwargs = wire.decode_call(call)
+        kwargs = wire.decode_call(
+            call,
+            read_audio=lambda path, label: self.workspace.read_audio(path, wire.MAX_AUDIO_BYTES, label),
+        )
         if call.method in _SERVER_WRITES:
             kwargs["output"] = self.workspace.output_path(kwargs["output"], _SERVER_WRITES[call.method])
         with budget.serving(cell.budget):  # a call that plays in real time refuses what would not fit

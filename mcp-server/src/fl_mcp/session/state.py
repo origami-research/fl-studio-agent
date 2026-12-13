@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fl_mcp import errors, flp
 from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION, controller_protocol_matches
@@ -89,7 +89,16 @@ def tempo(session: FLSession) -> float:
 
 def mixer_tracks(session: FLSession) -> list[MixerTrack]:
     """The controller's ``state.mixer``: the tracks in use, their effects and sends."""
-    rows = session.link.call("state.mixer", timeout=SNAPSHOT_TIMEOUT_SECONDS)
+    payload = session.link.call("state.mixer", timeout=SNAPSHOT_TIMEOUT_SECONDS)
+    try:
+        if isinstance(payload, dict):
+            rows = payload["tracks"]
+            session._mixer_track_total = int(payload["total"])
+        else:
+            rows = payload
+            session._mixer_track_total = None
+    except (KeyError, TypeError, ValueError) as exc:
+        raise errors.fl_api_error("state.mixer", f"malformed mixer payload ({exc!r})") from exc
     try:
         return [
             MixerTrack(
@@ -110,7 +119,9 @@ def mixer_tracks(session: FLSession) -> list[MixerTrack]:
 
 def mixer_track_count(session: FLSession) -> int:
     """How many tracks FL's mixer has, the master included: fl.mixer counts the empty ones."""
-    return controls._live_int(session, "mixer.trackCount")
+    if session._mixer_track_total is None:
+        session._mixer_track_total = controls._live_int(session, "mixer.trackCount")
+    return session._mixer_track_total
 
 
 def patterns(session: FLSession) -> list[PatternInfo]:
@@ -118,6 +129,32 @@ def patterns(session: FLSession) -> list[PatternInfo]:
     (16th steps, four to a beat). patternCount counts only patterns that are not empty
     (box run 2026-11-03: 0 on a fresh song, 1 once pattern 1 had notes), and they need not
     be numbered from 1, so the numbers are found by skipping empty ones."""
+    try:
+        return _patterns_from_composite(session.link.call("state.patterns", timeout=SNAPSHOT_TIMEOUT_SECONDS))
+    except errors.ToolError as exc:
+        if exc.category != "fl_api_error" or (
+            "has no 'state.patterns'" not in exc.message and "no handler for state.patterns" not in exc.message
+        ):
+            raise
+    return _patterns_legacy(session)
+
+
+def _patterns_from_composite(payload: Any) -> list[PatternInfo]:
+    try:
+        rows = payload["patterns"] if isinstance(payload, dict) else payload
+        return [
+            PatternInfo(
+                number=int(row["number"]),
+                name=str(row["name"]),
+                beats=float(row["length_beats"]),
+            )
+            for row in rows
+        ]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise errors.fl_api_error("state.patterns", f"malformed patterns payload ({exc!r})") from exc
+
+
+def _patterns_legacy(session: FLSession) -> list[PatternInfo]:
     count = controls._live_int(session, "patterns.patternCount")
     last = controls._live_int(session, "patterns.patternMax")
     selected = controls._live_int(session, "patterns.patternNumber")

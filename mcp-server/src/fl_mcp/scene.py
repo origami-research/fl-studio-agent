@@ -75,6 +75,11 @@ def rows_from_notes(notes: Mapping[tuple[int, int], Sequence[Note]]) -> list[Sce
 def project_rows(project: Path) -> list[SceneRow]:
     """Rows decoded from a saved project file (ticks -> beats)."""
     proj = flp.read(Path(project))
+    return rows_from_project(proj)
+
+
+def rows_from_project(proj: flp.FlpProject) -> list[SceneRow]:
+    """Rows decoded from an already parsed project file (ticks -> beats)."""
     return [
         SceneRow(
             midi=n.key,
@@ -104,6 +109,11 @@ class ClipRow:
 def read_clips(project: Path) -> list[ClipRow]:
     """Load playlist clips via the flp reader (ticks -> beats). The test seam."""
     proj = flp.read(Path(project))
+    return clips_from_project(proj)
+
+
+def clips_from_project(proj: flp.FlpProject) -> list[ClipRow]:
+    """Playlist clips from an already parsed project file (ticks -> beats)."""
     return [
         ClipRow(
             track=item.track,
@@ -133,6 +143,11 @@ class AutomationRow:
 def read_automations(project: Path) -> list[AutomationRow]:
     """Load automation channels via the flp reader. The test seam."""
     proj = flp.read(Path(project))
+    return automations_from_project(proj)
+
+
+def automations_from_project(proj: flp.FlpProject) -> list[AutomationRow]:
+    """Automation channels from an already parsed project file."""
     return [
         AutomationRow(
             channel=c.index,

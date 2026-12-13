@@ -13,6 +13,7 @@ import contextlib
 import os
 import re
 import signal
+import stat
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -119,6 +120,48 @@ class Workspace:
         if not _RENDER_NAME.fullmatch(name) or name.split(".")[0].upper() in _WINDOWS_DEVICES:
             raise errors.invalid_argument(call, f"{str(requested)!r}: use a plain file name like 'mix.wav'")
         return self.renders / name
+
+    def read_audio(self, requested: Path, max_bytes: int, call: str) -> bytes:
+        """Read a workspace or stock-library audio file the kernel named without base64 over the wire.
+
+        The server runs unconfined while the kernel can plant symlinks inside ``work``, so the
+        requested path cannot be a symlink, its resolved canonical target must sit strictly under
+        ``work``, ``renders`` or ``stock_dirs()``, and it is opened without following symlinks.
+        """
+        candidate = requested if requested.is_absolute() else self.work / requested
+        if candidate.is_symlink():
+            raise errors.invalid_argument(call, f"{str(requested)!r} is outside the workspace")
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            raise errors.invalid_argument(call, f"{str(requested)!r}: {exc}") from None
+        roots = (self.work.resolve(), self.renders.resolve(), *(d.resolve() for d in stock_dirs()))
+        root = next((r for r in roots if resolved != r and resolved.is_relative_to(r)), None)
+        if root is None:
+            raise errors.invalid_argument(call, f"{str(requested)!r} is outside the workspace")
+        cur = root
+        for part in resolved.relative_to(root).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise errors.invalid_argument(call, f"{str(requested)!r} is outside the workspace")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(resolved, flags)
+        except OSError as exc:
+            raise errors.invalid_argument(call, f"{str(requested)!r}: {exc}") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise errors.invalid_argument(call, f"{str(requested)!r} is not a regular file")
+            if st.st_size > max_bytes:
+                raise errors.invalid_argument(
+                    call, f"{resolved.name} is over {max_bytes >> 20} MB; use a shorter or smaller file"
+                )
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                return handle.read(max_bytes + 1)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     def kernel_env(self, environ: Mapping[str, str], python: Path) -> dict[str, str]:
         """The kernel's whole environment: every per-user location is in the workspace."""

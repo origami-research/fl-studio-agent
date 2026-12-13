@@ -324,6 +324,33 @@ def _mixer_tracks():
     return [rows[i] for i in sorted(rows)]
 
 
+def _patterns():
+    """`state.patterns` - all non-default patterns plus the selected one, in one round trip."""
+    total = patterns.patternCount()
+    last = patterns.patternMax()
+    selected = patterns.patternNumber()
+    found = []
+    number = 1
+    while len(found) < total and number <= last:
+        if not patterns.isPatternDefault(number):
+            found.append(number)
+        number += 1
+    numbers = set(found)
+    if 1 <= selected <= last:
+        numbers.add(selected)
+    return {
+        "selected": selected,
+        "patterns": [
+            {
+                "number": number,
+                "name": patterns.getPatternName(number),
+                "length_beats": patterns.getPatternLength(number) / 4.0,
+            }
+            for number in sorted(numbers)
+        ],
+    }
+
+
 def _undo_probe():
     """`state.undo_probe` - every undo-history *getter* FL exposes, in one
     round trip. Roadmap open question 17 (docs/08): can this attribute whose
@@ -698,6 +725,7 @@ COMPOSITE_OPS = {
     "state.snapshot": lambda args, kwargs: _state_snapshot(),
     "state.undo_probe": lambda args, kwargs: _undo_probe(),
     "state.mixer": lambda args, kwargs: _mixer_tracks(),
+    "state.patterns": lambda args, kwargs: _patterns(),
     "state.peaks": _peaks,
     "state.plugin_params": _plugin_params,
     "ctl.save": lambda args, kwargs: transport.globalTransport(

@@ -27,9 +27,17 @@ Backend = Literal["live", "project-write", "bridge"]
 
 
 
+class LocalAudioPath(str):
+    """A workspace audio file path carried across the kernel wire without base64."""
+
+
 def _audio_bytes(value: object) -> bytes:
     if isinstance(value, bytes):
         return value
+    if isinstance(value, Path):
+        return LocalAudioPath(value)  # type: ignore[return-value]
+    if isinstance(value, dict) and set(value) == {"path"} and isinstance(value["path"], str) and value["path"]:
+        return LocalAudioPath(value["path"])  # type: ignore[return-value]
     if isinstance(value, str):
         try:
             return base64.b64decode(value, validate=True)
@@ -38,11 +46,17 @@ def _audio_bytes(value: object) -> bytes:
     raise ValueError("audio must be bytes")
 
 
-# An audio file's bytes, carried as base64 in JSON (the run kernel's wire) and as bytes in Python.
+def _serialize_audio(value: bytes | LocalAudioPath) -> str | dict[str, str]:
+    if isinstance(value, LocalAudioPath):
+        return {"path": str(value)}
+    return base64.b64encode(value).decode("ascii")
+
+
+# An audio file's bytes, carried as base64 or a confined workspace path in JSON (the run kernel's wire) and as bytes in Python.
 AudioBytes = Annotated[
     bytes,
     PlainValidator(_audio_bytes),
-    PlainSerializer(lambda value: base64.b64encode(value).decode("ascii"), when_used="json"),
+    PlainSerializer(_serialize_audio, when_used="json"),
 ]
 
 class Note(BaseModel):
