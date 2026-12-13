@@ -7,6 +7,7 @@ and get_scene and fl.channels read it from there, for any project that does the 
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
@@ -65,6 +66,61 @@ def test_a_project_without_notes_has_an_empty_guide(tmp_path):
     project = with_comments(tmp_path, "")
 
     assert flp.project_guide(project, NAMES) == flp.ProjectGuide()
+
+
+def test_flp_read_cache_hits_and_digest_invalidates_same_stat(tmp_path, monkeypatch):
+    project = with_comments(tmp_path, "808 Kick: old")
+    calls = 0
+    real = flp._read_project_from_raw
+
+    def counted(key, raw, overrides):
+        nonlocal calls
+        calls += 1
+        return real(key, raw, overrides)
+
+    monkeypatch.setattr(flp, "_read_project_from_raw", counted)
+
+    first = flp.read(project)
+    assert flp.read(project) is first
+    assert calls == 1
+
+    before = project.stat()
+    with_comments(tmp_path, "808 Kick: new")
+    os.utime(project, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = project.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+    second = flp.read(project)
+    assert second is flp.read(project)
+    assert calls == 2
+
+
+def test_project_guide_cache_hits_invalidates_and_returns_fresh_dict(tmp_path, monkeypatch):
+    project = with_comments(tmp_path, "808 Kick: old")
+    calls = 0
+    real = flp._project_text_from_raw
+
+    def counted(raw):
+        nonlocal calls
+        calls += 1
+        return real(raw)
+
+    monkeypatch.setattr(flp, "_project_text_from_raw", counted)
+
+    guide = flp.project_guide(project, NAMES)
+    assert guide.about == {"808 Kick": "old"}
+    guide.about["808 Kick"] = "corrupted"
+    assert flp.project_guide(project, NAMES).about == {"808 Kick": "old"}
+    assert calls == 1
+
+    before = project.stat()
+    with_comments(tmp_path, "808 Kick: new")
+    os.utime(project, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = project.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+    assert flp.project_guide(project, NAMES).about == {"808 Kick": "new"}
+    assert calls == 2
 
 
 def test_the_scene_carries_each_channels_about_and_the_notes():

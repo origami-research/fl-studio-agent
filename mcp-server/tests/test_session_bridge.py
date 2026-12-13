@@ -114,17 +114,23 @@ def fl_saves_to(control: FakeControl, project: Path) -> FakeControl:
     return control
 
 
+def fake_project(*, ppq: int = 96, notes=(), channels=()):
+    rows = tuple(notes)
+
+    def notes_in(pattern: int, channel: int | None = None):
+        return [n for n in rows if n.pattern == pattern and (channel is None or n.channel == channel)]
+
+    return SimpleNamespace(ppq=ppq, notes=rows, channels=channels, notes_in=notes_in)
+
+
 def project_flp(monkeypatch, tmp_path, *, ppq=192, file_notes=2):
     """The flp seams the bridge path touches: ppq for the stamp, notes_at for
     the readback. write_notes raises - the bridge path must never file-write."""
-    monkeypatch.setattr(flp, "read", lambda path: SimpleNamespace(ppq=ppq, notes=[], channels=()))
-    monkeypatch.setattr(
-        flp,
-        "notes_at",
-        lambda path, pattern, channel: (
-            [FlpNote(position=0, length=96, key=60, channel=channel, velocity=100, pan=64)] * file_notes
-        ),
-    )
+    notes = [
+        FlpNote(position=0, length=96, key=60, channel=TARGET.channel, velocity=100, pan=64, pattern=TARGET.pattern)
+        for _ in range(file_notes)
+    ]
+    monkeypatch.setattr(flp, "read", lambda path: fake_project(ppq=ppq, notes=notes))
 
     def never(*a, **k):
         raise AssertionError("the bridge path must not write the project file")
@@ -551,12 +557,14 @@ def test_failed_saved_readback_leaves_the_acknowledgement_as_confirmation(
 ):
     """A torn project file: FL's acknowledgement still confirms a replace;
     a merge onto a baseline nobody can read has no knowable total."""
-    monkeypatch.setattr(flp, "read", lambda path: SimpleNamespace(ppq=96, channels=(), notes=()))
-
-    def torn(path, pattern, channel):
+    def torn(pattern, channel=None):
         raise flp.FlpError("torn header")
 
-    monkeypatch.setattr(flp, "notes_at", torn)
+    monkeypatch.setattr(
+        flp,
+        "read",
+        lambda path: SimpleNamespace(ppq=96, channels=(), notes=(), notes_in=torn),
+    )
     spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK})
     project = tmp_path / "agent.flp"
     project.write_bytes(b"FLhd")
@@ -642,13 +650,12 @@ def test_bridge_rewrite_saves_live_readback_for_replace_and_merge(
     exposes FL's post-write state: replace removes the legacy note, then merge
     retains the replacement and adds its note.
     """
-    existing = FlpNote(position=0, length=96, key=48, channel=0, velocity=100, pan=64)
-    replaced = FlpNote(position=0, length=96, key=60, channel=0, velocity=100, pan=64)
-    merged = FlpNote(position=96, length=96, key=64, channel=0, velocity=100, pan=64)
+    existing = FlpNote(position=0, length=96, key=48, channel=0, velocity=100, pan=64, pattern=1)
+    replaced = FlpNote(position=0, length=96, key=60, channel=0, velocity=100, pan=64, pattern=1)
+    merged = FlpNote(position=96, length=96, key=64, channel=0, velocity=100, pan=64, pattern=1)
     post_save = [[existing], [replaced], [replaced, merged]]
     saves: list[int] = []
-    monkeypatch.setattr(flp, "read", lambda path: SimpleNamespace(ppq=96, channels=()))
-    monkeypatch.setattr(flp, "notes_at", lambda path, pattern, channel: post_save[len(saves)])
+    monkeypatch.setattr(flp, "read", lambda path: fake_project(ppq=96, notes=post_save[len(saves)]))
     monkeypatch.setattr(
         notes_mod.controls, "save_project", lambda session: (saves.append(1), rewrite(session.project))
     )
@@ -701,7 +708,6 @@ def test_ppq_stamp_is_the_live_one_even_when_the_file_is_unreadable(monkeypatch,
         raise flp.FlpError("torn header")
 
     monkeypatch.setattr(flp, "read", unreadable)
-    monkeypatch.setattr(flp, "notes_at", lambda path, pattern, channel: [])
     spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK})
     session, _ = make_session(
         control=selected_channel_control(0), transport=spool, project=template_copy(tmp_path)

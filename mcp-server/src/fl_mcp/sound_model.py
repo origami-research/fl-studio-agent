@@ -122,7 +122,8 @@ class Encoder:
     def __init__(self, folder: Path) -> None:
         self.folder = folder
         self._lock = threading.Lock()
-        self._loaded: tuple | None = None
+        self._text_loaded: tuple | None = None
+        self._audio_loaded = None
 
     def unavailable(self) -> str | None:
         """Why the model cannot run here, or None when it can; loads nothing."""
@@ -133,34 +134,45 @@ class Encoder:
             return "the sound model cannot run on this machine (onnxruntime has no wheel for it)"
         return None
 
-    def _load(self) -> tuple:
+    def _runtime(self):
+        if (problem := self.unavailable()) is not None:
+            raise ModelMissing(problem)
+        try:
+            import onnxruntime
+        except ImportError as exc:
+            raise ModelMissing(f"the sound model cannot run on this machine ({exc})") from None
+        options = onnxruntime.SessionOptions()
+        options.log_severity_level = 3
+        return onnxruntime, options, ["CPUExecutionProvider"]
+
+    def _load_text(self) -> tuple:
         with self._lock:
-            if self._loaded is None:
-                if (problem := self.unavailable()) is not None:
-                    raise ModelMissing(problem)
-                try:
-                    import onnxruntime
-                except ImportError as exc:
-                    raise ModelMissing(f"the sound model cannot run on this machine ({exc})") from None
-                options = onnxruntime.SessionOptions()
-                options.log_severity_level = 3
-                cpu = ["CPUExecutionProvider"]
+            if self._text_loaded is None:
+                onnxruntime, options, cpu = self._runtime()
                 text = onnxruntime.InferenceSession(str(self.folder / TEXT_MODEL), options, providers=cpu)
-                audio = onnxruntime.InferenceSession(str(self.folder / AUDIO_MODEL), options, providers=cpu)
                 tokenizer = Tokenizer(json.loads((self.folder / TOKENIZER).read_text(encoding="utf-8")))
-                self._loaded = (text, audio, tokenizer)
-            return self._loaded
+                self._text_loaded = (text, tokenizer)
+            return self._text_loaded
+
+    def _load_audio(self):
+        with self._lock:
+            if self._audio_loaded is None:
+                onnxruntime, options, cpu = self._runtime()
+                self._audio_loaded = onnxruntime.InferenceSession(
+                    str(self.folder / AUDIO_MODEL), options, providers=cpu
+                )
+            return self._audio_loaded
 
     def text(self, query: str) -> np.ndarray:
         """A description's embedding, unit length (512 floats)."""
-        text, _, tokenizer = self._load()
+        text, tokenizer = self._load_text()
         ids = np.asarray([tokenizer.ids(query)], dtype=np.int64)
         mask = np.ones_like(ids)
         return text.run(None, {"input_ids": ids, "attention_mask": mask})[0][0]
 
     def audio(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
         """A sound's embedding, unit length (512 floats)."""
-        _, audio, _ = self._load()
+        audio = self._load_audio()
         return audio.run(None, {"waveform": waveform(samples, sample_rate)[None]})[0][0]
 
 

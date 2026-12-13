@@ -16,7 +16,10 @@ differential, the live-FL gates, and the tests of this seam.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import hashlib
+import threading
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -31,8 +34,6 @@ from flpkit import (
     FlpPlaylistItem,
     FlpProject,
     codec,
-    notes_at,
-    read,
     set_tempo,
     write_notes,
 )
@@ -82,6 +83,7 @@ def set_channel_levels(
 # The project's own comments (FL's File > Project info): text, UTF-16 since FL 11.5.
 EVENT_COMMENTS = 195
 EVENT_VERSION = 199
+_CACHE_LIMIT = 8
 
 
 @dataclass(frozen=True)
@@ -96,9 +98,81 @@ class ProjectGuide:
     notes: str | None = None
 
 
-def project_guide(path: Path, channel_names: Sequence[str]) -> ProjectGuide:
-    _header, raw = codec.chunks(path.read_bytes())
-    stream = codec.Stream(raw)
+@dataclass(frozen=True)
+class _FileKey:
+    path: Path
+    mtime_ns: int
+    size: int
+    digest: bytes
+
+
+@dataclass(frozen=True)
+class _RawPath:
+    name: str
+    raw: bytes
+
+    def read_bytes(self) -> bytes:
+        return self.raw
+
+
+_cache_lock = threading.Lock()
+_read_cache: OrderedDict[tuple[_FileKey, tuple[tuple[int, int], ...] | None], FlpProject] = OrderedDict()
+_project_text_cache: OrderedDict[_FileKey, str | None] = OrderedDict()
+
+
+def _fingerprint(path: Path) -> tuple[_FileKey, bytes]:
+    resolved = Path(path).expanduser().resolve()
+    raw = resolved.read_bytes()
+    stat = resolved.stat()
+    digest = hashlib.blake2b(raw, digest_size=16).digest()
+    return _FileKey(resolved, stat.st_mtime_ns, stat.st_size, digest), raw
+
+
+def _overrides_key(overrides: Mapping[int, int] | None) -> tuple[tuple[int, int], ...] | None:
+    return None if overrides is None else tuple(sorted(overrides.items()))
+
+
+def _put(cache: OrderedDict, key, value) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > _CACHE_LIMIT:
+        cache.popitem(last=False)
+
+
+def _read_project_from_raw(key: _FileKey, raw: bytes, overrides: Mapping[int, int] | None) -> FlpProject:
+    return flpkit.read(_RawPath(key.path.name, raw), event_size_overrides=overrides)
+
+
+def read(path: Path, *, event_size_overrides: Mapping[int, int] | None = None) -> FlpProject:
+    key, raw = _fingerprint(path)
+    cache_key = (key, _overrides_key(event_size_overrides))
+    with _cache_lock:
+        if cache_key in _read_cache:
+            _read_cache.move_to_end(cache_key)
+            return _read_cache[cache_key]
+    project = _read_project_from_raw(key, raw, event_size_overrides)
+    with _cache_lock:
+        cached = _read_cache.get(cache_key)
+        if cached is not None:
+            _read_cache.move_to_end(cache_key)
+            return cached
+        _put(_read_cache, cache_key, project)
+    return project
+
+
+def notes_at(
+    path: Path,
+    pattern: int,
+    channel: int,
+    *,
+    event_size_overrides: Mapping[int, int] | None = None,
+) -> list[FlpNote]:
+    return read(path, event_size_overrides=event_size_overrides).notes_in(pattern, channel)
+
+
+def _project_text_from_raw(raw: bytes) -> str | None:
+    _header, data = codec.chunks(raw)
+    stream = codec.Stream(data)
     text, unicode = None, True
     for event_id, offset, size in stream:
         if event_id == EVENT_VERSION:
@@ -108,6 +182,26 @@ def project_guide(path: Path, channel_names: Sequence[str]) -> ProjectGuide:
             payload = bytes(stream[offset : offset + size])
             text = (payload.decode("utf-16-le", "replace") if unicode else payload.decode("latin-1")).rstrip("\0")
             break
+    return text or None
+
+
+def _project_text(path: Path) -> str | None:
+    key, raw = _fingerprint(path)
+    with _cache_lock:
+        if key in _project_text_cache:
+            _project_text_cache.move_to_end(key)
+            return _project_text_cache[key]
+    text = _project_text_from_raw(raw)
+    with _cache_lock:
+        if key in _project_text_cache:
+            _project_text_cache.move_to_end(key)
+            return _project_text_cache[key]
+        _put(_project_text_cache, key, text)
+    return text
+
+
+def project_guide(path: Path, channel_names: Sequence[str]) -> ProjectGuide:
+    text = _project_text(path)
     if not text:
         return ProjectGuide()
     names = set(channel_names)

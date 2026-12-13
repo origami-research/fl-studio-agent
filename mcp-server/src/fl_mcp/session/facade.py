@@ -406,7 +406,7 @@ class FLSession:
         writing so nothing can fail after FL applied it. A label is not worth
         refusing a live write over: an unreadable song or a busy FL labels by index."""
         try:
-            channels = self.channel_names()
+            channels = state.named_channels(self.snapshot().channels)
         except (flp.FlpError, OSError, errors.ToolError):
             log.exception("could not read channel names for a label")
             channels = []
@@ -790,17 +790,18 @@ class FLSession:
         playlist's clips, the automation clips, the project's notes) comes from the song
         FL opened, with this session's edits; those reads are labelled where they happen."""
         project = self._scene_project()
-        channels = self.channel_names()
+        channels = state.named_channels(self.snapshot().channels)
+        guide = self.project_guide([c.name for c in channels])
         return SceneSummary.model_validate(
             scene.summarize(
                 scene.rows_from_notes(self.all_notes()),
-                channels,
+                state.with_project_guide(channels, guide),
                 patterns=self.patterns(),
                 clips=self.playlist(),
                 mixer=self.mixer_tracks(),
                 automations=scene.read_automations(project),
                 tempo=self.tempo(),
-                project_notes=self.project_guide([c.name for c in channels]).notes,
+                project_notes=guide.notes,
             )
         )
 

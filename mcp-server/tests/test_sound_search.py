@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
+import types
 import urllib.error
 from importlib.resources import files
 from pathlib import Path
@@ -19,7 +21,7 @@ import numpy as np
 import pytest
 from session_fakes import make_session
 
-from fl_mcp import errors, sdk, sound_index, sound_model, stem_model
+from fl_mcp import errors, sdk, sound_index, sound_model, stem_model, user_sounds
 from fl_mcp import sounds as sounds_mod
 from fl_mcp.fl import sound_search
 from fl_mcp.kernel import wire
@@ -220,6 +222,29 @@ def test_kind_and_plugin_keep_one_kind_of_sound(lib):
     assert [s.path for s in sounds_mod.search(library, "kick", kind="preset")] == [PAD]  # the effect has no sound
     assert [s.path for s in sounds_mod.search(library, "kick", plugin="sytrus")] == [PAD]
     assert all(s.kind == "sample" for s in sounds_mod.search(library, "kick", kind="sample"))
+
+
+def test_listing_refreshes_when_pack_or_user_sample_appears(tmp_path):
+    stock = tmp_path / "Patches"
+    packs = tmp_path / "sounds"
+    user_store = tmp_path / "user-store"
+    user_root = tmp_path / "external-samples"
+    user_root.mkdir()
+    library = sounds_mod.Library(stock=stock, packs=packs, search=tmp_path / "search", user=user_store)
+
+    assert sounds_mod.listing(library) == ()
+
+    pack_sample = packs / CLAP
+    pack_sample.parent.mkdir(parents=True)
+    pack_sample.write_bytes(b"")
+    assert CLAP in [sound.path for sound in sounds_mod.listing(library)]
+
+    user_sounds.save_roots({"Mine": user_root}, store_dir=user_store)
+    assert "User/Mine/Kick.wav" not in [sound.path for sound in sounds_mod.listing(library)]
+
+    user_sample = user_root / "Kick.wav"
+    user_sample.write_bytes(b"")
+    assert "User/Mine/Kick.wav" in [sound.path for sound in sounds_mod.listing(library)]
 
 
 def test_like_a_library_sound_uses_its_row_and_leaves_it_out(lib):
@@ -512,6 +537,39 @@ def test_the_model_says_why_it_cannot_run(tmp_path, monkeypatch):
     assert "cannot run on this machine" in encoder.unavailable()
     with pytest.raises(sound_model.ModelMissing, match="cannot run"):
         encoder.text("kick")
+
+
+def test_text_queries_do_not_instantiate_the_audio_onnx_session(tmp_path, monkeypatch):
+    loaded: list[str] = []
+    tokenizer = {"model": {"vocab": {"<s>": 0, "</s>": 2}, "merges": []}}
+    for name in (sound_model.TEXT_MODEL, sound_model.AUDIO_MODEL):
+        (tmp_path / name).write_bytes(b"")
+    (tmp_path / sound_model.TOKENIZER).write_text(json.dumps(tokenizer), encoding="utf-8")
+
+    class SessionOptions:
+        pass
+
+    class InferenceSession:
+        def __init__(self, path, options, providers):
+            self.name = Path(path).name
+            loaded.append(self.name)
+
+        def run(self, _outputs, _inputs):
+            value = 1.0 if self.name == sound_model.TEXT_MODEL else 2.0
+            return [np.full((1, 512), value, dtype=np.float32)]
+
+    fake_ort = types.SimpleNamespace(SessionOptions=SessionOptions, InferenceSession=InferenceSession)
+    monkeypatch.setattr(sound_model.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    encoder = sound_model.Encoder(tmp_path)
+
+    assert encoder.text("")[0] == 1.0
+    assert loaded == [sound_model.TEXT_MODEL]
+    assert encoder.text("")[0] == 1.0
+    assert loaded == [sound_model.TEXT_MODEL]
+
+    assert encoder.audio(np.ones(48000, dtype=np.float32), 48000)[0] == 2.0
+    assert loaded == [sound_model.TEXT_MODEL, sound_model.AUDIO_MODEL]
 
 
 def test_the_demo_songs_stems_are_library_samples_with_the_tempo_their_names_state(lib):

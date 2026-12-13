@@ -419,5 +419,5 @@ def _tool_note(note: flp.FlpNote, ppq: int) -> Note:
 
 def _project_notes(session: FLSession, target: Target) -> list[Note]:
     """Decode one target from the project file."""
-    ppq = flp.read(session.project).ppq
-    return [_tool_note(n, ppq) for n in flp.notes_at(session.project, target.pattern, target.channel)]
+    project = flp.read(session.project)
+    return [_tool_note(n, project.ppq) for n in project.notes_in(target.pattern, target.channel)]

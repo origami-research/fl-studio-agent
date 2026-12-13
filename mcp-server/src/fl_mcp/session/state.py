@@ -48,15 +48,23 @@ def channel_names(session: FLSession) -> list[Channel]:
     person renaming one), and the saved song keeps the names it was saved with, so
     the saved song is never read for them. A channel FL never named reads
     ``Channel <index>``."""
-    return described(session, [
+    return described(session, named_channels(session.snapshot().channels))
+
+
+def named_channels(channels: list[Channel]) -> list[Channel]:
+    return [
         channel if channel.name else channel.model_copy(update={"name": f"Channel {channel.index}"})
-        for channel in session.snapshot().channels
-    ])
+        for channel in channels
+    ]
 
 
 def described(session: FLSession, channels: list[Channel]) -> list[Channel]:
     """``channels`` with what the project's notes say each is for (docs/07)."""
     guide = project_guide(session, [c.name for c in channels])
+    return with_project_guide(channels, guide)
+
+
+def with_project_guide(channels: list[Channel], guide: flp.ProjectGuide) -> list[Channel]:
     return [c.model_copy(update={"about": guide.about.get(c.name)}) for c in channels]
 
 

@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import difflib
 import functools
+import hashlib
 import os
 import re
 from dataclasses import dataclass
@@ -144,7 +145,6 @@ def is_preset_path(path: str) -> bool:
     return bool(parts) and parts[0] == PRESETS_DIR
 
 
-@functools.lru_cache(maxsize=4)
 def _stock_listing(stock: Path, packs: Path) -> tuple[Sound, ...]:
     """Every stock preset and sample, demo-song sample and pack sample, read once per process, in folder order."""
     files: list[Sound] = []
@@ -167,10 +167,58 @@ def _stock_listing(stock: Path, packs: Path) -> tuple[Sound, ...]:
     return tuple(files)
 
 
-def listing(lib: Library) -> tuple[Sound, ...]:
-    """Every stock preset and sample, demo-song sample, pack sample and registered user sample."""
+def _tree_stamp(root: Path) -> bytes:
+    digest = hashlib.blake2b(digest_size=16)
+    try:
+        stat = root.stat()
+    except OSError:
+        digest.update(b"missing")
+        return digest.digest()
+    digest.update(str(root).encode("utf-8", "surrogatepass"))
+    digest.update(stat.st_mtime_ns.to_bytes(8, "little", signed=True))
+    digest.update(stat.st_size.to_bytes(8, "little", signed=True))
+    if not root.is_dir():
+        digest.update(b"not-dir")
+        return digest.digest()
+    for directory, subdirs, names in os.walk(root):
+        subdirs.sort()
+        names.sort()
+        path = Path(directory)
+        try:
+            current = path.stat()
+        except OSError:
+            continue
+        digest.update(path.relative_to(root).as_posix().encode("utf-8", "surrogatepass"))
+        digest.update(current.st_mtime_ns.to_bytes(8, "little", signed=True))
+        digest.update(current.st_size.to_bytes(8, "little", signed=True))
+        for name in names:
+            digest.update(name.encode("utf-8", "surrogatepass"))
+            digest.update(b"\0")
+    return digest.digest()
+
+
+def _dir_stamp(lib: Library) -> tuple[tuple[str, bytes], ...]:
+    roots = [
+        lib.stock / PRESETS_DIR,
+        lib.stock / SAMPLES_DIR,
+        lib.stock / DEMO_DIR,
+        lib.packs / PACKS_DIR,
+    ]
+    if lib.user is not None:
+        roots.append(lib.user)
+        roots.extend(user_sounds.load_roots(lib.user).values())
+    return tuple((str(root), _tree_stamp(root)) for root in roots)
+
+
+@functools.lru_cache(maxsize=4)
+def _listing_cached(lib: Library, _stamp: tuple[tuple[str, bytes], ...]) -> tuple[Sound, ...]:
     base = _stock_listing(lib.stock, lib.packs)
     return base if lib.user is None else base + user_sounds.listing(lib.user)
+
+
+def listing(lib: Library) -> tuple[Sound, ...]:
+    """Every stock preset and sample, demo-song sample, pack sample and registered user sample."""
+    return _listing_cached(lib, _dir_stamp(lib))
 
 
 def search(
