@@ -39,6 +39,7 @@ SessionMethod = Literal[
     "effect",
     "effect_params",
     "live_channels",
+    "listen",
     "load_audio",
     "load_sound",
     "mixer_track_count",

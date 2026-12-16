@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import socket
 import threading
 import time
 import wave
+from pathlib import Path
 
 from fl_mcp.audio_stream import HEADER, MAGIC, AudioChunk, AudioEndpoint, main
 
@@ -61,3 +63,25 @@ def test_listen_cli_records_the_loopback_endpoint_offline(tmp_path) -> None:
     with wave.open(str(output), "rb") as recorded:
         assert recorded.getframerate() == 48_000
         assert recorded.getnframes() >= 1024
+
+
+def test_facade_listen_writes_wav_from_stream(tmp_path, monkeypatch) -> None:
+    from fl_mcp.session.facade import FLSession
+
+    session = object.__new__(FLSession)
+    session.session_spool_root = tmp_path
+    monkeypatch.setattr(FLSession, "_write_guard", lambda *a, **k: contextlib.nullcontext())
+    pcm = b"\x01\x00\xfe\xff" * 1024
+    fakes = [AudioChunk(i, 48_000, 2, 1024, 0, pcm) for i in range(3)]
+
+    @contextlib.contextmanager
+    def fake_stream():
+        yield iter(fakes)
+
+    monkeypatch.setattr(session, "audio_stream", fake_stream)
+    path = session.listen(5.0, Path("heard.wav"))
+    assert path == tmp_path / "captures" / "heard.wav"
+    with wave.open(str(path), "rb") as recorded:
+        assert recorded.getframerate() == 48_000
+        assert recorded.getnchannels() == 2
+        assert recorded.getnframes() == 3072

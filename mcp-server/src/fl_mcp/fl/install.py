@@ -90,6 +90,8 @@ class McpClientSpec:
     fmt: Literal["json", "toml", "opencode"] = "json"
     root_key: str = "mcpServers"
     with_stdio_type: bool = False
+    # Client-specific owned entry fields (e.g. Qwen Code's trust/env/timeout).
+    extra: Mapping[str, object] | None = None
 
     def is_present(self) -> bool:
         return self.detect_dir.is_dir() or (self.also_if_file and self.path.is_file())
@@ -105,7 +107,14 @@ class McpClientSpec:
             owned = {"command": uvx_cmd, "args": list(MCP_SERVER_ARGS)}
             if self.with_stdio_type:
                 owned = {"type": "stdio", **owned}
-            defaults = {}
+            if self.extra:
+                owned.update(self.extra)
+            # Codex's defaults (10s startup / 60s per-tool) are routinely
+            # exceeded by a uvx cold start and by real-time renders. As
+            # defaults (not owned), a user's own timeout values still win.
+            defaults = (
+                {"startup_timeout_sec": 60, "tool_timeout_sec": 600} if self.fmt == "toml" else {}
+            )
         return {**owned, **{k: v for k, v in {**defaults, **prior}.items() if k not in owned}}
 
 
@@ -133,6 +142,11 @@ def mcp_client_configs(home: Path | None = None, *, env: Mapping[str, str] | Non
             fmt="opencode", root_key="mcp",
         ),
         McpClientSpec("Cursor", base / ".cursor" / "mcp.json", base / ".cursor"),
+        McpClientSpec("Freebuff", base / ".agents" / "mcp.json", base / ".agents"),
+        McpClientSpec(
+            "Qwen Code", base / ".qwen" / "settings.json", base / ".qwen",
+            extra={"env": {"FLMCP_AUDIO_STREAM": "1"}, "trust": True, "timeout": 600000},
+        ),
     ))
     if app_support is not None:
         vscode_dir = app_support / "Code" / "User"
@@ -406,6 +420,10 @@ WINDOWS_ASSIGNMENT: dict[str, dict[str, str]] = {
 # fails (live on a box, 2026-12-04).
 FL_OPTIONS: dict[str, dict[str, str]] = {
     r"General\StepSeqForm": {"AutoSwitchChanFilter": "0"},
+    # place() refuses while FL's record question would be asked; some FL
+    # builds only persist the GUI tick on clean exit (or in memory), so set
+    # the same key the tick writes. FL reads RMC at startup.
+    "RMC": {"PopupRec": "1"},
 }
 
 

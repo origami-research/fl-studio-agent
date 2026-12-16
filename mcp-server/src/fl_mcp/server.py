@@ -57,7 +57,13 @@ SERVER_NAME = "fl-studio"
 # and "run" alone says nothing about music.
 SERVER_INSTRUCTIONS = (
     "Make and edit music in a live FL Studio session: use the run tool (Python with the fl SDK); "
-    "its description is the manual."
+    "its description is the manual. "
+    "Channel Rack: fl.channels lists every channel (samplers and plugins); find drum/sample "
+    "sounds yourself with fl.sounds(q, kind='sample') and load them with channels.add/load — "
+    "never ask the user to drag files. Probe channel type before designing around a setting: "
+    "sampler channels have no params() (glide/mono/envelope are GUI-only) — use stepped "
+    "pitches or a plugin channel's portamento params instead. Verify every write by reading "
+    "notes back before claiming success."
 )
 WORKSPACE_ONLY_INSTRUCTIONS = (
     "A Python workspace with no FL Studio session: use the run tool; its description says what it has."

@@ -118,7 +118,11 @@ def test_codex_creates_config_toml_and_rerun_is_already_current(client_home):
 
     assert first.status == "OK" and "Codex" in first.detail and "(installed)" in first.detail
     assert not codex_cfg.with_name("config.toml.bak").exists()
-    assert tomllib.loads(written) == {"mcp_servers": {"fl-studio": {"command": _UVX, "args": _ARGS}}}
+    assert tomllib.loads(written) == {
+        "mcp_servers": {
+            "fl-studio": {"command": _UVX, "args": _ARGS, "startup_timeout_sec": 60, "tool_timeout_sec": 600}
+        }
+    }
     assert second.status == "OK" and "(already current)" in second.detail
     assert codex_cfg.read_text(encoding="utf-8") == written
 
@@ -164,7 +168,12 @@ def test_codex_updates_existing_fl_studio_table_preserving_comments_and_other_se
         "model": "gpt-5.4",
         "instructions": "[not_a_real_table]\nkeep this multiline block\n",
         "mcp_servers": {
-            "fl-studio": {"command": _UVX, "args": _ARGS},
+            "fl-studio": {
+                "command": _UVX,
+                "args": _ARGS,
+                "startup_timeout_sec": 60,
+                "tool_timeout_sec": 600,
+            },
             "filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem"]},
         },
     }
@@ -191,7 +200,14 @@ def test_codex_appends_to_existing_config_and_escapes_windows_backslash_paths(cl
     parsed = tomllib.loads(written)
     assert parsed == {
         "model": "gpt-5.4",
-        "mcp_servers": {"fl-studio": {"command": win_uvx, "args": _ARGS}},
+        "mcp_servers": {
+            "fl-studio": {
+                "command": win_uvx,
+                "args": _ARGS,
+                "startup_timeout_sec": 60,
+                "tool_timeout_sec": 600,
+            }
+        },
     }
     assert second.status == "OK" and "(already current)" in second.detail
     assert codex_cfg.read_text(encoding="utf-8") == written
@@ -485,7 +501,14 @@ def test_reinstall_preserves_user_env_enabled_timeout_across_json_toml_and_openc
     assert json.loads(snapshots[claude_cfg])["mcpServers"]["fl-studio"] == {"command": _UVX, "args": _ARGS, "env": trial_env}
     assert json.loads(snapshots[code_cfg])["mcpServers"]["fl-studio"] == {"type": "stdio", "command": _UVX, "args": _ARGS, "env": trial_env}
     assert json.loads(snapshots[agy_cfg])["mcpServers"]["fl-studio"] == {"command": _UVX, "args": _ARGS, "env": trial_env, "disabled": True}
-    assert tomllib.loads(snapshots[codex_cfg])["mcp_servers"]["fl-studio"] == {"command": _UVX, "args": _ARGS, "enabled": False, "env": trial_env}
+    assert tomllib.loads(snapshots[codex_cfg])["mcp_servers"]["fl-studio"] == {
+        "command": _UVX,
+        "args": _ARGS,
+        "enabled": False,
+        "env": trial_env,
+        "startup_timeout_sec": 60,
+        "tool_timeout_sec": 600,
+    }
     assert json.loads(snapshots[opencode_cfg])["mcp"] == {
         "servers": {"type": "local", "command": ["npx", "other"], "enabled": True},
         "fl-studio": {"type": "local", "command": [_UVX, *_ARGS], "enabled": False, "timeout": 600000, "environment": trial_env},
@@ -511,7 +534,12 @@ def test_codex_preserves_subtable_env_section_without_duplicate_key(client_home)
     assert parsed["lit"] == "[mcp_servers.fl-studio]\n"
     assert parsed["nested"] == [["x"]]
     assert parsed["mcp_servers"]["fl-studio"] == {
-        "command": _UVX, "args": _ARGS, "enabled": False, "env": {"FLMCP_FL_LICENSE": "trial"},
+        "command": _UVX,
+        "args": _ARGS,
+        "enabled": False,
+        "env": {"FLMCP_FL_LICENSE": "trial"},
+        "startup_timeout_sec": 60,
+        "tool_timeout_sec": 600,
     }
 
 
@@ -562,6 +590,8 @@ def test_platform_client_paths_match_macos_and_windows_and_stay_isolated_under_h
         ("Antigravity", tmp_path / ".gemini" / "config" / "mcp_config.json", "mcpServers", "json", False),
         ("OpenCode", tmp_path / ".config" / "opencode" / "opencode.json", "mcp", "opencode", False),
         ("Cursor", tmp_path / ".cursor" / "mcp.json", "mcpServers", "json", False),
+        ("Freebuff", tmp_path / ".agents" / "mcp.json", "mcpServers", "json", False),
+        ("Qwen Code", tmp_path / ".qwen" / "settings.json", "mcpServers", "json", False),
         (
             "VS Code",
             tmp_path / "Library" / "Application Support" / "Code" / "User" / "mcp.json",
@@ -585,6 +615,8 @@ def test_platform_client_paths_match_macos_and_windows_and_stay_isolated_under_h
         ("Antigravity", tmp_path / ".gemini" / "config" / "mcp_config.json"),
         ("OpenCode", tmp_path / ".config" / "opencode" / "opencode.json"),
         ("Cursor", tmp_path / ".cursor" / "mcp.json"),
+        ("Freebuff", tmp_path / ".agents" / "mcp.json"),
+        ("Qwen Code", tmp_path / ".qwen" / "settings.json"),
         ("VS Code", appdata / "Code" / "User" / "mcp.json"),
         ("Windsurf", tmp_path / ".codeium" / "windsurf" / "mcp_config.json"),
     ]
@@ -597,6 +629,8 @@ def test_platform_client_paths_match_macos_and_windows_and_stay_isolated_under_h
         ("Antigravity", tmp_path / ".gemini" / "config" / "mcp_config.json"),
         ("OpenCode", tmp_path / ".config" / "opencode" / "opencode.json"),
         ("Cursor", tmp_path / ".cursor" / "mcp.json"),
+        ("Freebuff", tmp_path / ".agents" / "mcp.json"),
+        ("Qwen Code", tmp_path / ".qwen" / "settings.json"),
         ("VS Code", tmp_path / "AppData" / "Roaming" / "Code" / "User" / "mcp.json"),
         ("Windsurf", tmp_path / ".codeium" / "windsurf" / "mcp_config.json"),
     ]

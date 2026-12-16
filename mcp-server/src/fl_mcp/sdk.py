@@ -207,6 +207,10 @@ class _AnalyzeArgs(BaseModel):
     tempo: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)] | None = None
 
 
+class _ListenArgs(BaseModel):
+    seconds: Annotated[float, Field(strict=True, ge=0.5, le=120)] = 10.0
+
+
 class _LoadArgs(BaseModel):
     """A stock sound to load: a Sound from fl.sounds() of the right kind, or its path."""
 
@@ -1016,6 +1020,24 @@ class FL:
         before doing arithmetic on a reading.
         """
         return self._session.check(start_bar, bars)
+
+    def listen(self, seconds: float = 10.0, output: str | Path = "listen.wav") -> Path:
+        """Record FL's live master mix for ``seconds`` (0.5 to 120) to a WAV.
+
+        Transport is NOT touched: press play yourself (or let another agent
+        play) and this captures whatever FL outputs meanwhile, through the
+        Bridge stream. Returns the WAV's Path — read it with fl.read_wav,
+        then measure peak/LUFS/bands in Python. A bare file name lands in the
+        session's captures folder, like a render. Raises when no audio
+        arrives (FL stopped with the Bridge unloaded, or no playback):
+        silence chunks still arrive while FL is merely stopped, so zero
+        chunks means the stream never started.
+        """
+        try:
+            args = _ListenArgs(seconds=seconds)
+        except ValidationError as exc:
+            raise errors.invalid_argument("fl.listen", str(exc)) from None
+        return self._session.listen(args.seconds, Path(output))
 
     def undo(self) -> None:
         """Take back your last change to the song: one fl call, however many steps FL made for

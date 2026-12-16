@@ -14,6 +14,7 @@ import os
 import sys
 import threading
 import time
+import wave
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -486,6 +487,55 @@ class FLSession:
                     self.transport.await_response(command, timeout=5)
             finally:
                 endpoint.close()
+
+    def listen(self, seconds: float, output: Path) -> Path:
+        """Record the live master mix for ``seconds`` without touching transport.
+
+        Playback is the user's (or another agent's): this only starts/stops the
+        Bridge stream and writes what arrives to ``output`` under the spool's
+        captures folder (a bare file name) or at ``output`` as given.
+        """
+        if seconds <= 0:
+            raise errors.ToolError(
+                "invalid_argument",
+                f"seconds must be positive, got {seconds}",
+                "Pass a positive number of seconds to record.",
+            )
+        with self._write_guard("listen"):
+            if output.is_absolute():
+                path = output
+            elif self.session_spool_root is None:
+                raise errors.ToolError(
+                    "audio_stream_unavailable",
+                    "Live audio streaming is only available during a match.",
+                    "Use fl.render() to record the mix instead.",
+                )
+            else:
+                path = self.session_spool_root / "captures" / (output.name or "listen.wav")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            chunks: list[AudioChunk] = []
+            first: AudioChunk | None = None
+            deadline = time.monotonic() + seconds
+            with self.audio_stream() as live:
+                for chunk in live:
+                    first = first or chunk
+                    chunks.append(chunk)
+                    if time.monotonic() >= deadline:
+                        break
+            if first is None:
+                raise errors.ToolError(
+                    "audio_stream_unavailable",
+                    f"No audio chunks arrived within {seconds:g}s.",
+                    "Press play in FL Studio (Bridge loaded on its Master) and retry.",
+                    retryable=True,
+                )
+            with wave.open(str(path), "wb") as wav:
+                wav.setnchannels(first.channels)
+                wav.setsampwidth(2)
+                wav.setframerate(first.sample_rate)
+                for chunk in chunks:
+                    wav.writeframes(chunk.pcm)
+            return path
 
     def save_project(self) -> int | None:
         with self._write_guard("save_project"):
