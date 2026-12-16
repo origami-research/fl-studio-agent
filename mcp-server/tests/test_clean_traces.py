@@ -272,7 +272,8 @@ def _sdk_docs() -> list[tuple[str, str]]:
             if not name.startswith("_"):
                 docs.append((f"{cls.__name__}.{name}", inspect.getdoc(member) or ""))
     returned = [Note, Target, schemas.WriteResult, schemas.Channel, schemas.ChannelLevels, schemas.CheckResult,
-                schemas.ChannelCheck, schemas.PluginParam, schemas.AutomationPoint,
+                schemas.ChannelCheck, schemas.AudioReport, schemas.AudioComparison,
+                schemas.PluginParam, schemas.AutomationPoint,
                 schemas.ChannelRoute, schemas.MixerSend, schemas.ChannelPreset, schemas.Sound,
                 schemas.ChannelSound, schemas.MixerEffect, schemas.PatternInfo, schemas.PlacedClip,
                 schemas.AutomationTake, schemas.PlaylistClip]

@@ -31,13 +31,15 @@ from pydantic import (
 )
 
 from fl_mcp import errors, guides
-from fl_mcp.audio import read_wav
+from fl_mcp.audio import analyze_samples, compare_samples, read_wav
 from fl_mcp.contract import SceneNotesResult, SceneSummary
 
 from . import schemas
 from .kernel.wire import MAX_AUDIO_BYTES
 from .schemas import (
     MIXER_HEADING,
+    AudioComparison,
+    AudioReport,
     AutomationPoint,
     AutomationTake,
     ChannelLevels,
@@ -192,6 +194,10 @@ class _RenderArgs(BaseModel):
         | Annotated[list[Annotated[str, Field(strict=True)] | SdkChannel], Field(min_length=1)]
         | None
     ) = None
+
+
+class _AnalyzeArgs(BaseModel):
+    tempo: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)] | None = None
 
 
 class _LoadArgs(BaseModel):
@@ -688,6 +694,44 @@ class FL:
             f"there is no file {str(path)!r}; a render is read through the Render fl.render returned, "
             "and a library sample is a Sound from fl.sounds() or its path",
         )
+
+    def analyze(self, audio: str | Path | Sound, *, tempo: float | None = None) -> AudioReport:
+        """Measure an audio file, a Render or a library sample: loudness (LUFS), 4x
+        true peak (dBTP), clipped frames, crest factor, stereo and sub-120 Hz L/R phase
+        correlation, six-band spectral energy shares, and per-bar loudness when ``tempo``
+        is given (or read automatically from a Render's ``span.tempo_bpm``). Returns an
+        AudioReport; ``print(fl.analyze(wav))`` shows a one-line summary, and silent
+        inputs return ``silent=True`` with None readings instead of dividing by zero."""
+        if not isinstance(audio, str | Path | Sound):
+            raise errors.invalid_argument(
+                "fl.analyze", f"pass a Render, an audio file's path, or a Sound from fl.sounds(), not {audio!r}"
+            )
+        try:
+            args = _AnalyzeArgs(tempo=tempo)
+        except ValidationError as exc:
+            raise errors.invalid_argument("fl.analyze", str(exc)) from None
+        samples, sample_rate = self.read_wav(audio)
+        span = getattr(audio, "span", None) if isinstance(audio, Render) else None
+        resolved_tempo = args.tempo if args.tempo is not None else (None if span is None else span.tempo_bpm)
+        beats = span.beats if span is not None and resolved_tempo == span.tempo_bpm else None
+        return analyze_samples(samples, sample_rate, tempo=resolved_tempo, beats=beats)
+
+    def compare(self, a: str | Path | Sound, b: str | Path | Sound) -> AudioComparison:
+        """Compare two renders, audio files or library samples (``b`` minus ``a``): loudness
+        change in LU, true-peak change in dB, energy change in dB across the six spectral
+        bands, and ``low_overlap`` (0..1, the cosine similarity of 20..150 Hz 20 ms RMS
+        envelopes over the shared duration: how much two parts such as kick and bass
+        overlap in time in the low end). Returns an AudioComparison; ``print(fl.compare(a, b))``
+        shows a one-line summary."""
+        for label, item in (("a", a), ("b", b)):
+            if not isinstance(item, str | Path | Sound):
+                raise errors.invalid_argument(
+                    "fl.compare",
+                    f"{label} must be a Render, an audio file's path, or a Sound from fl.sounds(), not {item!r}",
+                )
+        a_samples, a_rate = self.read_wav(a)
+        b_samples, b_rate = self.read_wav(b)
+        return compare_samples(a_samples, a_rate, b_samples, b_rate)
 
     def separate(self, audio: str | Path, output: str | Path | None = None) -> dict[str, Path]:
         """Split a recording into four stems: vocals, drums, bass and other (everything

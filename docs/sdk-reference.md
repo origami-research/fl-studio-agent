@@ -394,6 +394,24 @@ audio file in your workspace, or a library sample (a Sound from fl.sounds, or it
 path), so a sample can be heard before it is loaded. Reads FL's Ogg-in-WAV and
 WavPack stock samples.
 
+### `fl.analyze(audio: str | Path | Sound, *, tempo: float | None = None) -> AudioReport`
+
+Measure an audio file, a Render or a library sample: loudness (LUFS), 4x
+true peak (dBTP), clipped frames, crest factor, stereo and sub-120 Hz L/R phase
+correlation, six-band spectral energy shares, and per-bar loudness when ``tempo``
+is given (or read automatically from a Render's ``span.tempo_bpm``). Returns an
+AudioReport; ``print(fl.analyze(wav))`` shows a one-line summary, and silent
+inputs return ``silent=True`` with None readings instead of dividing by zero.
+
+### `fl.compare(a: str | Path | Sound, b: str | Path | Sound) -> AudioComparison`
+
+Compare two renders, audio files or library samples (``b`` minus ``a``): loudness
+change in LU, true-peak change in dB, energy change in dB across the six spectral
+bands, and ``low_overlap`` (0..1, the cosine similarity of 20..150 Hz 20 ms RMS
+envelopes over the shared duration: how much two parts such as kick and bass
+overlap in time in the low end). Returns an AudioComparison; ``print(fl.compare(a, b))``
+shows a one-line summary.
+
 ## Project
 
 ### `fl.save() -> None`
@@ -628,6 +646,40 @@ Fields: start_bar: int, bars: int, seconds: float, master_peak_dbfs: float | Non
 The stems a render recorded, one Render each, and ``skipped``: the channels it
 left out because they have no notes in the bars it played.
 
+### `AudioReport`
+
+Acoustic measurements of one render, audio file or library sample, from fl.analyze.
+
+``silent`` is True when the audio has no frames, stays at or below -70.0 LUFS, or has
+peak amplitude below 1e-4; level, correlation and spectrum fields are None (``{}`` for
+``bands``) when silent, and ``integrated_lufs`` is also None when the audio is shorter
+than 0.4 s (one ITU-R BS.1770 gating block). ``true_peak_dbtp`` is the 4x-oversampled
+peak in dBTP, ``clipped_samples`` counts raw or 4x-oversampled frames at or above 1.0,
+and ``crest_db`` is ``true_peak_dbtp`` minus RMS in dBFS. ``stereo_correlation`` and
+``low_mono_correlation`` (below 120 Hz) are -1..1 on stereo audio and None on mono.
+``bands`` holds energy shares summing to 1.0 across ``sub`` (0..60 Hz), ``bass``
+(60..150 Hz), ``low_mid`` (150..500 Hz), ``mid`` (500..2000 Hz), ``high_mid``
+(2000..6000 Hz) and ``high`` (6000 Hz..Nyquist). ``bars`` is per-bar K-weighted
+loudness in LUFS (None on a silent bar) for each four-beat bar when ``tempo`` is
+known, else None.
+
+Fields: seconds: float, sample_rate: int, channels: int, silent: bool, integrated_lufs: float | None, true_peak_dbtp: float | None, clipped_samples: int, crest_db: float | None, stereo_correlation: float | None, low_mono_correlation: float | None, bands: dict[str, float], bars: list[float | None] | None.
+
+### `AudioComparison`
+
+Acoustic difference between two renders, audio files or library samples (``b`` minus
+``a``), from fl.compare.
+
+``lufs_delta`` (in LU), ``true_peak_delta`` (in dB) and ``low_overlap`` are None when
+either input is silent (``lufs_delta`` is also None when either is shorter than 0.4 s,
+and ``low_overlap`` when their shared duration is under 20 ms). ``band_deltas_db`` is
+``{}`` when either is silent and otherwise gives ``b - a`` band energy change in dB
+across ``sub``, ``bass``, ``low_mid``, ``mid``, ``high_mid`` and ``high``.
+``low_overlap`` is 0..1: the cosine similarity of 20..150 Hz 20 ms RMS envelopes over
+the shared duration, measuring how much the two overlap in time in the low end.
+
+Fields: lufs_delta: float | None, true_peak_delta: float | None, band_deltas_db: dict[str, float], low_overlap: float | None.
+
 ### `Draft`
 
 The handle fl.draft() gives: keep() keeps the block's changes.
@@ -680,7 +732,7 @@ Fields: channel: int, name: str, sounded: bool | None, peak_dbfs: float | None, 
 
 - [`arrangement`](../mcp-server/src/fl_mcp/guides/arrangement.md): How patterns, the playlist and automation work through fl.
 - [`chops`](../mcp-server/src/fl_mcp/guides/chops.md): Editing a sample in Python and playing it on a channel.
-- [`listening`](../mcp-server/src/fl_mcp/guides/listening.md): Measuring a render, since playback cannot be heard.
+- [`listening`](../mcp-server/src/fl_mcp/guides/listening.md): Measuring renders and audio files in code, and reading spectrograms.
 - [`mixing`](../mcp-server/src/fl_mcp/guides/mixing.md): How levels, panning, sends and effects are set from code.
 - [`sidechain`](../mcp-server/src/fl_mcp/guides/sidechain.md): Ducking one part under another, such as the kick, with drawn automation.
 - [`sounds`](../mcp-server/src/fl_mcp/guides/sounds.md): Finding sounds by how they sound, hearing them and loading them.

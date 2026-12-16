@@ -228,6 +228,104 @@ class CheckResult(BaseModel):
     summary: str
 
 
+class AudioReport(BaseModel):
+    """Acoustic measurements of one render, audio file or library sample, from fl.analyze.
+
+    ``silent`` is True when the audio has no frames, stays at or below -70.0 LUFS, or has
+    peak amplitude below 1e-4; level, correlation and spectrum fields are None (``{}`` for
+    ``bands``) when silent, and ``integrated_lufs`` is also None when the audio is shorter
+    than 0.4 s (one ITU-R BS.1770 gating block). ``true_peak_dbtp`` is the 4x-oversampled
+    peak in dBTP, ``clipped_samples`` counts raw or 4x-oversampled frames at or above 1.0,
+    and ``crest_db`` is ``true_peak_dbtp`` minus RMS in dBFS. ``stereo_correlation`` and
+    ``low_mono_correlation`` (below 120 Hz) are -1..1 on stereo audio and None on mono.
+    ``bands`` holds energy shares summing to 1.0 across ``sub`` (0..60 Hz), ``bass``
+    (60..150 Hz), ``low_mid`` (150..500 Hz), ``mid`` (500..2000 Hz), ``high_mid``
+    (2000..6000 Hz) and ``high`` (6000 Hz..Nyquist). ``bars`` is per-bar K-weighted
+    loudness in LUFS (None on a silent bar) for each four-beat bar when ``tempo`` is
+    known, else None.
+    """
+
+    seconds: float = Field(ge=0)
+    sample_rate: int = Field(gt=0)
+    channels: int = Field(ge=1)
+    silent: bool
+    integrated_lufs: float | None = None
+    true_peak_dbtp: float | None = None
+    clipped_samples: int = Field(default=0, ge=0)
+    crest_db: float | None = None
+    stereo_correlation: float | None = None
+    low_mono_correlation: float | None = None
+    bands: dict[str, float] = Field(default_factory=dict)
+    bars: list[float | None] | None = None
+
+    def __str__(self) -> str:
+        meta = f"{self.seconds:.2f} s ({self.sample_rate} Hz, {self.channels} ch)"
+        if self.silent:
+            head = ["silent", meta]
+            if self.clipped_samples:
+                head.insert(1, f"{self.clipped_samples} clipped")
+            sections = [", ".join(head)]
+        else:
+            head = []
+            if self.integrated_lufs is not None:
+                head.append(f"{self.integrated_lufs:.1f} LUFS")
+            if self.true_peak_dbtp is not None:
+                head.append(f"peak {self.true_peak_dbtp:.1f} dBTP")
+            if self.clipped_samples:
+                head.append(f"{self.clipped_samples} clipped")
+            if self.crest_db is not None:
+                head.append(f"crest {self.crest_db:.1f} dB")
+            if self.stereo_correlation is not None:
+                low = "" if self.low_mono_correlation is None else f" (low {self.low_mono_correlation:.2f})"
+                head.append(f"corr {self.stereo_correlation:.2f}{low}")
+            head.append(meta)
+            sections = [", ".join(head)]
+            if self.bands:
+                sections.append("bands " + ", ".join(f"{name} {share:.2f}" for name, share in self.bands.items()))
+        if self.bars is not None:
+            bars = ", ".join("silent" if level is None else f"{level:.1f}" for level in self.bars)
+            sections.append(f"bars [{bars}]")
+        return "; ".join(sections)
+
+    def __repr__(self) -> str:
+        return f"AudioReport({self})"
+
+
+class AudioComparison(BaseModel):
+    """Acoustic difference between two renders, audio files or library samples (``b`` minus
+    ``a``), from fl.compare.
+
+    ``lufs_delta`` (in LU), ``true_peak_delta`` (in dB) and ``low_overlap`` are None when
+    either input is silent (``lufs_delta`` is also None when either is shorter than 0.4 s,
+    and ``low_overlap`` when their shared duration is under 20 ms). ``band_deltas_db`` is
+    ``{}`` when either is silent and otherwise gives ``b - a`` band energy change in dB
+    across ``sub``, ``bass``, ``low_mid``, ``mid``, ``high_mid`` and ``high``.
+    ``low_overlap`` is 0..1: the cosine similarity of 20..150 Hz 20 ms RMS envelopes over
+    the shared duration, measuring how much the two overlap in time in the low end.
+    """
+
+    lufs_delta: float | None = None
+    true_peak_delta: float | None = None
+    band_deltas_db: dict[str, float] = Field(default_factory=dict)
+    low_overlap: float | None = None
+
+    def __str__(self) -> str:
+        head = []
+        if self.lufs_delta is not None:
+            head.append(f"LUFS {self.lufs_delta:+.1f} LU")
+        if self.true_peak_delta is not None:
+            head.append(f"peak {self.true_peak_delta:+.1f} dB")
+        if self.low_overlap is not None:
+            head.append(f"low overlap {self.low_overlap:.2f}")
+        sections = [", ".join(head) if head else "silent input"]
+        if self.band_deltas_db:
+            sections.append("bands " + ", ".join(f"{name} {delta:+.1f} dB" for name, delta in self.band_deltas_db.items()))
+        return "; ".join(sections)
+
+    def __repr__(self) -> str:
+        return f"AudioComparison({self})"
+
+
 class PluginParam(BaseModel):
     """One plugin parameter: its index and name, its value now (normalized 0..1) and FL's
     text for it (``display``), and what kind of control it is, with its options or range

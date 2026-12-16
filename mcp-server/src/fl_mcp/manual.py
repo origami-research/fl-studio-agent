@@ -46,7 +46,7 @@ AREAS: dict[str, tuple[str, ...]] = {
         "Effect.params", "Effect.set_param",
     ),
     "Song": ("fl.set_tempo", "fl.new_pattern", "Pattern.rename", "Pattern.clear", "Pattern.place", "Playlist.place", "Pattern.automate"),
-    "Hear": ("fl.meters", "fl.render", "fl.read_wav"),
+    "Hear": ("fl.meters", "fl.render", "fl.read_wav", "fl.analyze", "fl.compare"),
     "Project": ("fl.save", "fl.undo", "fl.draft"),
     "Guides": ("fl.guide",),
 }
@@ -167,9 +167,9 @@ Good to know:
 - You hear by measuring: fl.meters() takes seconds, a render plays in real time."""
 
 NO_SESSION = (
-    "This kernel has no FL Studio session: fl.guide() and fl.read_wav() of a WAV in your workspace "
-    "work, and every other fl call is refused, so actions stays empty and the guides' examples do "
-    "not run here."
+    "This kernel has no FL Studio session: fl.guide(), and fl.read_wav(), fl.analyze() and "
+    "fl.compare() of audio in your workspace, work, and every other fl call is refused, so "
+    "actions stays empty and the guides' examples do not run here."
 )
 
 GUIDES = (
