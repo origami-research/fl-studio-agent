@@ -15,10 +15,20 @@ def template_path() -> Path:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Print the template path, or its SHA-256 digest."""
+    """Locate the starter template or create a fresh project in FL Studio."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sha", action="store_true", help="print the template SHA-256")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--sha", action="store_true", help="print the template SHA-256")
+    mode.add_argument("--new-project", action="store_true", help="create a fresh copy and print its path")
     args = parser.parse_args(argv)
+    if args.new_project:
+        from .make_agent_project import new_project
+
+        try:
+            print(new_project())
+        except OSError as exc:
+            parser.error(str(exc))
+        return 0
     path = template_path()
     print(hashlib.sha256(path.read_bytes()).hexdigest() if args.sha else path)
     return 0

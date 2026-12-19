@@ -14,9 +14,10 @@ from flpkit.formats.playlist import EVENT_PLAYLIST, PlaylistFormat
 
 from fl_mcp import flp, make_agent_project
 from fl_mcp.session import preview
+from fl_mcp.template import main as template_main
 from fl_mcp.template import template_path
 
-TEMPLATE_SHA256 = "bcf6792b634884aef8eab22a650a2dee31c3c4577bcd042b07e4ad2d1b72df26"
+TEMPLATE_SHA256 = "0c000692e6651a633668924b74c00d15990f94387f4f74cb057ae08871543027"
 
 # Record bytes 24-31 (the cut window) as FL itself saves a pattern clip that was never
 # resized: FL sizes such a clip from its pattern and regrows it whenever the pattern grows.
@@ -100,13 +101,35 @@ def test_the_projects_notes_state_facts_and_nothing_else():
 CHAN_NEW, CHAN_INSERT, CHAN_INSERT_WORD, INSERT_NAME, INSERT_FLAGS, ARRANGEMENT_NEW = 64, 22, 104, 204, 236, 99
 
 
+def _template_events():
+    _, raw = codec.chunks(template_path().read_bytes())
+    return [(event, bytes(raw[off : off + size])) for event, off, size in Stream(raw)]
+
+
+def _palette_channels(events):
+    start_mixer = next(i for i, (event, _) in enumerate(events) if event == INSERT_FLAGS)
+    starts = [i for i, (event, _) in enumerate(events[:start_mixer]) if event == CHAN_NEW]
+    end = next(i for i, (event, _) in enumerate(events) if event == ARRANGEMENT_NEW and i > starts[-1])
+    for name, start, stop in zip(PALETTE, starts, [*starts[1:], end], strict=True):
+        yield name, events[start:stop]
+
+
+def test_palette_channels_can_sustain_chords_independently():
+    # The donor sub bass muted earlier notes in a chord and shared cut group 4
+    # across instruments. Check both settings on every packaged channel.
+    cut_groups, polyphony = 132, 221
+    for name, span in _palette_channels(_template_events()):
+        channel = dict(span)
+        assert channel[cut_groups] == bytes(4), name  # cut and cut by
+        voices = channel[polyphony]
+        assert voices[:4] == bytes(4) and voices[8:] == b"\0", name  # unlimited, no mono/porta
+
+
 def test_every_palette_channel_plays_into_the_mixer_track_named_like_it():
     """fl.channels showed Cowbell and Sampler 1-3 on mixer track 19 (Choir) while the
     mixer named tracks 10 and 20-22 after them: the Sampler shell's own insert word was
     left in (#328). Each insert record must name the channel's own track."""
-    _, raw = codec.chunks(template_path().read_bytes())
-    stream = codec.Stream(raw)
-    events = [(event, bytes(stream[off : off + size])) for event, off, size in stream]
+    events = _template_events()
     opens = [i for i, (event, _) in enumerate(events) if event == INSERT_FLAGS]
     names, previous = {}, next(i for i, (event, _) in enumerate(events) if event == ARRANGEMENT_NEW)
     for insert, at in enumerate(opens):
@@ -114,11 +137,8 @@ def test_every_palette_channel_plays_into_the_mixer_track_named_like_it():
         if found:
             names[found[-1].decode("utf-16-le").rstrip("\0")] = insert
         previous = at
-    starts = [i for i, (event, _) in enumerate(events[: opens[0]]) if event == CHAN_NEW]
-    channel_end = next(i for i, (event, _) in enumerate(events) if event == ARRANGEMENT_NEW and i > starts[-1])
     routed = {}
-    for name, start, end in zip(PALETTE, starts, [*starts[1:], channel_end], strict=True):
-        span = events[start:end]
+    for name, span in _palette_channels(events):
         routed[name] = {p[0] for event, p in span if event == CHAN_INSERT}
         routed[name] |= {int.from_bytes(p, "little") for event, p in span if event == CHAN_INSERT_WORD}
 
@@ -169,3 +189,32 @@ def test_make_agent_project_copies_the_packaged_template(monkeypatch, tmp_path):
 
     assert make_agent_project.create(force=True) == destination
     assert destination.read_bytes() == template_path().read_bytes()
+
+
+def test_fresh_starter_uses_fls_folder_and_never_replaces_saved_projects(monkeypatch, tmp_path, capsys):
+    settings = tmp_path / "Music" / "Image-Line" / "FL Studio" / "Settings"
+    settings.mkdir(parents=True)
+    monkeypatch.setattr(make_agent_project.flpaths, "primary_settings_dir", lambda: settings)
+    first = make_agent_project.create()
+    first.write_bytes(b"my song")
+    assert make_agent_project.create() == first  # repeating setup
+    assert template_main(["--new-project"]) == 0
+    second = Path(capsys.readouterr().out.strip())
+    assert second == first.with_stem("FLMCP Agent 2")
+    assert second.read_bytes() == template_path().read_bytes()
+    second.write_bytes(b"another song")
+    third = make_agent_project.new_project()
+    assert third == first.with_stem("FLMCP Agent 3")
+    assert first.read_bytes() == b"my song" and second.read_bytes() == b"another song"
+    assert third.read_bytes() == template_path().read_bytes()
+
+
+def test_failed_starter_copy_leaves_no_partial_song(monkeypatch, tmp_path):
+    import pytest
+
+    target = tmp_path / "Song.flp"
+    monkeypatch.setattr(make_agent_project, "destination", lambda: target)
+    monkeypatch.setattr(make_agent_project, "template_path", lambda: tmp_path / "missing")
+    with pytest.raises(FileNotFoundError):
+        make_agent_project.new_project()
+    assert not target.exists()

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import shutil
 import sys
+from itertools import count
 from pathlib import Path
 
 from fl_mcp.fl import paths as flpaths
@@ -33,10 +34,37 @@ def destination() -> Path:
 
 def create(force: bool = False) -> Path:
     target = destination()
-    if target.is_file() and not force:
-        return target
-    shutil.copy2(template_path(), target)
+    if force:
+        shutil.copy2(template_path(), target)
+    else:
+        _copy_if_free(target)
     return target
+
+
+def _copy_if_free(target: Path) -> bool:
+    # Never truncate a song saved after we chose the name.
+    try:
+        file = target.open("xb")
+    except FileExistsError:
+        if target.is_dir():
+            raise
+        return False
+    try:
+        with file, template_path().open("rb") as src:
+            shutil.copyfileobj(src, file)
+    except OSError:
+        target.unlink(missing_ok=True)
+        raise
+    return True
+
+
+def new_project() -> Path:
+    """Create an independent starter in FL's configured Projects folder."""
+    base = target = destination()
+    for n in count(2):
+        if _copy_if_free(target):
+            return target
+        target = base.with_stem(f"{base.stem} {n}")
 
 
 def main() -> int:

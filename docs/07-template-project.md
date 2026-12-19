@@ -50,7 +50,8 @@ It is now a palette of FL's stock instruments on a mixed bus layout, and its own
 ### How it is built
 
 `scripts/build_session_template.py`, run on a machine with FL Studio 2026 installed, writes it from FL's own stock content; the script's palette table is the one list of facts about each channel.
-Each channel is a channel FL saved in a stock template (default channel settings) carrying an instrument FL saved elsewhere: a stock preset (FPC kits, the DirectWave instrument packs, Sytrus) or a stock template's or demo song's channel (FLEX patches, DirectWave pianos and band instruments).
+Each channel starts with a stock FL channel and takes its instrument from a stock preset or project.
+The generator shell comes from Trap's Sub 1. The builder clears its cut groups, voice limit and mono/portamento flags so the rack lets instruments sustain chords together. Each plugin still controls its own voices.
 Effects are FL-saved mixer-slot tuples from stock templates and demo projects, spliced with flpkit's `EffectFormat`; insert names, routes and fader levels are single-event edits; channel volumes go through flpkit.
 The build reads every edit back, flpkit re-reads the result, and building twice gives the same bytes.
 

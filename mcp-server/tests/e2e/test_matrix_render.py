@@ -23,6 +23,7 @@ import time
 import wave
 
 import flpkit as flp
+import numpy as np
 import pytest
 
 try:
@@ -31,7 +32,7 @@ except ModuleNotFoundError:
     flctl = None
 
 from e2e.matrix import run_file_cycle, selected
-from fl_mcp.audio import integrated_lufs
+from fl_mcp.audio import read_wav
 from fl_mcp.fl.paths import fl_app
 from fl_mcp.schemas import Note
 
@@ -122,10 +123,32 @@ def test_bridge_template_pattern_one_renders_audible_audio(render_gate, tmp_path
         channel=0,
         mode="replace",
     )
-    assert any(item.pattern == 1 for item in flp.read(project).playlist)
+    # A kick alone passed even when every instrument inherited mono from a sub bass.
+    # Hold an E-Piano chord through a later entrance on Piano.
+    chord = (53, 57, 60, 64)
+    for channel, beat, keys in [(12, 4, chord), (11, 5, (67,))]:
+        flp.write_notes(
+            project,
+            [Note(key=k, start=beat, length=8 - beat, velocity=0.65, pan=0.5) for k in keys],
+            pattern=1,
+            channel=channel,
+            mode="replace",
+        )
+    song = flp.read(project)
+    assert any(item.pattern == 1 for item in song.playlist)
 
     binary = next(iter((fl_app() / "Contents/MacOS").glob("*")), None)
     assert binary is not None, "FL binary not found under Contents/MacOS"
     subprocess.run([str(binary), "-R", str(project)], check=True)
 
-    assert integrated_lufs(project.with_suffix(".wav")) > -120.0
+    audio, rate = read_wav(project.with_suffix(".wav"))
+    beat_frames = rate * 60 / song.tempo
+    assert np.max(np.abs(audio[: round(4 * beat_frames)])) > 0.01  # kick
+    # Skip the piano attack. Each fundamental must still be within 24 dB of
+    # the strongest peak. The mono template lost three by over 50 dB.
+    held = audio[round(5.3 * beat_frames) : round(6.7 * beat_frames)].mean(axis=1)
+    spectrum = np.abs(np.fft.rfft(held * np.hanning(len(held))))
+    hz = np.fft.rfftfreq(len(held), 1 / rate)
+    for key in (*chord, 67):
+        fundamental = 440 * 2 ** ((key - 69) / 12)
+        assert spectrum[abs(hz - fundamental) < 4].max() > spectrum.max() * 10 ** (-24 / 20), key
