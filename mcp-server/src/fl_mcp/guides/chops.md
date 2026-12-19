@@ -1,30 +1,35 @@
 ---
 name: chops
-description: Editing a sample in Python and playing it on a channel.
+description: Sampling, chopping a kit, matching groove and transcribing a melody to MIDI.
 ---
 
-A sampler plays whatever WAV you give it, so any sample edit is a few lines of numpy or librosa and a `fl.channel(c).load` of the file you wrote.
-`fl.separate` splits a recording, such as one the user attached, into vocals, drums, bass and the rest, one WAV each, to chop or load like any other.
+`take = fl.sample(path)` opens a recording once.
+The same methods work on a voice memo, a library sample or the WAV from an online search in `fl.guide("sounds")`.
+For a mix, `fl.separate` gives a WAV each for vocals, drums, bass and other sounds.
 
-`help(fl.channel(0).load)` says how a sampler plays the file; `fl.playlist.place` puts a WAV in the song as an audio clip, and `fl.channels.add` adds a channel for a sample or an instrument.
-
-- One beat is `60 / fl.tempo` seconds, so cuts on that grid line up with the song.
-- `librosa.effects.time_stretch` changes length without pitch and `librosa.effects.pitch_shift` pitch without length; `x[::-1]` reverses a slice.
-
-A short render lets you hear the result (see `fl.guide("listening")`).
+- `take.profile()` estimates tempo and key and locates attacks in seconds.
+  For a known tempo, passing it aligns the bar measurements to the start of the recording.
+  Changes in the energy of different bands and the number of hits can help locate transitions.
+  `fl.guide("listening")` covers comparing two mixes.
+- `take.notes(fl.tempo)` returns notes for a single melody.
+  They fit `pattern.track(channel).write` directly.
+  A sample plays its original pitch on C4, so for a sample pitched at MIDI 57, `theory.transpose(notes, 60 - 57)` puts the performance in the recorded register.
+- `drums.groove(source_bpm)` gives the detected hits in beats, including leading rests.
+  Passing existing notes as the second argument moves their timing toward the source groove.
+  A repeating cycle starts on the recording's first frame.
+- `take.edit(trim=True)` removes silence at the edges of a hit.
+  For a loop, leaving that space preserves its downbeat.
+  A pitched slice can sustain with loop, attack and release.
+  Custom edits can use NumPy on a copy of `take.data` and soundfile to write at `take.rate`.
+- `take.chop()` gives a list of paths.
+  Each chosen slice can play from its own `fl.channels.add(path)` sampler.
+  `fl.playlist.place` puts a WAV on the playlist directly.
 
 ```python
-import numpy as np, soundfile
-
 vocal = fl.sounds("vocal chop", kind="sample", limit=1)[0]
-x, sr = fl.read_wav(vocal)
-step = int(sr * 30 / fl.tempo)  # an eighth note
-chops = [x[i * step:(i + 1) * step] for i in range(max(1, len(x) // step))]
-bar = np.concatenate([chops[i % len(chops)] for i in (0, 0, 3, 1, 2, 2, 5, 1)])
-soundfile.write("chop.wav", bar, sr)  # bar[::-1] reverses it
-loaded = fl.channel("Sampler 1").load("chop.wav")  # FL renames the channel "chop"
-beats = len(bar) / sr * fl.tempo / 60
-track = fl.pattern().track(loaded.channel)
-track.write([Note(60, b, beats) for b in range(0, 16, 4)], mode="replace")
-print(loaded.name, track.notes()[:2])
+take = fl.sample(vocal)
+pads = take.chop(count=4)
+piece = fl.sample(pads[0]).edit(reverse=True, release=0.01)
+bank = fl.collect_samples({"forward": pads[0], "backward": piece})
+print(bank.files, bank.missing)
 ```

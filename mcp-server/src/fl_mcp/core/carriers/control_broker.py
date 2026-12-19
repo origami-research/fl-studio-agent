@@ -96,7 +96,7 @@ class ControlBroker:
         if isinstance(endpoint, Path):
             endpoint = BrokerEndpoint("127.0.0.1", 0, "", endpoint)
         self._requested_endpoint, self._endpoint = endpoint or default_endpoint(), None
-        factory = wire_factory if wire_factory is not None else platform_for(sys.platform).control_factory
+        factory = wire_factory if wire_factory is not None else platform_for(sys.platform).control_factory()
         self._wire_factory = factory
         self._wire: Any | None = None
         self._server: socket.socket | None = None

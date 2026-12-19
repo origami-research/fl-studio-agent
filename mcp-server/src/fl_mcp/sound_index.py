@@ -43,7 +43,7 @@ _HOP = 512
 # The first 10 s say what a sound is, as for the embedding.
 _MEASURE_SECONDS = 10
 # The mean voicing probability below which a sound has no pitch (see _pitch).
-_VOICING = 0.15
+MIN_VOICING = 0.15
 
 
 def measure(samples: np.ndarray, sample_rate: int, *, pitch: bool = True) -> dict[str, float | None]:
@@ -86,18 +86,32 @@ def _decay(x: np.ndarray, sample_rate: int) -> float:
     return (end - peak) * hop / sample_rate
 
 
+def pitch_frames(x: np.ndarray, sample_rate: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """pYIN pitch in Hz, sounding frames, voicing probability and seconds per frame."""
+    import librosa
+
+    y = librosa.resample(x, orig_sr=sample_rate, target_sr=22050)
+    f0, _, probability = librosa.pyin(y, fmin=30, fmax=2000, sr=22050, frame_length=_FRAME, hop_length=_HOP)
+    rms = librosa.feature.rms(y=y, frame_length=_FRAME, hop_length=_HOP)[0][: len(f0)]
+    sounding = rms > rms.max() * 0.1 if len(rms) and rms.max() > 0 else np.zeros(len(f0), bool)
+    return f0, sounding, probability, _HOP / 22050
+
+
 def _pitch(x: np.ndarray, sample_rate: int) -> float | None:
     """The median pitch of the sound's voiced frames when most of its sounding frames are
     voiced and YIN is confident on them (probabilistic YIN), as a MIDI note to a tenth;
     None for an unpitched sound. Noise reads as "voiced" on half its frames, but with a
     mean voicing probability near 0.01; a 40 Hz sub-bass decaying over 0.5 s reads 0.29."""
+    return steady_pitch(pitch_frames(x[: 3 * sample_rate], sample_rate))
+
+
+def steady_pitch(frames: tuple[np.ndarray, np.ndarray, np.ndarray, float]) -> float | None:
+    """Estimate a root MIDI note from a measured one-shot."""
     import librosa
 
-    y = librosa.resample(x[: 3 * sample_rate], orig_sr=sample_rate, target_sr=22050)
-    f0, voiced, probability = librosa.pyin(y, fmin=30, fmax=2000, sr=22050, frame_length=2048)
-    rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=512)[0][: len(voiced)]
-    sounding = rms > rms.max() * 0.1 if len(rms) and rms.max() > 0 else np.zeros(len(voiced), bool)
-    if sounding.sum() < 3 or voiced[sounding].mean() < 0.5 or np.nanmean(probability[sounding]) < _VOICING:
+    f0, sounding, probability, _ = frames
+    voiced = np.isfinite(f0)
+    if sounding.sum() < 3 or voiced[sounding].mean() < 0.5 or np.nanmean(probability[sounding]) < MIN_VOICING:
         return None
     return round(float(librosa.hz_to_midi(np.nanmedian(f0[sounding & voiced]))), 1)
 

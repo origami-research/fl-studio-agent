@@ -691,6 +691,12 @@ class FLSession:
             raise errors.invalid_argument("fl.separate", str(exc)) from None
         return paths
 
+    def sample_references(self) -> dict[int, str]:
+        """Saved channel references as logical library names or unresolved basenames."""
+        from fl_mcp.sample_files import project_refs
+
+        return project_refs(self._scene_project(), self._library())
+
     def sound_file(self, sound: str) -> Path:
         """The file of a library sample or preset (a path from fl.sounds), for the run kernel
         to read: FL's stock folder and the CC0 packs are readable to it and nothing else of

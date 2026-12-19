@@ -266,12 +266,12 @@ def test_tool_descriptions_and_schemas_speak_plainly():
 def _sdk_docs() -> list[tuple[str, str]]:
     """Every docstring help() shows a model for the SDK and what it returns."""
     docs: list[tuple[str, str]] = []
-    for cls in (sdk.FL, sdk.Track):
+    for cls in (sdk.FL, sdk.Track, sdk.Sample):
         docs.append((cls.__name__, cls.__doc__ or ""))
         for name, member in vars(cls).items():
             if not name.startswith("_"):
                 docs.append((f"{cls.__name__}.{name}", inspect.getdoc(member) or ""))
-    returned = [Note, Target, schemas.WriteResult, schemas.Channel, schemas.ChannelLevels, schemas.CheckResult,
+    returned = [Note, Target, sdk.SamplePreview, sdk.SampleBank, sdk.SoundEffect, schemas.WriteResult, schemas.Channel, schemas.ChannelLevels, schemas.CheckResult,
                 schemas.ChannelCheck, schemas.AudioReport, schemas.AudioComparison,
                 schemas.PluginParam, schemas.AutomationPoint,
                 schemas.ChannelRoute, schemas.MixerSend, schemas.ChannelPreset, schemas.Sound,

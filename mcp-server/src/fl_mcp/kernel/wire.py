@@ -54,6 +54,7 @@ SessionMethod = Literal[
     "render_stems",
     "render_wav",
     "route_channel",
+    "sample_references",
     "save_project",
     "scene_notes",
     "scene_summary",

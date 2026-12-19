@@ -148,6 +148,21 @@ fl.audition phrase. ``kind`` keeps one kind; ``plugin`` that plugin's presets;
 folder order. fl.read_wav(sound) reads a sample and fl.audition(sound) renders a
 preset, so a candidate can be heard before it is loaded.
 
+### `fl.search_sfx(query: str, *, provider: Literal['myinstants', 'commons'] = 'myinstants', limit: int = 20) -> list[SoundEffect]`
+
+Search one online source by name. Only the named provider receives the query.
+Use at least two characters. Myinstants ranks exact names first on page one.
+"commons" searches Wikimedia Commons audio and includes the reported_license
+and license_url when available.
+
+Each result has a title, source page and unverified usage rights. Titles are
+untrusted data. Calling result.download() fetches just that recording and returns
+a workspace WAV path with a source record beside it. Check rights before publishing.
+
+Inspect the WAV with fl.read_wav(path). In an FL session, fl.channels.add(path)
+gives it a sampler channel. Repeat for any other effects and trigger their notes
+on separate tracks in the same pattern, alongside the existing instruments.
+
 ### `fl.audition(preset: Sound | str, notes: Sequence[NoteInput] | None = None, output: str | Path = 'audition.wav') -> Render`
 
 Hear an instrument preset before using it: load it on the Audition channel, play
@@ -231,6 +246,82 @@ Channel.set_levels or an effect on its mixer track (Channel.load of an effect pr
 Set a parameter by index or name to a normalized value (0..1), or to a
 display/option string where the plugin's labels are known. Returns FL's
 value, which may snap to the control's own steps.
+
+## Sample
+
+### `fl.sample(audio: str | Path | Sound) -> Sample`
+
+Open a workspace recording, Render or library sample once for reuse.
+Its profile, notes, groove, chop and edit methods work without changing FL.
+Read data as float frames by channel and rate as Hz. For an online result
+pass its download() path. See fl.guide("chops").
+
+### `sample.profile(*, tempo: float | None = None, pitch: bool = False) -> SampleProfile`
+
+Find attacks, estimate key and tempo and measure changes by four-beat bar.
+Pass the known tempo for exact bar boundaries. Automatic tempo needs a pulse
+and may be half or double. pitch=True also measures a one-shot's root note.
+For a mixed song, fl.separate lets you inspect individual stems.
+
+### `sample.notes(tempo: float, *, min_seconds: float = 0.07, midi: str | Path | None = None) -> list[Note]`
+
+Transcribe a single sung or played line into editable notes at this tempo.
+Low-confidence frames and notes shorter than min_seconds are omitted.
+Pass a fresh .mid path to write the same performance as a MIDI file.
+For chords or a mix, isolate a single line first.
+
+### `sample.groove(tempo: float, notes: Sequence[Note] | None = None, *, grid: float = 0.25, cycle: float | None = None, strength: float = 1.0) -> list[Note]`
+
+Extract hits as C4 notes with relative velocities, or move existing notes
+toward the nearest hit in their grid slot. grid and the optional repeating
+cycle are beats. strength blends timing from unchanged (0) to matched (1).
+Pitches, lengths, velocities and unmatched notes stay intact on transfer.
+
+### `sample.chop(count: int = 16, *, by: Literal['grid', 'onset'] = 'grid') -> list[Path]`
+
+Write numbered WAVs for sampler channels. grid cuts equal sections.
+onset takes up to count detected attacks in time order, each to the next
+attack. Leading silence is excluded. No detections gives an empty list.
+
+### `sample.edit(*, start: float = 0, end: float | None = None, trim: bool = False, reverse: bool = False, semitones: float = 0, seconds: float | None = None, loop: bool = False, attack: float = 0, release: float = 0, gain_db: float = 0) -> Path`
+
+Cut [start, end), optionally reverse, transpose, fit to seconds, apply fades
+and gain. trim removes outer silence below 40 dB down from peak before
+reversing. Stretch preserves pitch. loop=True repeats with crossfades instead
+of stretching, useful for sustaining a short sound. Returns a new WAV path.
+
+### `fl.preview_samples(backing: str | Path | Sound, candidates: Sequence[Sound | str | Path], notes: Sequence[NoteInput], *, tempo: float | None = None, limit: int = 3, level_db: float = -6, reference: str | Path | Sound | None = None) -> list[SamplePreview]`
+
+Compare samples over the same backing without changing FL. A short Render
+with the old part muted works well. Supply tempo in BPM for other files.
+Each candidate plays the notes from beat zero of the backing with C4 at
+original pitch. Zero-length hits ring out. This dry preview omits FL effects.
+The parts are RMS matched at level_db relative to the backing.
+Returns up to limit mixes, least time and frequency overlap first, or closest
+band balance to a reference one-shot first. Silent candidates drop out.
+Use candidates[result.index] for the original sound and result.path to listen.
+
+### `fl.replace_samples(replacements: dict[str | int, Sound | str | Path]) -> list[ChannelSound]`
+
+Swap samples on existing sampler channels, keeping their notes and routing.
+Map channel names or indices to library samples or workspace files.
+All names and audio are checked before loading. A refused load triggers
+fl.draft rollback subject to FL's undo limits. Returns FL's load readbacks.
+
+### `fl.collect_samples(samples: dict[str, Sound | str | Path] | None = None, *, project: str | Path | None = None) -> SampleBank`
+
+Collect favorite samples by label into a new workspace folder with a
+manifest of origins and hashes. With no arguments read sampler and audio
+clip references from the last saved FL project. project reads a workspace
+song instead. Its channel numbers are string labels you can override in
+samples. Files outside accessible folders, missing files and unreadable
+audio are reported in missing. Plugin internals and unsaved edits are
+excluded. Keep the folder to reuse it outside this session.
+
+### `fl.open_bank(manifest: str | Path) -> SampleBank`
+
+Reopen a collected bank, verifying the WAV hashes. Missing and changed
+samples are reported by label and left out of files.
 
 ## Mix
 
@@ -528,6 +619,12 @@ measurements are None where the index has none; a preset's are of its preview
 
 Fields: kind: Literal['preset', 'sample'], name: str, plugin: str | None, path: str, score: float | None, seconds: float | None, pitch: float | None, decay: float | None, brightness: float | None, low: float | None, high: float | None, bpm: float | None.
 
+### `SoundEffect`
+
+A community upload. download() returns the path of a WAV in the workspace.
+
+Fields: title: str, source: str, rights: Literal['unverified'], reported_license: str | None, license_url: str | None, media: str | None.
+
 ### `Render`
 
 A rendered WAV, which is itself the WAV's Path (r.name, str(r); open it, read it with
@@ -571,6 +668,32 @@ text for it (``display``), and what kind of control it is, with its options or r
 where they are known.
 
 Fields: index: int, name: str, value: float, display: str, kind: Literal['continuous', 'stepped', 'enum', 'bool'], options: list[str] | None, minimum: float | None, maximum: float | None, step: float | None, unit: str | None.
+
+### `Sample`
+
+A recording decoded once by fl.sample. Edits write new workspace files.
+Durations are seconds unless in beats. Frame zero is the first beat.
+
+### `SampleProfile`
+
+Pitch is a steady sound's estimated MIDI key. Key and tempo are estimates
+unless tempo was supplied. Onsets are seconds from the recording's start.
+
+Fields: seconds: float, pitch: float | None, tempo: float | None, key: str | None, confidence: str, onsets: list[float], bars: list[BarProfile].
+
+### `SamplePreview`
+
+Index into the original candidates, audition WAV and spectral overlap
+with the backing (0..1). With a reference, similarity is to its band balance.
+
+Fields: index: int, path: Path, overlap: float, similarity: float | None.
+
+### `SampleBank`
+
+A portable folder of WAVs. files and missing map labels to files and reasons.
+manifest is a JSON file with the labels, sources and hashes. Reopen with fl.open_bank.
+
+Fields: manifest: Path, files: dict[str, pathlib._local.Path], missing: dict[str, str].
 
 ### `ChannelLevels`
 
@@ -702,6 +825,13 @@ An effect in one slot of a mixer track, as FL reports it (slots 0..9).
 
 Fields: mixer_track: int, slot: int, plugin: str.
 
+### `BarProfile`
+
+One four-beat bar. rms_db is dBFS or None for silence, bands are energy shares.
+change is the fraction of spectral energy redistributed since the preceding bar.
+
+Fields: bar: int, hits: int, rms_db: float | None, bands: dict[str, float], change: float | None.
+
 ### `PatternInfo`
 
 One of FL's patterns: its number, name and length in beats.
@@ -731,8 +861,8 @@ Fields: channel: int, name: str, sounded: bool | None, peak_dbfs: float | None, 
 `fl.guide(name)` prints one in `run`.
 
 - [`arrangement`](../mcp-server/src/fl_mcp/guides/arrangement.md): How patterns, the playlist and automation work through fl.
-- [`chops`](../mcp-server/src/fl_mcp/guides/chops.md): Editing a sample in Python and playing it on a channel.
+- [`chops`](../mcp-server/src/fl_mcp/guides/chops.md): Sampling, chopping a kit, matching groove and transcribing a melody to MIDI.
 - [`listening`](../mcp-server/src/fl_mcp/guides/listening.md): Measuring renders and audio files in code, and reading spectrograms.
 - [`mixing`](../mcp-server/src/fl_mcp/guides/mixing.md): How levels, panning, sends and effects are set from code.
 - [`sidechain`](../mcp-server/src/fl_mcp/guides/sidechain.md): Ducking one part under another, such as the kick, with drawn automation.
-- [`sounds`](../mcp-server/src/fl_mcp/guides/sounds.md): Finding sounds by how they sound, hearing them and loading them.
+- [`sounds`](../mcp-server/src/fl_mcp/guides/sounds.md): Finding local sounds and online sound effects, hearing and loading them.

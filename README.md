@@ -7,6 +7,8 @@
 `fl-studio-agent` lets an AI agent produce music live in your own FL Studio — an MCP server, a Python SDK, and a native Bridge plugin:
 
 - **Find sounds by ear or name (`fl.sounds`, `fl.audition`):** Search ~10,500 FL Studio stock presets, samples, demo stems, CC0 instruments, and your own sample folders (`fl-mcp-samples add <folder>`) by how they sound or by name, with pitch, BPM, decay, and brightness measurements, and audition presets before loading.
+- **Sample a recording** with `fl.sample`. Chop a kit, fit a loop, transfer timing, or turn a single melody into piano-roll notes and MIDI. Compare candidates over a shared backing with `fl.preview_samples` before swapping any sounds.
+- **Find online effects** with `fl.search_sfx`. A search sends the name to Myinstants or Wikimedia Commons. Only selected recordings download. Sample banks keep source information for review. Check usage rights before sharing.
 - **Compose & arrange (`fl.pattern`, `fl.playlist.place`):** Write piano-roll notes and patterns, arrange pattern clips across the song, and drop audio clips or tempo-stretched loops straight onto the playlist.
 - **Build & mix (`fl.channels.add`, `fl.mixer`, `fl.pattern(...).automate`):** Add instrument and sampler channels, load presets and samples, route mixer tracks, set levels, panning, sends, and effect parameters, and record parameter automation.
 - **Split stems, listen & iterate (`fl.separate`, `fl.render`, `fl.undo`, `fl.draft`):** Split any audio into 4 stems — vocals, drums, bass, other — check live mixer meters (`fl.meters`), render mixes or individual stems to analyze in Python, and undo or test ideas safely inside a draft block.

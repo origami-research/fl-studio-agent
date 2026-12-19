@@ -19,7 +19,7 @@ from typing import Any, get_args
 
 from pydantic import BaseModel
 
-from fl_mcp import contract, guides, schemas, sdk, theory
+from fl_mcp import contract, guides, sampling, schemas, sdk, theory
 from fl_mcp.contract import FLLicense
 from fl_mcp.kernel.cell import new_namespace
 from fl_mcp.kernel.display import MAX_IMAGES
@@ -38,8 +38,12 @@ AREAS: dict[str, tuple[str, ...]] = {
         "theory.chord", "theory.scale", "theory.drums", "theory.transpose", "theory.quantize",
     ),
     "Sound": (
-        "fl.sounds", "fl.audition", "fl.separate", "fl.channel", "Channels.add", "Channel.load",
+        "fl.sounds", "fl.search_sfx", "fl.audition", "fl.separate", "fl.channel", "Channels.add", "Channel.load",
         "Channel.presets", "Channel.set_preset", "Channel.params", "Channel.set_param",
+    ),
+    "Sample": (
+        "fl.sample", "Sample.profile", "Sample.notes", "Sample.groove", "Sample.chop", "Sample.edit",
+        "fl.preview_samples", "fl.replace_samples", "fl.collect_samples", "fl.open_bank",
     ),
     "Mix": (
         "Channel.set_levels", "Channel.route", "MixerTrack.set_levels", "MixerTrack.send", "MixerTrack.effect",
@@ -58,6 +62,7 @@ LICENSED_ONLY = frozenset({"fl.save"})
 # What each prefix in AREAS names, and how the model writes it in a cell.
 _OWNERS: dict[str, tuple[Any, str]] = {
     "fl": (sdk.FL, "fl"),
+    "Sample": (sdk.Sample, "sample"),
     "Track": (sdk.Track, "track"),
     "Pattern": (sdk.Pattern, "pattern"),
     "Channel": (sdk.Channel, "channel"),
@@ -167,9 +172,10 @@ Good to know:
 - You hear by measuring: fl.meters() takes seconds, a render plays in real time."""
 
 NO_SESSION = (
-    "This kernel has no FL Studio session: fl.guide(), and fl.read_wav(), fl.analyze() and "
-    "fl.compare() of audio in your workspace, work, and every other fl call is refused, so "
-    "actions stays empty and the guides' examples do not run here."
+    "This kernel has no FL Studio session. You can use fl.guide(), fl.search_sfx() "
+    "for online effects, and fl.read_wav(), fl.sample(), fl.preview_samples(), "
+    "fl.collect_samples(samples), fl.open_bank(), fl.analyze() and fl.compare() "
+    "on workspace files. Live calls and library access are unavailable. The actions list stays empty."
 )
 
 GUIDES = (
@@ -239,8 +245,8 @@ def _shapes() -> list[type]:
     pending = [signature(entry) for entries in AREAS.values() for entry in entries]
     while pending:
         for name in re.findall(r"\b[A-Z]\w+", pending.pop(0)):
-            shape = next((getattr(m, name) for m in (sdk, schemas, contract) if hasattr(m, name)), None)
-            ours = isinstance(shape, type) and (issubclass(shape, BaseModel) or shape.__module__ == sdk.__name__)
+            shape = next((getattr(m, name) for m in (sdk, schemas, contract, sampling) if hasattr(m, name)), None)
+            ours = isinstance(shape, type) and (issubclass(shape, BaseModel) or shape.__module__ in (sdk.__name__, sampling.__name__))
             if ours and shape not in (Note, sdk.FL, *found):
                 found.append(shape)
                 if issubclass(shape, BaseModel):

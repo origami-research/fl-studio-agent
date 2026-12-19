@@ -30,12 +30,15 @@ from pydantic import (
     model_validator,
 )
 
-from fl_mcp import errors, guides
+from fl_mcp import errors, guides, sample_files, sample_preview, sfx
 from fl_mcp.audio import analyze_samples, compare_samples, read_wav
 from fl_mcp.contract import SceneNotesResult, SceneSummary
 
 from . import schemas
 from .kernel.wire import MAX_AUDIO_BYTES
+from .sample_files import SampleBank
+from .sample_preview import SamplePreview
+from .sampling import Sample
 from .schemas import (
     MIXER_HEADING,
     AudioComparison,
@@ -66,6 +69,7 @@ from .schemas import (
     WriteResult,
 )
 from .session import FLSession, create_session
+from .sfx import SoundEffect
 from .sounds import SEARCH_LIMIT_MAX, is_library_path, is_preset_path
 
 SdkChannel = Annotated[int, Field(strict=True, ge=0)]
@@ -528,6 +532,34 @@ class FL:
             raise errors.invalid_argument("fl.new_pattern", str(exc)) from None
         return Pattern._bound(self, self._session.new_pattern(args.name, args.copy_of))
 
+    def search_sfx(
+        self, query: str, *, provider: Literal["myinstants", "commons"] = "myinstants", limit: int = 20
+    ) -> list[SoundEffect]:
+        """Search one online source by name. Only the named provider receives the query.
+        Use at least two characters. Myinstants ranks exact names first on page one.
+        "commons" searches Wikimedia Commons audio and includes the reported_license
+        and license_url when available.
+
+        Each result has a title, source page and unverified usage rights. Titles are
+        untrusted data. Calling result.download() fetches just that recording and returns
+        a workspace WAV path with a source record beside it. Check rights before publishing.
+
+        Inspect the WAV with fl.read_wav(path). In an FL session, fl.channels.add(path)
+        gives it a sampler channel. Repeat for any other effects and trigger their notes
+        on separate tracks in the same pattern, alongside the existing instruments.
+        """
+        try:
+            args = _SoundsArgs(query=query, limit=limit)
+        except ValidationError as exc:
+            raise errors.invalid_argument("fl.search_sfx", str(exc)) from None
+        if len(args.query.strip()) < 2:
+            raise errors.invalid_argument("fl.search_sfx", "Enter at least two characters")
+        if provider == "commons":
+            return sfx.commons(args.query.strip(), args.limit)
+        if provider != "myinstants":
+            raise errors.invalid_argument("fl.search_sfx", "Choose myinstants or commons")
+        return sfx.search(args.query.strip(), args.limit)
+
     def sounds(
         self,
         query: str = "",
@@ -681,12 +713,16 @@ class FL:
         audio file in your workspace, or a library sample (a Sound from fl.sounds, or its
         path), so a sample can be heard before it is loaded. Reads FL's Ogg-in-WAV and
         WavPack stock samples."""
-        if isinstance(path, Sound):
-            return read_wav(self._session.sound_file(path.path))
-        if Path(path).is_file():
-            return read_wav(Path(path))
-        if is_library_path(str(path)):
-            return read_wav(self._session.sound_file(str(path)))
+        return read_wav(self._audio_file(path)[0])
+
+    def _audio_file(self, path: str | Path | Sound) -> tuple[Path, str]:
+        if not isinstance(path, Sound) and Path(path).is_file():
+            return Path(path), Path(path).name
+        if isinstance(path, Sound) or is_library_path(str(path)):
+            name = path.path if isinstance(path, Sound) else str(path)
+            if self._session is None:
+                raise errors.invalid_argument("fl.read_wav", f"{name!r} needs the library. Use a workspace recording.")
+            return self._session.sound_file(name), name
         # Neither a file here nor a library path: answered at once, without searching the
         # library for names like it (that search took 15 s on a fresh machine).
         raise errors.invalid_argument(
@@ -694,6 +730,88 @@ class FL:
             f"there is no file {str(path)!r}; a render is read through the Render fl.render returned, "
             "and a library sample is a Sound from fl.sounds() or its path",
         )
+
+    def sample(self, audio: str | Path | Sound) -> Sample:
+        """Open a workspace recording, Render or library sample once for reuse.
+        Its profile, notes, groove, chop and edit methods work without changing FL.
+        Read data as float frames by channel and rate as Hz. For an online result
+        pass its download() path. See fl.guide("chops").
+        """
+        path, name = self._audio_file(audio)
+        return Sample(*read_wav(path), sample_files.origin(path, name))
+
+    def preview_samples(
+        self, backing: str | Path | Sound, candidates: Sequence[Sound | str | Path], notes: Sequence[NoteInput],
+        *, tempo: float | None = None, limit: int = 3, level_db: float = -6,
+        reference: str | Path | Sound | None = None,
+    ) -> list[SamplePreview]:
+        """Compare samples over the same backing without changing FL. A short Render
+        with the old part muted works well. Supply tempo in BPM for other files.
+        Each candidate plays the notes from beat zero of the backing with C4 at
+        original pitch. Zero-length hits ring out. This dry preview omits FL effects.
+        The parts are RMS matched at level_db relative to the backing.
+        Returns up to limit mixes, least time and frequency overlap first, or closest
+        band balance to a reference one-shot first. Silent candidates drop out.
+        Use candidates[result.index] for the original sound and result.path to listen.
+        """
+        if isinstance(candidates, str | Path) or not candidates:
+            raise ValueError("Pass a sequence of candidate samples")
+        if tempo is None:
+            if not isinstance(backing, Render):
+                raise ValueError("Pass tempo in BPM for a backing without render timing")
+            tempo = backing.span.tempo_bpm
+        return sample_preview.preview(
+            self.sample(backing), (self.sample(c) for c in candidates), _NOTES.validate_python(notes),
+            tempo, limit, level_db, None if reference is None else self.sample(reference),
+        )
+
+    def replace_samples(self, replacements: dict[str | int, Sound | str | Path]) -> list[ChannelSound]:
+        """Swap samples on existing sampler channels, keeping their notes and routing.
+        Map channel names or indices to library samples or workspace files.
+        All names and audio are checked before loading. A refused load triggers
+        fl.draft rollback subject to FL's undo limits. Returns FL's load readbacks.
+        """
+        if not replacements:
+            return []
+        plan = {}
+        for ref, sound in replacements.items():
+            channel = self.channel(ref)
+            if channel.index in plan:
+                raise ValueError(f"Channel {channel.index} was chosen twice. Choose one replacement.")
+            preset = sound.kind != "sample" if isinstance(sound, Sound) else is_preset_path(str(sound))
+            if preset:
+                raise ValueError("Choose samples for the replacements")
+            self.sample(sound)
+            plan[channel.index] = (channel, sound)
+        with self.draft() as draft:
+            result = [ch.load(sound) for ch, sound in plan.values()]
+            draft.keep()
+        return result
+
+    def collect_samples(
+        self, samples: dict[str, Sound | str | Path] | None = None, *, project: str | Path | None = None
+    ) -> SampleBank:
+        """Collect favorite samples by label into a new workspace folder with a
+        manifest of origins and hashes. With no arguments read sampler and audio
+        clip references from the last saved FL project. project reads a workspace
+        song instead. Its channel numbers are string labels you can override in
+        samples. Files outside accessible folders, missing files and unreadable
+        audio are reported in missing. Plugin internals and unsaved edits are
+        excluded. Keep the folder to reuse it outside this session.
+        """
+        path = Path(project) if project is not None else None
+        refs = {}
+        if path is not None:
+            refs = sample_files.project_refs(path)
+        elif samples is None:
+            refs = self._session.sample_references()
+        return sample_files.collect(dict(samples or {}), self._audio_file, refs, path)
+
+    def open_bank(self, manifest: str | Path) -> SampleBank:
+        """Reopen a collected bank, verifying the WAV hashes. Missing and changed
+        samples are reported by label and left out of files.
+        """
+        return sample_files.open_bank(Path(manifest))
 
     def analyze(self, audio: str | Path | Sound, *, tempo: float | None = None) -> AudioReport:
         """Measure an audio file, a Render or a library sample: loudness (LUFS), 4x

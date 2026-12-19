@@ -33,14 +33,17 @@ def _public(owner: object, prefix: str) -> set[str]:
 
 
 def test_with_no_fl_session_run_describes_the_kernel_and_the_guides_only():
-    """--workspace-only refuses every fl call but fl.guide() and reading a file, so listing
+    """--workspace-only refuses live FL calls, so listing
     the SDK there would send the model to calls that fail."""
     alone = server.run_description(fl_license=None)
     assert len(alone) < manual.DESCRIPTION_MAX_CHARS
     assert manual.NO_SESSION in alone and "Installed: numpy" in alone and "display(" in alone
     assert manual.sdk_index(FLLicense.LICENSED) not in alone and "fl.scene()" not in alone and "help(fl." not in alone
     assert "fl.guide(" in alone and all(g.name in alone for g in guides.load())
-    assert set(re.findall(r"\bfl\.(\w+)", alone)) == {"guide", "read_wav", "analyze", "compare"}
+    assert set(re.findall(r"\bfl\.(\w+)", alone)) == {
+        "guide", "read_wav", "analyze", "compare", "search_sfx", "sample", "preview_samples",
+        "collect_samples", "open_bank",
+    }
 
 
 def test_the_workspace_only_text_is_true_of_what_works_without_fl(tmp_path, monkeypatch):
@@ -99,7 +102,7 @@ def test_every_public_sdk_member_is_in_the_index_once():
         if inspect.isfunction(obj) and obj.__module__ == theory.__name__ and not name.startswith("_")
     }
     public = (
-        _public(sdk.FL, "fl") | _public(sdk.Track, "Track") | _public(sdk.Pattern, "Pattern")
+        _public(sdk.FL, "fl") | _public(sdk.Sample, "Sample") | _public(sdk.Track, "Track") | _public(sdk.Pattern, "Pattern")
         | _public(sdk.Channel, "Channel") | _public(sdk.MixerTrack, "MixerTrack")
         | _public(sdk.Effect, "Effect") | _public(sdk.Channels, "Channels") | _public(sdk.Playlist, "Playlist")
         | theory_functions | {"Note"}

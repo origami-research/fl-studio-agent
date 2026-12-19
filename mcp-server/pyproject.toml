@@ -1,6 +1,6 @@
 [project]
 name = "fl-studio-agent"
-version = "0.1.44"
+version = "0.1.45"
 description = "FL Studio MCP server: Claude, Codex, Cursor or VS Code makes music in your own FL Studio."
 readme = "README.md"
 license = "MIT"
@@ -24,7 +24,7 @@ dependencies = [
     "matplotlib>=3.8",
     "soundfile>=0.12",
     # read_wav decodes FL's WavPack stock samples (and FLAC, MP3) with FFmpeg, which PyAV bundles.
-    "av>=14.0",
+    "av>=14.0,!=18.1.0,!=19.0.0,!=19.0.1",
     "librosa>=0.10",
     "pyloudnorm>=0.1",
     "mido>=1.3",

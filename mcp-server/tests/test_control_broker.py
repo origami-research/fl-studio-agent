@@ -1,4 +1,4 @@
-"""The control broker + BrokerControl client, end to end over a real unix
+"""The control broker + BrokerControl client, end to end over a real loopback
 socket with only the MIDI wire faked.
 
 This exercises everything the live path does except the hardware round trip:
@@ -10,9 +10,7 @@ from __future__ import annotations
 
 import json
 import socket
-import tempfile
 import threading
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -55,16 +53,24 @@ class FakeWire:
 
 
 @pytest.fixture
-def broker():
-    # AF_UNIX paths are capped near 104 chars on macOS; pytest tmp_path blows
-    # past that, so the socket lives in a short scratch dir.
+def broker(monkeypatch, tmp_path):
     wire = FakeWire()
-    sock = Path(tempfile.mkdtemp(dir="/tmp")) / "b.sock"
-    b = ControlBroker(sock, wire_factory=lambda: wire)
+    sock = tmp_path / "broker.json"
+    # Exercise the production factory selection, substituting only the platform's MIDI driver.
+    platform = Mock()
+    platform.control_factory.return_value = lambda: wire
+    monkeypatch.setattr("fl_mcp.core.carriers.control_broker.platform_for", lambda _: platform)
+    b = ControlBroker(sock)
     assert b.bind() is True
+    assert b._server is not None
+    b._server.settimeout(0.05)  # Let the listener see shutdown before the next test.
     thread = threading.Thread(target=b.serve_forever, daemon=True)
     thread.start()
-    return sock, wire
+    try:
+        yield sock, wire
+    finally:
+        b._shutdown.set()
+        thread.join(timeout=2)
 
 
 def session_with_pid(tmp_path, pid: int):
