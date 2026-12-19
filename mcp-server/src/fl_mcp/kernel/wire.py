@@ -32,6 +32,7 @@ SessionMethod = Literal[
     "automate",
     "channel_names",
     "check",
+    "check_placement",
     "clear_pattern",
     "effect",
     "effect_params",

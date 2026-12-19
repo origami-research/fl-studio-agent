@@ -440,10 +440,16 @@ def _newest_fl_key(registry: FLRegistry) -> str | None:
 
 
 def fl_settings(section: str, registry: FLRegistry | None = None) -> dict[str, str]:
-    """One section of FL for Windows' settings for this user (empty when FL never ran),
-    e.g. "RMC", where FL keeps the questions it was told not to ask again: ticking "Don't
-    show this in the future" on its record question wrote RMC\\PopupRec=1 at once (live,
-    2026-11-09)."""
+    """Read one section of the newest FL settings, e.g. the dismissed questions in RMC."""
+    if registry is None and sys.platform == "darwin":
+        try:
+            node = _newest_fl_xml(ET.parse(reg_xml_path()).getroot())
+        except (OSError, ET.ParseError):
+            return {}
+        target = _xml_subkey(node, section.split("\\")) if node is not None else None
+        if target is None:
+            return {}
+        return {v.attrib["Name"]: v.text or "" for v in target.findall("Value") if "Name" in v.attrib}
     registry = registry if registry is not None else CurrentUserRegistry()
     root = _newest_fl_key(registry)
     return registry.values(f"{root}\\{section}") if root is not None else {}
@@ -510,11 +516,7 @@ def _xml_subkey(node: ET.Element, parts: tuple[str, ...] | list[str]) -> ET.Elem
     return cur
 
 
-def _reg_xml_state(text: str) -> Literal["ok", "stale", "no_fl", "invalid"]:
-    try:
-        xml_root = ET.fromstring(text)
-    except ET.ParseError:
-        return "invalid"
+def _newest_fl_xml(xml_root: ET.Element) -> ET.Element | None:
     seen: set[tuple[str, ...]] = set()
     versions: list[tuple[int, tuple[str, ...], ET.Element]] = []
 
@@ -528,9 +530,16 @@ def _reg_xml_state(text: str) -> Literal["ok", "stale", "no_fl", "invalid"]:
             walk(child, cur)
 
     walk(xml_root)
-    if not versions:
+    return max(versions, key=lambda item: (item[0], item[1]))[2] if versions else None
+
+
+def _reg_xml_state(text: str) -> Literal["ok", "stale", "no_fl", "invalid"]:
+    try:
+        fl_node = _newest_fl_xml(ET.fromstring(text))
+    except ET.ParseError:
+        return "invalid"
+    if fl_node is None:
         return "no_fl"
-    _, _, fl_node = max(versions, key=lambda item: (item[0], item[1]))
     for section in ("MIDI input", "MIDI output"):
         sec = _xml_subkey(fl_node, ("Devices", section))
         if sec is not None and any(_DUP_PORT_RE.fullmatch(k.get("Name", "")) for k in sec.findall("Key")):

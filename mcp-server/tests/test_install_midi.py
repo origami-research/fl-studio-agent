@@ -507,3 +507,19 @@ def test_fl_settings_reads_a_section_of_the_newest_fl_key():
 
     assert install.fl_settings("RMC", reg) == {"PopupRec": "1"}
     assert install.fl_settings("RMC", _FakeRegistry()) == {}
+
+
+def test_macos_reads_only_the_current_record_prompt_setting_without_changing_it(reg, monkeypatch):
+    monkeypatch.setattr(install.sys, "platform", "darwin")
+    assert install.fl_settings("RMC") == {}
+    reg.write_text("<XMLReg>")
+    assert install.fl_settings("RMC") == {}
+    saved = '<Key Name="RMC"><Value Name="PopupRec" Type="2">1</Value></Key>'
+    version = '<Key Name="FL Studio 26">'
+    template = FRESH.replace(version, '<Key Name="FL Studio 21">' + saved + '</Key>' + version)
+    reg.write_text(template)
+    assert install.fl_settings("RMC") == {}
+    current = template.replace(version, version + saved)
+    reg.write_text(current)
+    assert install.fl_settings("RMC") == {"PopupRec": "1"}
+    assert reg.read_text() == current

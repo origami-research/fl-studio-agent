@@ -439,6 +439,9 @@ class StudioFake(FakeSession):
         self._patterns[self._patterns.index(found)] = renamed
         return renamed
 
+    def check_placement(self):
+        pass
+
     def place(self, pattern, bars):
         from fl_mcp import errors
         from fl_mcp.schemas import PlacedClip, PlaylistClip

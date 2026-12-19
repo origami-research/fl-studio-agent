@@ -1,6 +1,6 @@
 ---
 name: listening
-description: Measuring renders and audio files in code, and reading spectrograms.
+description: Reference matching, level-matched previews, low-end overlap and spectrograms.
 ---
 
 Rendering to a WAV lets code measure levels, balance, stereo phase and bar-by-bar energy directly, or compute anything else from the samples.
@@ -12,6 +12,17 @@ Rendering to a WAV lets code measure levels, balance, stereo phase and bar-by-ba
 - Energy shares across six spectral bands from sub to high, and per-bar loudness for each four-beat bar when the tempo is known (taken automatically from a render).
 
 `fl.compare` measures the difference from one audio source to another (loudness in LU, true peak in dB, and per-band energy change in dB) plus `low_overlap`, how much two parts overlap in time between 20 and 150 Hz.
+For aligned stems, `low_overlap_at` locates the strongest joint low end, which can be intentional.
+Both that and a report's `peak_at` are seconds into the recording, so an event at time t falls at beat t × tempo / 60 from the render's start.
+
+`fl.level_match` makes copies for comparing takes without the louder one getting an advantage.
+A pair of renders from before and inside `fl.draft()` can be compared after the draft has been undone.
+For example, a temporary fader move can be auditioned this way, then applied again if chosen.
+The draft has the same limits as `fl.undo`, so adding channels or effects inside it can prevent rollback.
+For songs with different arrangements, comparable passages or corresponding stems from `fl.separate` give a more specific comparison than two whole songs.
+`fl.match_reference` compares the share of energy in each band, so turning the whole reference up leaves the EQ unchanged.
+The result's `after_db` measures the remaining differences, including movement in neighboring bands.
+The preview is a new file, so the original project and the source parts remain editable.
 
 A render plays in real time, so a few bars or one channel alone (`solo=`) costs less than the whole song; `fl.meters` takes seconds and says which channels sound.
 To check what one part adds or how an edit changed the mix, render the same bars before and after (or with `mute=` or `stems=`) and pass both to `fl.compare`.
@@ -35,6 +46,16 @@ print(report)
 # two stems over the same bars, compared for balance and low-end time overlap
 kick, bass = fl.render("stems.wav", bars=2, stems=["Kick", "Bass"])
 print(fl.compare(kick, bass))
+dip = fl.duck(bass, kick, depth_db=4, attack_ms=5, release_ms=120)
+print(dip.before, dip.after, fl.compare(kick, dip.stem))
+
+# An earlier mix as the reference for one band of a temporary fader edit
+with fl.draft():
+    part = fl.channel("Bass")
+    part.set_levels(volume=part.volume * 0.8)
+    edit = fl.render("edit.wav", bars=4)
+preview = fl.match_reference(edit, wav, max_db=3, bands=["bass"])
+print(preview.before, preview.after, preview.reference, preview.after_db)
 
 # raw samples for a spectrogram with bar lines
 x, sr = fl.read_wav(wav)

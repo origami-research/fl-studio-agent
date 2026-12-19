@@ -115,7 +115,7 @@ def _line(points: list[list[float]], tick: float) -> float:
 
 @pytest.fixture
 def song(monkeypatch):
-    monkeypatch.setattr(arrangement_mod, "_require_record_question_off", lambda session: None)
+    monkeypatch.setattr(arrangement_mod, "require_record_question_off", lambda: None)
     fake = FakeSong()
     control = FakeControl(hello=HELLO, handlers=fake.handlers())
     session, _ = make_session(control=control)
@@ -248,11 +248,12 @@ def test_a_job_whose_status_fl_stops_answering_is_cancelled(song):
     assert [op for op, _ in control.calls].count("ctl.cancel") == 1
 
 
-def test_placing_refuses_while_fl_would_ask_what_to_record(monkeypatch):
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_placing_refuses_while_fl_would_ask_what_to_record(monkeypatch, platform):
     # The question is modal: a recording started under it waits for a person.
     import fl_mcp.fl.install as install  # before the platform is faked: it imports winreg on win32
 
-    monkeypatch.setattr(arrangement_mod.sys, "platform", "win32")
+    monkeypatch.setattr(arrangement_mod.sys, "platform", platform)
     monkeypatch.setattr(install, "fl_settings", lambda section: {})
     fake = FakeSong()
     fake.names[2], fake.lengths[2] = "Chorus", 32

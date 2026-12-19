@@ -345,11 +345,17 @@ def analyze_samples(
             bars=bars,
         )
 
-    oversampled = scipy.signal.resample_poly(x, 4, 1, axis=0)
-    over_abs = np.abs(oversampled)
+    over_abs = scipy.signal.resample_poly(x, 4, 1, axis=0)
+    np.abs(over_abs, out=over_abs)
     over_clipped = int(np.count_nonzero(np.any(over_abs >= 1.0, axis=1)))
     clipped_samples = max(raw_clipped, over_clipped)
-    true_peak = max(raw_peak, float(np.max(over_abs)))
+    peak_index = int(over_abs.argmax())
+    true_peak = float(over_abs.flat[peak_index])
+    peak_at = (peak_index // channels) / (4 * sample_rate)
+    if raw_peak > true_peak:
+        true_peak = raw_peak
+        peak_at = (int(abs_x.argmax()) // channels) / sample_rate
+    del over_abs, abs_x
     true_peak_dbtp = 20.0 * math.log10(true_peak)
     crest_db = true_peak_dbtp - 20.0 * math.log10(rms)
 
@@ -375,6 +381,7 @@ def analyze_samples(
         silent=False,
         integrated_lufs=lufs,
         true_peak_dbtp=true_peak_dbtp,
+        peak_at=peak_at,
         clipped_samples=clipped_samples,
         crest_db=crest_db,
         stereo_correlation=stereo_corr,
@@ -419,11 +426,13 @@ def compare_samples(
         name: 10.0 * math.log10(max(powers_b[name], _BAND_FLOOR) / max(powers_a[name], _BAND_FLOOR))
         for name, _, _ in AUDIO_BANDS
     }
+    overlap, overlap_at = _low_overlap(xa, a_rate, xb, b_rate)
     return AudioComparison(
         lufs_delta=lufs_delta,
         true_peak_delta=true_peak_delta,
         band_deltas_db=band_deltas_db,
-        low_overlap=_low_overlap(xa, a_rate, xb, b_rate),
+        low_overlap=overlap,
+        low_overlap_at=overlap_at,
     )
 
 
@@ -530,29 +539,30 @@ def _low_overlap(
     a_rate: int,
     xb: np.ndarray,
     b_rate: int,
-) -> float | None:
-    """Cosine similarity (0..1) of 20..150 Hz 20 ms RMS envelopes over the shared duration."""
+) -> tuple[float | None, float | None]:
+    """Cosine similarity and start of the window contributing most to the dot product."""
     import scipy.signal
 
     shared = min(len(xa) / a_rate, len(xb) / b_rate)
-    n_windows = int(shared // _ENVELOPE_SECONDS)
+    n_windows = int(shared / _ENVELOPE_SECONDS)
     if n_windows < 1 or a_rate <= 300 or b_rate <= 300:
-        return None
+        return None, None
     envelopes: list[np.ndarray] = []
     for arr, rate in ((xa, a_rate), (xb, b_rate)):
         end = min(len(arr), round(n_windows * _ENVELOPE_SECONDS * rate))
         if end < n_windows:
-            return None
+            return None, None
         sos = scipy.signal.butter(4, [20.0, 150.0], btype="bandpass", fs=rate, output="sos")
         low = scipy.signal.sosfilt(sos, arr[:end], axis=0)
         ms = np.mean(low**2, axis=1)
         low_rms = math.sqrt(float(np.mean(ms)))
         if low_rms <= 0.0 or 20.0 * math.log10(low_rms) <= SILENCE_LUFS:
-            return 0.0
+            return 0.0, None
         edges = np.round(np.linspace(0, len(ms), n_windows + 1)).astype(int)
         envelopes.append(np.sqrt(np.add.reduceat(ms, edges[:-1]) / np.maximum(np.diff(edges), 1)))
     env_a, env_b = envelopes
     denom = float(np.linalg.norm(env_a) * np.linalg.norm(env_b))
-    if denom <= 0.0:
-        return 0.0
-    return float(np.clip(float(np.dot(env_a, env_b)) / denom, 0.0, 1.0))
+    product = env_a * env_b
+    if denom <= 0.0 or not product.any():
+        return 0.0, None
+    return min(1.0, float(product.sum() / denom)), int(product.argmax()) * _ENVELOPE_SECONDS

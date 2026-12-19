@@ -235,7 +235,8 @@ class AudioReport(BaseModel):
     peak amplitude below 1e-4; level, correlation and spectrum fields are None (``{}`` for
     ``bands``) when silent, and ``integrated_lufs`` is also None when the audio is shorter
     than 0.4 s (one ITU-R BS.1770 gating block). ``true_peak_dbtp`` is the 4x-oversampled
-    peak in dBTP, ``clipped_samples`` counts raw or 4x-oversampled frames at or above 1.0,
+    peak in dBTP, ``peak_at`` its time in seconds from the start of this recording,
+    ``clipped_samples`` counts raw or 4x-oversampled frames at or above 1.0,
     and ``crest_db`` is ``true_peak_dbtp`` minus RMS in dBFS. ``stereo_correlation`` and
     ``low_mono_correlation`` (below 120 Hz) are -1..1 on stereo audio and None on mono.
     ``bands`` holds energy shares summing to 1.0 across ``sub`` (0..60 Hz), ``bass``
@@ -251,6 +252,7 @@ class AudioReport(BaseModel):
     silent: bool
     integrated_lufs: float | None = None
     true_peak_dbtp: float | None = None
+    peak_at: float | None = None
     clipped_samples: int = Field(default=0, ge=0)
     crest_db: float | None = None
     stereo_correlation: float | None = None
@@ -270,7 +272,8 @@ class AudioReport(BaseModel):
             if self.integrated_lufs is not None:
                 head.append(f"{self.integrated_lufs:.1f} LUFS")
             if self.true_peak_dbtp is not None:
-                head.append(f"peak {self.true_peak_dbtp:.1f} dBTP")
+                where = "" if self.peak_at is None else f" at {self.peak_at:.3f}s"
+                head.append(f"peak {self.true_peak_dbtp:.1f} dBTP{where}")
             if self.clipped_samples:
                 head.append(f"{self.clipped_samples} clipped")
             if self.crest_db is not None:
@@ -302,12 +305,15 @@ class AudioComparison(BaseModel):
     across ``sub``, ``bass``, ``low_mid``, ``mid``, ``high_mid`` and ``high``.
     ``low_overlap`` is 0..1: the cosine similarity of 20..150 Hz 20 ms RMS envelopes over
     the shared duration, measuring how much the two overlap in time in the low end.
+    ``low_overlap_at`` starts the 20 ms window with the strongest joint low end, in
+    seconds from the start of both files. None when no overlap was measured.
     """
 
     lufs_delta: float | None = None
     true_peak_delta: float | None = None
     band_deltas_db: dict[str, float] = Field(default_factory=dict)
     low_overlap: float | None = None
+    low_overlap_at: float | None = None
 
     def __str__(self) -> str:
         head = []
@@ -316,7 +322,8 @@ class AudioComparison(BaseModel):
         if self.true_peak_delta is not None:
             head.append(f"peak {self.true_peak_delta:+.1f} dB")
         if self.low_overlap is not None:
-            head.append(f"low overlap {self.low_overlap:.2f}")
+            where = "" if self.low_overlap_at is None else f" strongest at {self.low_overlap_at:.3f}s"
+            head.append(f"low overlap {self.low_overlap:.2f}{where}")
         sections = [", ".join(head) if head else "silent input"]
         if self.band_deltas_db:
             sections.append("bands " + ", ".join(f"{name} {delta:+.1f} dB" for name, delta in self.band_deltas_db.items()))

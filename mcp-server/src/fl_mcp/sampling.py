@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from . import sample_files, scene, sound_index
 from .audio import _band_powers
 from .kernel.wire import MAX_AUDIO_BYTES
+from .midi_export import save_midi
 from .schemas import Note
 
 
@@ -205,7 +206,7 @@ class Sample:
             velocity = np.max(np.abs(self._mono[round(start * self.rate):round(end * self.rate)])) / peak
             notes.append(Note(int(keys[a]), start * beat, (end - start) * beat, float(velocity)))
         if midi is not None:
-            _save_midi(Path(midi), notes, tempo)
+            save_midi(Path(midi), tempo, [("", notes)])
         return notes
 
     def groove(
@@ -332,22 +333,3 @@ def _repeat(x: np.ndarray, frames: int, rate: int) -> np.ndarray:
     out = np.resize(period, (frames, x.shape[1]))
     out[:overlap] = x[:overlap]
     return out
-
-
-def _save_midi(path: Path, notes: list[Note], tempo: float) -> None:
-    import mido
-
-    if path.suffix.lower() != ".mid":
-        raise ValueError("Choose a new .mid file for the transcription")
-    song = mido.MidiFile(type=0)
-    track = song.add_track()
-    track.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(tempo)))
-    previous = 0
-    for note in notes:
-        start, end = (round(t * song.ticks_per_beat) for t in (note.start, note.start + note.length))
-        start = max(start, previous)
-        track.append(mido.Message("note_on", note=note.key, velocity=max(1, round(note.velocity * 127)), time=start - previous))
-        track.append(mido.Message("note_off", note=note.key, time=max(1, end - start)))
-        previous = max(start + 1, end)
-    with path.open("xb") as fh:
-        song.save(file=fh)

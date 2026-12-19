@@ -422,6 +422,45 @@ every bar in one call and place a file once per bar. fl cannot move or remove a
 clip. Returns each clip with its start and length in beats; track is None, FL does
 not report an audio clip's track.
 
+### `fl.arrange(patterns: int | str | Pattern | Sequence[int | str | Pattern], sections: Sequence[dict]) -> Arrangement`
+
+Plan sections from existing piano rolls without writing to FL. Supply a
+pattern or a list as for fl.pattern. They start together and repeat at their
+own lengths in four-beat bars. This uses notes only, without playlist offsets,
+audio clips or automation.
+
+Each section is a dict with name and bars. Optional keys:
+channels (names or indices, default all), source_bar (1 by default, or
+"busy" or "sparse" for the most or fewest note starts in a nonempty
+passage), velocity (start and end multipliers), gap_beats (rest at the
+end), fill (a dict with channel, beats and hits to repeat a note on
+that channel just before the rest). Held notes restart at a cut.
+
+Print the plan, inspect plan.sections, export it with plan.midi(output)
+or call plan.place(bar) to append it.
+See fl.guide("arrangement").
+
+### `plan.sections: tuple[Section, ...]`
+
+Copies of the planned sections, including their notes by channel.
+
+### `plan.midi(output: str | Path) -> Path`
+
+Write a new .mid file with section markers and one named track per
+channel at the original tempo. Returns its path. Works without recording or
+changing FL. The file carries notes and velocities. Sounds, mixer settings,
+per-note pan and color stay in FL.
+
+### `plan.place(bar: int) -> list[PlacedClip]`
+
+Append the plan at a bar after all known clips. Creates and places one
+editable pattern per section, using the original channels. Returns the clips
+as Pattern.place does. A track of None means FL did not confirm that clip.
+
+Use a project copy. FL can save during note writes, earlier writes remain
+if a later one fails, and fl cannot undo clip placement. Save any manual
+playlist edits in FL before planning so fl can see them.
+
 ### `pattern.automate(points: Sequence[AutomationPointInput], *, bar: int, param: int | str = 'volume', channel: str | int | None = None, mixer_track: int | None = None, slot: int | None = None) -> AutomationTake`
 
 Move a control over time from ``bar``: a filter sweep, a volume ride, a riser.
@@ -488,7 +527,8 @@ WavPack stock samples.
 ### `fl.analyze(audio: str | Path | Sound, *, tempo: float | None = None) -> AudioReport`
 
 Measure an audio file, a Render or a library sample: loudness (LUFS), 4x
-true peak (dBTP), clipped frames, crest factor, stereo and sub-120 Hz L/R phase
+true peak (dBTP) and its time (peak_at in seconds), clipped frames, crest
+factor, stereo and sub-120 Hz L/R phase
 correlation, six-band spectral energy shares, and per-bar loudness when ``tempo``
 is given (or read automatically from a Render's ``span.tempo_bpm``). Returns an
 AudioReport; ``print(fl.analyze(wav))`` shows a one-line summary, and silent
@@ -500,8 +540,35 @@ Compare two renders, audio files or library samples (``b`` minus ``a``): loudnes
 change in LU, true-peak change in dB, energy change in dB across the six spectral
 bands, and ``low_overlap`` (0..1, the cosine similarity of 20..150 Hz 20 ms RMS
 envelopes over the shared duration: how much two parts such as kick and bass
-overlap in time in the low end). Returns an AudioComparison; ``print(fl.compare(a, b))``
+overlap in time in the low end). low_overlap_at locates the strongest overlap
+in seconds. Returns an AudioComparison; ``print(fl.compare(a, b))``
 shows a one-line summary.
+
+### `fl.level_match(takes: Sequence[str | Path | Sound]) -> list[Path]`
+
+Make new WAVs for listening at equal integrated loudness, in input order.
+Supply two or more audible excerpts of at least 0.4 seconds each. Each
+keeps its timing, sample rate and channels. Only attenuation is used,
+leaving room for the highest true peak. Inputs and FL are unchanged.
+
+### `fl.match_reference(mix: str | Path | Sound, reference: str | Path | Sound, *, max_db: float, bands: Sequence[str] | None = None) -> ReferenceMatch`
+
+Preview the reference's tonal balance on a mix or stem without changing FL.
+Use comparable audible passages of at least 0.4 seconds. Set max_db to the
+most boost or cut to try at each band center. Choose any of sub, bass,
+low_mid, mid, high_mid, high (default all). A smooth EQ joins the centers,
+so changes can reach adjacent bands. Returns level-matched before, after
+and reference WAVs and measured gaps in dB. Timing and pitch stay put.
+
+### `fl.duck(part: str | Path | Sound, trigger: str | Path | Sound, *, depth_db: float, attack_ms: float, release_ms: float) -> DuckPreview`
+
+Dip a part under a trigger, such as bass under a kick, in new WAVs.
+Use aligned stems of the same length and rate, at least 0.4 seconds.
+The loudest trigger peak cuts both channels by depth_db. Smaller peaks
+cut proportionally. A full dip starts attack_ms before the peak and
+recovers over release_ms. All three settings are positive. The
+level-matched before and after files include the trigger. Use stem
+for the processed part alone. FL and the inputs stay unchanged.
 
 ## Project
 
@@ -750,6 +817,18 @@ not say which.
 
 Fields: track: int | None, start: float, length: float, pattern: int | None, channel: int | None, arrangement: int | None.
 
+### `Arrangement`
+
+A snapshot of the selected notes. Print it for the bar ranges and activity.
+
+### `Section`
+
+One planned pattern. start_bar counts from 1 in the plan, source_bar from 1
+in the loop. tracks maps channel indices to notes in beats from this section's
+start. starts counts notes per bar, including each voice of a chord.
+
+Fields: name: str, start_bar: int, bars: int, source_bar: int, tracks: dict[int, list[Note]].
+
 ### `AutomationTake`
 
 Automation FL recorded and played back: ``target`` moved over ``beats`` from ``bar``,
@@ -777,7 +856,8 @@ Acoustic measurements of one render, audio file or library sample, from fl.analy
 peak amplitude below 1e-4; level, correlation and spectrum fields are None (``{}`` for
 ``bands``) when silent, and ``integrated_lufs`` is also None when the audio is shorter
 than 0.4 s (one ITU-R BS.1770 gating block). ``true_peak_dbtp`` is the 4x-oversampled
-peak in dBTP, ``clipped_samples`` counts raw or 4x-oversampled frames at or above 1.0,
+peak in dBTP, ``peak_at`` its time in seconds from the start of this recording,
+``clipped_samples`` counts raw or 4x-oversampled frames at or above 1.0,
 and ``crest_db`` is ``true_peak_dbtp`` minus RMS in dBFS. ``stereo_correlation`` and
 ``low_mono_correlation`` (below 120 Hz) are -1..1 on stereo audio and None on mono.
 ``bands`` holds energy shares summing to 1.0 across ``sub`` (0..60 Hz), ``bass``
@@ -786,7 +866,7 @@ and ``crest_db`` is ``true_peak_dbtp`` minus RMS in dBFS. ``stereo_correlation``
 loudness in LUFS (None on a silent bar) for each four-beat bar when ``tempo`` is
 known, else None.
 
-Fields: seconds: float, sample_rate: int, channels: int, silent: bool, integrated_lufs: float | None, true_peak_dbtp: float | None, clipped_samples: int, crest_db: float | None, stereo_correlation: float | None, low_mono_correlation: float | None, bands: dict[str, float], bars: list[float | None] | None.
+Fields: seconds: float, sample_rate: int, channels: int, silent: bool, integrated_lufs: float | None, true_peak_dbtp: float | None, peak_at: float | None, clipped_samples: int, crest_db: float | None, stereo_correlation: float | None, low_mono_correlation: float | None, bands: dict[str, float], bars: list[float | None] | None.
 
 ### `AudioComparison`
 
@@ -800,8 +880,26 @@ and ``low_overlap`` when their shared duration is under 20 ms). ``band_deltas_db
 across ``sub``, ``bass``, ``low_mid``, ``mid``, ``high_mid`` and ``high``.
 ``low_overlap`` is 0..1: the cosine similarity of 20..150 Hz 20 ms RMS envelopes over
 the shared duration, measuring how much the two overlap in time in the low end.
+``low_overlap_at`` starts the 20 ms window with the strongest joint low end, in
+seconds from the start of both files. None when no overlap was measured.
 
-Fields: lufs_delta: float | None, true_peak_delta: float | None, band_deltas_db: dict[str, float], low_overlap: float | None.
+Fields: lufs_delta: float | None, true_peak_delta: float | None, band_deltas_db: dict[str, float], low_overlap: float | None, low_overlap_at: float | None.
+
+### `ReferenceMatch`
+
+Three loudness-matched WAVs. before_db and after_db give the reference's
+band energy share minus the mix's in dB. Positive means more in the reference.
+gain_db gives the requested EQ at each selected band center, before level matching.
+Bands absent from either recording are omitted. Only the mix supplies sound to after.
+
+Fields: before: Path, after: Path, reference: Path, before_db: dict[str, float], after_db: dict[str, float], gain_db: dict[str, float].
+
+### `DuckPreview`
+
+before and after are loudness-matched sums of the two parts.
+stem is the ducked part alone, with its original level between dips.
+
+Fields: before: Path, after: Path, stem: Path.
 
 ### `Draft`
 
@@ -860,9 +958,9 @@ Fields: channel: int, name: str, sounded: bool | None, peak_dbfs: float | None, 
 
 `fl.guide(name)` prints one in `run`.
 
-- [`arrangement`](../mcp-server/src/fl_mcp/guides/arrangement.md): How patterns, the playlist and automation work through fl.
+- [`arrangement`](../mcp-server/src/fl_mcp/guides/arrangement.md): Arrange existing loops into sections, place clips and record automation.
 - [`chops`](../mcp-server/src/fl_mcp/guides/chops.md): Sampling, chopping a kit, matching groove and transcribing a melody to MIDI.
-- [`listening`](../mcp-server/src/fl_mcp/guides/listening.md): Measuring renders and audio files in code, and reading spectrograms.
+- [`listening`](../mcp-server/src/fl_mcp/guides/listening.md): Reference matching, level-matched previews, low-end overlap and spectrograms.
 - [`mixing`](../mcp-server/src/fl_mcp/guides/mixing.md): How levels, panning, sends and effects are set from code.
 - [`sidechain`](../mcp-server/src/fl_mcp/guides/sidechain.md): Ducking one part under another, such as the kick, with drawn automation.
 - [`sounds`](../mcp-server/src/fl_mcp/guides/sounds.md): Finding local sounds and online sound effects, hearing and loading them.

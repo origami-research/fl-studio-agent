@@ -42,7 +42,7 @@ def test_with_no_fl_session_run_describes_the_kernel_and_the_guides_only():
     assert "fl.guide(" in alone and all(g.name in alone for g in guides.load())
     assert set(re.findall(r"\bfl\.(\w+)", alone)) == {
         "guide", "read_wav", "analyze", "compare", "search_sfx", "sample", "preview_samples",
-        "collect_samples", "open_bank",
+        "collect_samples", "open_bank", "level_match", "match_reference", "duck",
     }
 
 
@@ -105,7 +105,7 @@ def test_every_public_sdk_member_is_in_the_index_once():
         _public(sdk.FL, "fl") | _public(sdk.Sample, "Sample") | _public(sdk.Track, "Track") | _public(sdk.Pattern, "Pattern")
         | _public(sdk.Channel, "Channel") | _public(sdk.MixerTrack, "MixerTrack")
         | _public(sdk.Effect, "Effect") | _public(sdk.Channels, "Channels") | _public(sdk.Playlist, "Playlist")
-        | theory_functions | {"Note"}
+        | _public(sdk.Arrangement, "Arrangement") | theory_functions | {"Note"}
     )
 
     assert len(listed) == len(set(listed)), "an SDK member is listed twice"

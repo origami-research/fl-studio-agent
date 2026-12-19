@@ -30,12 +30,14 @@ from pydantic import (
     model_validator,
 )
 
-from fl_mcp import errors, guides, sample_files, sample_preview, sfx
+from fl_mcp import arranging, errors, guides, mix_preview, sample_files, sample_preview, sfx
+from fl_mcp.arranging import Section
 from fl_mcp.audio import analyze_samples, compare_samples, read_wav
 from fl_mcp.contract import SceneNotesResult, SceneSummary
 
 from . import schemas
 from .kernel.wire import MAX_AUDIO_BYTES
+from .mix_preview import DuckPreview, ReferenceMatch
 from .sample_files import SampleBank
 from .sample_preview import SamplePreview
 from .sampling import Sample
@@ -287,6 +289,48 @@ class Draft:
         self.kept = True
 
 
+class Arrangement:
+    """A snapshot of the selected notes. Print it for the bar ranges and activity."""
+
+    def __init__(self, fl: FL, sections: tuple[Section, ...]) -> None:
+        self._fl = fl
+        self._sections = sections
+        self._tempo = fl.tempo
+        used = {ch for s in sections for ch in s.tracks}
+        self._names = {c.index: c.name for c in fl.channels if c.index in used}
+
+    def __repr__(self) -> str:
+        return "\n".join(map(str, self._sections))
+
+    @property
+    def sections(self) -> tuple[Section, ...]:
+        """Copies of the planned sections, including their notes by channel."""
+        return tuple(s.model_copy(deep=True) for s in self._sections)
+
+    def midi(self, output: str | Path) -> Path:
+        """Write a new .mid file with section markers and one named track per
+        channel at the original tempo. Returns its path. Works without recording or
+        changing FL. The file carries notes and velocities. Sounds, mixer settings,
+        per-note pan and color stay in FL.
+        """
+        return arranging.midi(self._sections, self._names, self._tempo, Path(output))
+
+    def place(self, bar: int) -> list[PlacedClip]:
+        """Append the plan at a bar after all known clips. Creates and places one
+        editable pattern per section, using the original channels. Returns the clips
+        as Pattern.place does. A track of None means FL did not confirm that clip.
+
+        Use a project copy. FL can save during note writes, earlier writes remain
+        if a later one fails, and fl cannot undo clip placement. Save any manual
+        playlist edits in FL before planning so fl can see them.
+        """
+        self._fl._session.check_placement()
+        current = {c.index: c.name for c in self._fl.channels}
+        if any(current.get(i) != name for i, name in self._names.items()):
+            raise ValueError("The channels have changed. Make a fresh plan with fl.arrange.")
+        return arranging.place(self._fl, self._sections, bar)
+
+
 class Playlist(list[PlaylistClip]):
     """The playlist's clips (see fl.playlist), and the way to add audio to it."""
 
@@ -520,6 +564,28 @@ class FL:
     def set_tempo(self, bpm: float) -> float:
         """Set FL's tempo now; returns the tempo FL reports afterwards."""
         return self._session.set_tempo(bpm)
+
+    def arrange(
+        self, patterns: int | str | Pattern | Sequence[int | str | Pattern], sections: Sequence[dict],
+    ) -> Arrangement:
+        """Plan sections from existing piano rolls without writing to FL. Supply a
+        pattern or a list as for fl.pattern. They start together and repeat at their
+        own lengths in four-beat bars. This uses notes only, without playlist offsets,
+        audio clips or automation.
+
+        Each section is a dict with name and bars. Optional keys:
+        channels (names or indices, default all), source_bar (1 by default, or
+        "busy" or "sparse" for the most or fewest note starts in a nonempty
+        passage), velocity (start and end multipliers), gap_beats (rest at the
+        end), fill (a dict with channel, beats and hits to repeat a note on
+        that channel just before the rest). Held notes restart at a cut.
+
+        Print the plan, inspect plan.sections, export it with plan.midi(output)
+        or call plan.place(bar) to append it.
+        See fl.guide("arrangement").
+        """
+        refs = patterns if isinstance(patterns, Sequence) and not isinstance(patterns, str) else [patterns]
+        return Arrangement(self, arranging.plan(self, [self.pattern(p) for p in refs], sections))
 
     def new_pattern(self, name: str, copy_of: int | str | Pattern | None = None) -> Pattern:
         """Make a new pattern named ``name``: FL's next empty one, or a copy of the pattern
@@ -815,7 +881,8 @@ class FL:
 
     def analyze(self, audio: str | Path | Sound, *, tempo: float | None = None) -> AudioReport:
         """Measure an audio file, a Render or a library sample: loudness (LUFS), 4x
-        true peak (dBTP), clipped frames, crest factor, stereo and sub-120 Hz L/R phase
+        true peak (dBTP) and its time (peak_at in seconds), clipped frames, crest
+        factor, stereo and sub-120 Hz L/R phase
         correlation, six-band spectral energy shares, and per-bar loudness when ``tempo``
         is given (or read automatically from a Render's ``span.tempo_bpm``). Returns an
         AudioReport; ``print(fl.analyze(wav))`` shows a one-line summary, and silent
@@ -839,7 +906,8 @@ class FL:
         change in LU, true-peak change in dB, energy change in dB across the six spectral
         bands, and ``low_overlap`` (0..1, the cosine similarity of 20..150 Hz 20 ms RMS
         envelopes over the shared duration: how much two parts such as kick and bass
-        overlap in time in the low end). Returns an AudioComparison; ``print(fl.compare(a, b))``
+        overlap in time in the low end). low_overlap_at locates the strongest overlap
+        in seconds. Returns an AudioComparison; ``print(fl.compare(a, b))``
         shows a one-line summary."""
         for label, item in (("a", a), ("b", b)):
             if not isinstance(item, str | Path | Sound):
@@ -850,6 +918,45 @@ class FL:
         a_samples, a_rate = self.read_wav(a)
         b_samples, b_rate = self.read_wav(b)
         return compare_samples(a_samples, a_rate, b_samples, b_rate)
+
+    def level_match(self, takes: Sequence[str | Path | Sound]) -> list[Path]:
+        """Make new WAVs for listening at equal integrated loudness, in input order.
+        Supply two or more audible excerpts of at least 0.4 seconds each. Each
+        keeps its timing, sample rate and channels. Only attenuation is used,
+        leaving room for the highest true peak. Inputs and FL are unchanged.
+        """
+        if isinstance(takes, str | Path) or len(takes) < 2:
+            raise ValueError("Pass a list of at least two takes to level match")
+        return mix_preview.level_match([self.sample(t) for t in takes])
+
+    def match_reference(
+        self, mix: str | Path | Sound, reference: str | Path | Sound, *,
+        max_db: float, bands: Sequence[str] | None = None,
+    ) -> ReferenceMatch:
+        """Preview the reference's tonal balance on a mix or stem without changing FL.
+        Use comparable audible passages of at least 0.4 seconds. Set max_db to the
+        most boost or cut to try at each band center. Choose any of sub, bass,
+        low_mid, mid, high_mid, high (default all). A smooth EQ joins the centers,
+        so changes can reach adjacent bands. Returns level-matched before, after
+        and reference WAVs and measured gaps in dB. Timing and pitch stay put.
+        """
+        return mix_preview.match_reference(self.sample(mix), self.sample(reference), max_db, bands)
+
+    def duck(
+        self, part: str | Path | Sound, trigger: str | Path | Sound, *,
+        depth_db: float, attack_ms: float, release_ms: float,
+    ) -> DuckPreview:
+        """Dip a part under a trigger, such as bass under a kick, in new WAVs.
+        Use aligned stems of the same length and rate, at least 0.4 seconds.
+        The loudest trigger peak cuts both channels by depth_db. Smaller peaks
+        cut proportionally. A full dip starts attack_ms before the peak and
+        recovers over release_ms. All three settings are positive. The
+        level-matched before and after files include the trigger. Use stem
+        for the processed part alone. FL and the inputs stay unchanged.
+        """
+        if isinstance(part, Render) and isinstance(trigger, Render) and part.span != trigger.span:
+            raise ValueError("Render both stems over the same span before ducking")
+        return mix_preview.duck(self.sample(part), self.sample(trigger), depth_db, attack_ms, release_ms)
 
     def separate(self, audio: str | Path, output: str | Path | None = None) -> dict[str, Path]:
         """Split a recording into four stems: vocals, drums, bass and other (everything

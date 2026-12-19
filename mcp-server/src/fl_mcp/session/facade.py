@@ -568,6 +568,10 @@ class FLSession:
                 self, arrangement.resolve_pattern(self, "Pattern.rename", pattern), name
             )
 
+    def check_placement(self) -> None:
+        """Check that FL can record a clip without waiting for a modal question."""
+        arrangement.require_record_question_off()
+
     def place(self, pattern: int | str, bars: list[int]) -> list[PlacedClip]:
         with self._write_guard("place"):
             number = arrangement.resolve_pattern(self, "Pattern.place", pattern)

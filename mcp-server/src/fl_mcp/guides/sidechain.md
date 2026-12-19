@@ -3,7 +3,12 @@ name: sidechain
 description: Ducking one part under another, such as the kick, with drawn automation.
 ---
 
-Code cannot key a compressor from another track (`help(fl.mixer[0].effect)` says why).
+For a file preview, `fl.duck` uses an aligned trigger recording to control the level of another recording.
+The two tracks play together in the comparison files, and the separate processed stem can be used on its own.
+Solo renders may include shared effects, so their sum can sound different from the song.
+See `fl.guide("listening")` for a worked example.
+
+In FL, code cannot key a compressor from another track (`help(fl.mixer[0].effect)` says why).
 To make a part duck when the kick hits, draw the ducking instead, with one `Pattern.automate` on the part's mixer track volume.
 
 Facts that shape the curve:

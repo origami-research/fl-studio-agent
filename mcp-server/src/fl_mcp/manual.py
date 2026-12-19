@@ -49,8 +49,11 @@ AREAS: dict[str, tuple[str, ...]] = {
         "Channel.set_levels", "Channel.route", "MixerTrack.set_levels", "MixerTrack.send", "MixerTrack.effect",
         "Effect.params", "Effect.set_param",
     ),
-    "Song": ("fl.set_tempo", "fl.new_pattern", "Pattern.rename", "Pattern.clear", "Pattern.place", "Playlist.place", "Pattern.automate"),
-    "Hear": ("fl.meters", "fl.render", "fl.read_wav", "fl.analyze", "fl.compare"),
+    "Song": (
+        "fl.set_tempo", "fl.new_pattern", "Pattern.rename", "Pattern.clear", "Pattern.place", "Playlist.place",
+        "fl.arrange", "Arrangement.sections", "Arrangement.midi", "Arrangement.place", "Pattern.automate",
+    ),
+    "Hear": ("fl.meters", "fl.render", "fl.read_wav", "fl.analyze", "fl.compare", "fl.level_match", "fl.match_reference", "fl.duck"),
     "Project": ("fl.save", "fl.undo", "fl.draft"),
     "Guides": ("fl.guide",),
 }
@@ -62,6 +65,7 @@ LICENSED_ONLY = frozenset({"fl.save"})
 # What each prefix in AREAS names, and how the model writes it in a cell.
 _OWNERS: dict[str, tuple[Any, str]] = {
     "fl": (sdk.FL, "fl"),
+    "Arrangement": (sdk.Arrangement, "plan"),
     "Sample": (sdk.Sample, "sample"),
     "Track": (sdk.Track, "track"),
     "Pattern": (sdk.Pattern, "pattern"),
@@ -174,7 +178,8 @@ Good to know:
 NO_SESSION = (
     "This kernel has no FL Studio session. You can use fl.guide(), fl.search_sfx() "
     "for online effects, and fl.read_wav(), fl.sample(), fl.preview_samples(), "
-    "fl.collect_samples(samples), fl.open_bank(), fl.analyze() and fl.compare() "
+    "fl.collect_samples(samples), fl.open_bank(), fl.analyze(), fl.compare(), "
+    "fl.level_match(), fl.match_reference() and fl.duck() "
     "on workspace files. Live calls and library access are unavailable. The actions list stays empty."
 )
 

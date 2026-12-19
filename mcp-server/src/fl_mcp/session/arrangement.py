@@ -58,7 +58,7 @@ SKIP_FIRST_TICKS = 1
 # The automation a take reports: FL's played-back values, thinned to this many points.
 REPORTED_POINTS = 17
 # FL asks "What would you like to record?" before it records unless this setting is 1
-# (Windows: HKCU\Software\Image-Line\FL Studio <N>\RMC, written when the box is ticked).
+# (RMC under FL Studio <N> in the Windows registry or macOS reg.xml).
 RECORD_QUESTION_SECTION = "RMC"
 RECORD_QUESTION_SETTING = "PopupRec"
 
@@ -143,11 +143,11 @@ def rename_pattern(session: FLSession, number: int, name: str) -> PatternInfo:
 # -- recording jobs ---------------------------------------------------------------
 
 
-def _require_record_question_off(session: FLSession) -> None:
+def require_record_question_off() -> None:
     """Refuse before FL would ask what to record: the question is modal, so a recording
     started while it is on waits for a person (and froze FL when asked from a MIDI call)."""
-    if sys.platform != "win32":
-        return  # where FL keeps the setting on macOS is unchecked; the job times out instead
+    if sys.platform not in ("win32", "darwin"):
+        return
     from fl_mcp.fl.install import fl_settings
 
     if fl_settings(RECORD_QUESTION_SECTION).get(RECORD_QUESTION_SETTING) == "1":
@@ -227,7 +227,7 @@ def place(session: FLSession, number: int, bars: list[int]) -> list[PlacedClip]:
     FL adds a pattern's clip while recording only where no clip of that pattern starts at
     or before the recording (live: 11 of 11 added, 4 of 4 after an earlier clip not), so a pattern's clips go
     in from the last bar back, and a bar after one of its existing clips is refused."""
-    _require_record_question_off(session)
+    session.check_placement()
     info = pattern_info(session, number)
     first = session.first_clip_beat(number)
     for bar in bars:
@@ -326,7 +326,7 @@ def automate(
 
     FL keeps recorded moves in the pattern, and a later recording over the same span of the
     pattern replaces them there (live). The take reads FL's own playback of the control."""
-    _require_record_question_off(session)
+    session.check_placement()
     beats = points[-1].position
     seconds = _seconds(beats, session)
     # It plays twice (recording, then playing back to check); refused before it adds a pattern.
