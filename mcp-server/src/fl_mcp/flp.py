@@ -5,8 +5,8 @@ https://github.com/clarkipeng/flpkit (extracted from this repo, where every
 byte-level fact was corpus- and live-FL-verified). This module is the thin
 seam between it and our typed world:
 
-- ``schemas.Note`` satisfies flpkit's ``NoteLike`` protocol (key/start/length/
-  velocity/pan in the same tool units), so note writes pass straight through.
+- New notes satisfy flpkit's NoteLike protocol. For edits to an existing
+  roll, apply the changed fields to the original full-fidelity records.
 - Only ``set_channel_levels`` re-wraps its result into the pydantic
   ``schemas.ChannelLevels`` the session's typed surface promises.
 
@@ -20,7 +20,7 @@ import hashlib
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import flpkit
@@ -35,10 +35,9 @@ from flpkit import (
     FlpProject,
     codec,
     set_tempo,
-    write_notes,
 )
 
-from .schemas import ChannelLevels
+from .schemas import ChannelLevels, EditedNote, NoteWriteMode
 
 __all__ = [
     "LEVEL_MAX",
@@ -58,6 +57,34 @@ __all__ = [
     "set_tempo",
     "write_notes",
 ]
+
+
+def write_notes(
+    path: Path, notes: Sequence[flpkit.NoteLike], *, pattern: int, channel: int, mode: NoteWriteMode,
+    event_size_overrides: Mapping[int, int] | None = None,
+) -> list[FlpNote]:
+    """Keep hidden performance data on notes edited in their original roll."""
+    if mode == "replace" and any(isinstance(n, EditedNote) for n in notes):
+        target = flpkit.Target(pattern=pattern, channel=channel)
+        records = codec.read(path, flpkit.NotesFormat(), target, event_size_overrides=event_size_overrides)
+        updated = list(notes)
+        for i, n in enumerate(notes):
+            if not isinstance(n, EditedNote):
+                continue
+            old = records[n.index] if n.index < len(records) else None
+            original = n.original
+            if old is None or (old.key, old.start, old.length, min(old.velocity, 1), old.pan) != (
+                original.key, original.start, original.length, original.velocity, original.pan
+            ):
+                raise FlpError("The original note changed. Read the roll again before editing it.")
+            updated[i] = replace(
+                old, key=n.key, start=n.start, length=n.length, pan=n.pan,
+                velocity=old.velocity if n.velocity == original.velocity else n.velocity,
+            )
+        notes = updated
+    return flpkit.write_notes(
+        path, notes, pattern=pattern, channel=channel, mode=mode, event_size_overrides=event_size_overrides,
+    )
 
 
 def set_channel_levels(

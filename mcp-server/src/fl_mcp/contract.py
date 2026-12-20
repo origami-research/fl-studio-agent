@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import subprocess
+from collections import Counter
 from collections.abc import Callable, Mapping
 from enum import StrEnum
 from pathlib import Path
@@ -293,6 +294,12 @@ def _mixer_line(track: dict[str, Any]) -> str:
 
 class SceneNotesResult(BaseModel):
     notes: list[SceneNote]
+
+    def __repr__(self) -> str:
+        if not self.notes:
+            return "No notes in this selection."
+        counts = Counter(n.pattern for n in self.notes)
+        return f"{_count(len(self.notes), 'note')} by pattern {dict(counts)}. Read .notes for individual notes."
 
 
 def build_version() -> str:

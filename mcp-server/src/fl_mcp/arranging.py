@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 from pydantic import BaseModel, Field, StringConstraints, TypeAdapter
 
 from .midi_export import save_midi
-from .schemas import Note, PlacedClip
+from .schemas import Note, PianoRoll, PlacedClip
 from .session.arrangement import PATTERN_NAME_MAX
 from .session.controls import BEATS_PER_BAR
 
@@ -64,6 +64,9 @@ class Section(BaseModel):
     def __str__(self) -> str:
         return (f"{self.start_bar}-{self.start_bar + self.bars - 1} {self.name} "
                 f"(source bar {self.source_bar}, {len(self.tracks)} channels) starts {self.starts}")
+
+    def __repr__(self) -> str:
+        return f"{self}. Read .tracks for notes."
 
 
 # Period in beats and the source notes. Each channel may play in several patterns.
@@ -140,28 +143,25 @@ def _section(request: _Request, parts: list[_Part], bar: int, fill_channel: int 
     return Section(name=request.name, start_bar=bar, bars=request.bars, source_bar=first, tracks=tracks)
 
 
-def plan(fl: FL, patterns: Sequence[Pattern], sections: Sequence[dict]) -> tuple[Section, ...]:
+def plan(
+    patterns: Sequence[Pattern], sections: Sequence[dict],
+    read_rolls: Callable[[list[int]], list[PianoRoll]],
+    channel_index: Callable[[str | int], int],
+) -> tuple[Section, ...]:
     requests = _REQUESTS.validate_python(sections)
     sources = {p.number: p for p in patterns}
     if not sources or len(sources) != len(patterns):
         raise ValueError("Choose one or more source patterns, each just once")
-    # The scene identifies occupied rolls. Read each once for exact timing, pan and color.
-    occupied = {(n.pattern, n.channel) for n in fl.scene("notes").notes if n.pattern in sources}
+    resolve = cache(channel_index)
     parts = []
-    for number, channel in sorted(occupied):
-        pattern = sources[number]
-        notes = pattern.track(channel).notes()
-        period = math.ceil(pattern.beats / BEATS_PER_BAR) * BEATS_PER_BAR
+    rolls = read_rolls(list(sources))
+    if missing := sources.keys() - {p for p, _, _ in rolls}:
+        raise ValueError(f"Choose patterns with notes. No notes found in {sorted(missing)}.")
+    for number, channel, notes in rolls:
+        period = math.ceil(sources[number].beats / BEATS_PER_BAR) * BEATS_PER_BAR
         if not period or any(n.start >= period or n.start + n.length > period for n in notes):
             raise ValueError(f"Check pattern {number} in FL. Its notes and reported length disagree.")
-        if notes:
-            parts.append((channel, period, notes))
-    if missing := sources.keys() - {p for p, _ in occupied}:
-        raise ValueError(f"Choose patterns with notes. No notes found in {sorted(missing)}.")
-
-    @cache
-    def resolve(channel: str | int) -> int:
-        return fl.channel(channel).index
+        parts.append((resolve(channel), period, notes))
 
     result = []
     bar = 1

@@ -380,17 +380,12 @@ class StudioFake(FakeSession):
     def playlist(self):
         return list(self._clips)
 
-    def scene_notes(self, channel=None, pattern=None):
-        from fl_mcp.contract import SceneNote, SceneNotesResult
-        from fl_mcp.pitch import key_name
-
-        return SceneNotesResult(notes=[
-            SceneNote(channel=t.channel, pattern=t.pattern, key=key_name(n.key), midi=n.key,
-                      start=n.start, length=n.length, velocity=n.velocity)
-            for _, t in sorted(self._written.items())
-            if channel in (None, t.channel) and pattern in (None, t.pattern)
-            for n in self.read_notes(t)
-        ])
+    def scene_rolls(self, patterns=None, channel=None):
+        return [
+            (p, c, notes)
+            for (p, c), notes in sorted(self.store.written().items())
+            if notes and (patterns is None or p in patterns) and channel in (None, c)
+        ]
 
     # -- notes
     def write_notes(self, target, notes, mode):

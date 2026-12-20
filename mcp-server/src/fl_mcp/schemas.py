@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, PlainSerializer, PlainValidator, field_validator
+from pydantic import BaseModel, Field, PlainSerializer, PlainValidator, PrivateAttr, field_validator
 
 from fl_mcp.clock import now
 from fl_mcp.pitch import parse_key
@@ -78,6 +78,14 @@ class Note(BaseModel):
     pan: float = Field(default=0.5, ge=0, le=1)
     color: int = Field(default=0, ge=0, le=15)
 
+    # Local to the SDK. A copy (including theory.transpose) carries its source
+    # through edits, without adding a field to read results or action logs.
+    _source: tuple[int, int, int, Note] | None = PrivateAttr(default=None)
+
+    def __eq__(self, other: object) -> bool:
+        # Compare musical fields, independent of the original roll or write metadata.
+        return isinstance(other, Note) and all(getattr(self, k) == getattr(other, k) for k in Note.model_fields)
+
     def __init__(self, /, *args: Any, **fields: Any) -> None:
         # Models write Note(60, 0, 1, 0.8) first; pydantic alone takes names only.
         order = tuple(type(self).model_fields)
@@ -104,6 +112,17 @@ class Note(BaseModel):
             "pan": round(self.pan, 4),
             "color": self.color,
         }
+
+
+class EditedNote(Note):
+    """On a replace call only, identify the original record in this same roll."""
+
+    index: int = Field(ge=0)
+    original: Note
+
+
+# One occupied piano roll on the kernel wire, in (pattern, channel) order.
+PianoRoll = tuple[int, int, list[Note]]
 
 
 class Target(BaseModel):

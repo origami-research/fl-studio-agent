@@ -6,11 +6,10 @@
 The `fl` object in the `run` tool is the live FL Studio session.
 In `run`, `help(fl.render)` shows the same text as each entry below.
 
-The live FL Studio session: every call applies to FL at once and returns the result,
-or raises with the reason. Notes, playlist clips, automation clips and the project's
-notes are read from the song FL opened plus the edits made through fl, so changes to
-them in FL's own windows are not seen until FL saves the song, which a trial FL cannot
-do; everything else is read from FL live. A channel is its index, exact name or a unique part of its name.
+The live FL Studio session. Calls return a result or raise with the reason.
+Notes, clips, automation and project comments reflect the saved song plus SDK edits.
+Manual changes to these appear after FL saves, which requires a licence. Other reads
+are live. A channel is its index, exact name or a unique part of its name.
 
 ## Read
 
@@ -62,13 +61,45 @@ One of FL's patterns, by number, exact name, a unique part of its name, or a
 Pattern; pattern 1 by default: its number, name and length in beats, and its notes,
 clips, clearing and automation as its methods.
 
+### `pattern.notes() -> PatternNotes`
+
+Read all occupied piano rolls in one call, with the same detail as Track.notes().
+Iterate with ``for channel, notes in p.notes().items()``. Channel indices can have gaps.
+Print the dict for counts and MIDI ranges. Index it by channel for the actual notes.
+Editing this snapshot leaves FL untouched. Pattern.edit() writes changes back.
+
+### `pattern.edit() -> Iterator[PatternNotes]`
+
+Edit the existing notes of one pattern. On normal exit, only changed rolls are written.
+
+For example, to cap the velocity of every hit at MIDI 90:
+
+    with fl.pattern(1).edit() as rolls:
+        for notes in rolls.values():
+            for n in notes:
+                n.velocity = min(n.velocity, 90 / 127)
+
+Change fields or use copies such as rolls[0] = theory.transpose(rolls[0], 12).
+Use Track.write() to add, remove or reorder notes. All changes are checked before
+writing. Writes are sequential. If FL refuses one, earlier writes remain in FL.
+
+### `pattern.midi(output: str | Path) -> Path`
+
+Export this pattern at the project tempo to a new .mid file, one track
+per occupied channel. Checks the saved tracks and returns the path without changing FL. Keys are
+MIDI numbers. Step hits get one tick. Sounds, pan and color stay in FL.
+
 ### `pattern.track(channel: str | int) -> Track`
 
 A channel's piano roll in this pattern: the channel as for fl.channel.
 
 ### `track.write(notes: Sequence[NoteInput], mode: NoteWriteMode = 'merge') -> WriteResult`
 
-Write notes to this track now; "merge" adds them, "replace" swaps the pattern's notes.
+Write to this channel in this pattern. "merge" adds notes. "replace" replaces only this roll.
+
+When editing a saved song on disk, replacing this roll with notes read from it
+keeps their fine pitch, release and other settings. Edit the notes directly
+or use model_copy(). Live writes and fresh notes carry only Note fields.
 
 Returns how many notes were written and the track's total afterwards.
 The notes are in FL when this returns: read them back with notes(),
@@ -195,7 +226,7 @@ Add a channel and return it as a Channel: for an instrument preset (a Sound from
 ``fl.sounds()`` of kind "preset" under Generators, or its path "Plugin presets/Generators/...")
 a channel playing that instrument, named after the preset; for a sample (a Sound, its path, or
 the path of any audio file in your workspace, as ``Channel.load`` takes) a sampler channel
-playing it, named after the file. Write its notes with fl.pattern(p).track(channel).write;
+playing it, named after the file. Write its notes with fl.pattern(p).track(channel.index).write;
 a sample plays as ``Channel.load`` describes. An effect preset or a VST preset is refused.
 FL starts the channel from an audio clip, so a silent 10 ms clip stays in the playlist: it
 plays nothing (renders stay silent without notes) and fl.playlist does not list it; fl
@@ -447,7 +478,7 @@ Copies of the planned sections, including their notes by channel.
 ### `plan.midi(output: str | Path) -> Path`
 
 Write a new .mid file with section markers and one named track per
-channel at the original tempo. Returns its path. Works without recording or
+channel at the original tempo. Checks the saved tracks and returns the path. Works without recording or
 changing FL. The file carries notes and velocities. Sounds, mixer settings,
 per-note pan and color stay in FL.
 
@@ -652,10 +683,13 @@ The playlist's clips (see fl.playlist), and the way to add audio to it.
 ### `Pattern`
 
 One of FL's patterns: fl.pattern(...), fl.new_pattern(...), or an item of fl.patterns.
-Its number, name and beats are as FL reported them when you got it; its methods change
-FL and return what FL now has.
+Its number, name and beats are as FL reported them when you got it.
 
 Fields: number: int, name: str, beats: float.
+
+### `PatternNotes`
+
+A snapshot of the pattern's nonempty piano rolls, keyed by channel index.
 
 ### `Track`
 

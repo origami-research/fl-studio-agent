@@ -24,7 +24,9 @@ from fl_mcp.kernel.launch import PosixLauncher, Workspace
 from fl_mcp.schemas import (
     ChannelCheck,
     ChannelLevels,
+    ChannelSound,
     CheckResult,
+    PlaylistClip,
     PluginParam,
     RenderReceipt,
     RenderSpan,
@@ -469,3 +471,24 @@ def test_an_interrupted_cell_still_reports_what_fl_already_has(session, tmp_path
 def test_meters_and_render_from_code_are_listed(host):
     result = run(host, "fl.meters(bars=1, start_bar=2)\nfl.render('mix.wav')")
     assert result.actions == ["Checked bar 2: 1 of 1 tracks sound, master -6.0 dBFS", "Rendered 0:07 of pattern 1"]
+
+
+def test_added_channel_is_visible_even_before_the_first_note() -> None:
+    actions = log()
+    added = ChannelSound(channel=7, name="Air", sound="air.wav", kind="sample")
+    actions.called("add_channel", {"sound": "requested.wav"}, added)
+    assert actions.sentences() == ["Added channel 7 (Air)"]
+
+
+@pytest.mark.parametrize("method", ["place_audio", "place_sound"])
+def test_audio_placement_reports_returned_clips_only(method: str) -> None:
+    actions = log()
+    actions.called(method, {"bars": [3]}, [])
+    assert not actions.sentences()
+    clips = [PlaylistClip(track=None, start=0, length=1.5, channel=7),
+             PlaylistClip(track=None, start=4, length=1.5, channel=7)]
+    actions.called(method, {"bars": [99]}, clips)
+    assert actions.sentences() == [
+        "Placed audio from channel 7 at beat 0 for 1.5 beats",
+        "Placed audio from channel 7 at beat 4 for 1.5 beats",
+    ]

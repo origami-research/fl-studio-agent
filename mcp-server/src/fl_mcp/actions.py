@@ -40,6 +40,7 @@ from fl_mcp.schemas import (
     MixerSend,
     PatternInfo,
     PlacedClip,
+    PlaylistClip,
     PluginParam,
     RenderReceipt,
     StemsReceipt,
@@ -314,6 +315,17 @@ class ActionLog:
         self._names[result.channel] = result.name
         return [_Entry(f"Loaded preset {result.name} on {where}")]
 
+    def _add_channel(self, kwargs: Mapping[str, Any], result: ChannelSound) -> list[_Entry]:
+        self._names[result.channel] = result.name
+        return [_Entry(f"Added channel {result.channel} ({result.name})")]
+
+    def _place_audio(self, kwargs: Mapping[str, Any], result: list[PlaylistClip]) -> list[_Entry]:
+        entries = []
+        for clip in result:
+            source = f" from channel {clip.channel}" if clip.channel is not None else ""
+            entries.append(_Entry(f"Placed audio{source} at beat {clip.start:g} for {clip.length:g} beats"))
+        return entries
+
     def _load(self, kwargs: Mapping[str, Any], result: ChannelSound) -> list[_Entry]:
         # The result's name is FL's live readback, and later sentences use it.
         self._names[result.channel] = result.name
@@ -422,6 +434,9 @@ _CALLS: dict[str, Callable[[ActionLog, Mapping[str, Any], Any], list[_Entry]]] =
     "place": ActionLog._place,
     "automate": ActionLog._automate,
     "load_audio": ActionLog._load,
+    "add_channel": ActionLog._add_channel,
+    "place_audio": ActionLog._place_audio,
+    "place_sound": ActionLog._place_audio,
     "audition": ActionLog._audition,
     "check": ActionLog._check,
     "render_wav": ActionLog._render,

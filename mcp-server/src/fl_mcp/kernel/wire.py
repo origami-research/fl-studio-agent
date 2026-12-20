@@ -57,7 +57,7 @@ SessionMethod = Literal[
     "route_channel",
     "sample_references",
     "save_project",
-    "scene_notes",
+    "scene_rolls",
     "scene_summary",
     "separate",
     "set_channel_levels",

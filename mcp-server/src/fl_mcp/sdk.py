@@ -30,13 +30,14 @@ from pydantic import (
     model_validator,
 )
 
-from fl_mcp import arranging, errors, guides, mix_preview, sample_files, sample_preview, sfx
+from fl_mcp import arranging, errors, guides, mix_preview, sample_files, sample_preview, scene, sfx
 from fl_mcp.arranging import Section
 from fl_mcp.audio import analyze_samples, compare_samples, read_wav
 from fl_mcp.contract import SceneNotesResult, SceneSummary
 
 from . import schemas
 from .kernel.wire import MAX_AUDIO_BYTES
+from .midi_export import save_midi
 from .mix_preview import DuckPreview, ReferenceMatch
 from .sample_files import SampleBank
 from .sample_preview import SamplePreview
@@ -292,12 +293,12 @@ class Draft:
 class Arrangement:
     """A snapshot of the selected notes. Print it for the bar ranges and activity."""
 
-    def __init__(self, fl: FL, sections: tuple[Section, ...]) -> None:
+    def __init__(self, fl: FL, sections: tuple[Section, ...], channels: Sequence[schemas.Channel]) -> None:
         self._fl = fl
         self._sections = sections
         self._tempo = fl.tempo
         used = {ch for s in sections for ch in s.tracks}
-        self._names = {c.index: c.name for c in fl.channels if c.index in used}
+        self._names = {c.index: c.name for c in channels if c.index in used}
 
     def __repr__(self) -> str:
         return "\n".join(map(str, self._sections))
@@ -309,7 +310,7 @@ class Arrangement:
 
     def midi(self, output: str | Path) -> Path:
         """Write a new .mid file with section markers and one named track per
-        channel at the original tempo. Returns its path. Works without recording or
+        channel at the original tempo. Checks the saved tracks and returns the path. Works without recording or
         changing FL. The file carries notes and velocities. Sounds, mixer settings,
         per-note pan and color stay in FL.
         """
@@ -380,7 +381,7 @@ class Channels(list["Channel"]):
         ``fl.sounds()`` of kind "preset" under Generators, or its path "Plugin presets/Generators/...")
         a channel playing that instrument, named after the preset; for a sample (a Sound, its path, or
         the path of any audio file in your workspace, as ``Channel.load`` takes) a sampler channel
-        playing it, named after the file. Write its notes with fl.pattern(p).track(channel).write;
+        playing it, named after the file. Write its notes with fl.pattern(p).track(channel.index).write;
         a sample plays as ``Channel.load`` describes. An effect preset or a VST preset is refused.
         FL starts the channel from an audio clip, so a silent 10 ms clip stays in the playlist: it
         plays nothing (renders stay silent without notes) and fl.playlist does not list it; fl
@@ -462,11 +463,10 @@ def connect(session: FLSession | None = None) -> FL:
 
 
 class FL:
-    """The live FL Studio session: every call applies to FL at once and returns the result,
-    or raises with the reason. Notes, playlist clips, automation clips and the project's
-    notes are read from the song FL opened plus the edits made through fl, so changes to
-    them in FL's own windows are not seen until FL saves the song, which a trial FL cannot
-    do; everything else is read from FL live. A channel is its index, exact name or a unique part of its name."""
+    """The live FL Studio session. Calls return a result or raise with the reason.
+    Notes, clips, automation and project comments reflect the saved song plus SDK edits.
+    Manual changes to these appear after FL saves, which requires a licence. Other reads
+    are live. A channel is its index, exact name or a unique part of its name."""
 
     def __init__(self, session: FLSession) -> None:
         self._session = session
@@ -515,7 +515,9 @@ class FL:
             return self._session.scene_summary()
         if detail != "notes":
             raise errors.invalid_argument("fl.scene", f'detail must be "summary" or "notes", got {detail!r}')
-        return self._session.scene_notes(None if channel is None else self.channel(channel).index, pattern)
+        index = None if channel is None else self.channel(channel).index
+        rolls = self._session.scene_rolls(None if pattern is None else [pattern], index)
+        return SceneNotesResult.model_validate({"notes": scene.notes_detail(rolls)})
 
     @property
     def tempo(self) -> float:
@@ -534,22 +536,23 @@ class FL:
             args = _ChannelArgs(name_or_index=name_or_index)
         except ValidationError as exc:
             raise errors.invalid_argument("fl.channel", str(exc)) from None
-        channels = self._session.channel_names()
+        return Channel._bound(self, self._resolve_channel(args.name_or_index, self._session.channel_names()))
+
+    @staticmethod
+    def _resolve_channel(ref: str | int, channels: Sequence[schemas.Channel]) -> schemas.Channel:
+        if isinstance(ref, int):
+            for channel in channels:
+                if channel.index == ref:
+                    return channel
+            reason = f"No channel at index {ref}"
+        else:
+            exact = [c for c in channels if c.name == ref]
+            matches = exact or [c for c in channels if ref.lower() in c.name.lower()]
+            if len(matches) == 1:
+                return matches[0]
+            reason = f"{ref!r} is ambiguous" if matches else f"No channel matching {ref!r}"
         listing = ", ".join(f"{c.index}: {c.name}" for c in channels) or "(none)"
-        if isinstance(args.name_or_index, int):
-            found = [c for c in channels if c.index == args.name_or_index]
-            if found:
-                return Channel._bound(self, found[0])
-            raise ChannelNotFound(f"No channel at index {args.name_or_index}. Channels: {listing}")
-        exact = [c for c in channels if c.name == args.name_or_index]
-        if len(exact) == 1:
-            return Channel._bound(self, exact[0])
-        partial = [c for c in channels if args.name_or_index.lower() in c.name.lower()]
-        if len(partial) == 1:
-            return Channel._bound(self, partial[0])
-        if len(exact) > 1 or len(partial) > 1:
-            raise ChannelNotFound(f"{args.name_or_index!r} is ambiguous. Channels: {listing}")
-        raise ChannelNotFound(f"No channel matching {args.name_or_index!r}. Channels: {listing}")
+        raise ChannelNotFound(f"{reason}. Channels: {listing}")
 
     def pattern(self, pattern: int | str | Pattern = 1) -> Pattern:
         """One of FL's patterns, by number, exact name, a unique part of its name, or a
@@ -585,7 +588,12 @@ class FL:
         See fl.guide("arrangement").
         """
         refs = patterns if isinstance(patterns, Sequence) and not isinstance(patterns, str) else [patterns]
-        return Arrangement(self, arranging.plan(self, [self.pattern(p) for p in refs], sections))
+        sources = [self.pattern(p) for p in refs]
+        channels = self._session.channel_names()
+        planned = arranging.plan(
+            sources, sections, self._session.scene_rolls, lambda ref: self._resolve_channel(ref, channels).index,
+        )
+        return Arrangement(self, planned, channels)
 
     def new_pattern(self, name: str, copy_of: int | str | Pattern | None = None) -> Pattern:
         """Make a new pattern named ``name``: FL's next empty one, or a copy of the pattern
@@ -1245,10 +1253,43 @@ class MixerTrack(schemas.MixerTrack):
         return Effect._bound(self._fl, self._fl._session.effect(self.index, args.slot))
 
 
+def _from_roll(pattern: int, channel: int, notes: list[Note]) -> list[Note]:
+    copies = [n.model_copy() for n in notes]
+    for i, note in enumerate(copies):
+        note._source = pattern, channel, i, notes[i]
+    return copies
+
+
+class PatternNotes(dict[int, list[Note]]):
+    """A snapshot of the pattern's nonempty piano rolls, keyed by channel index."""
+
+    def __init__(self, number: int, rolls: dict[int, list[Note]]) -> None:
+        super().__init__((c, _from_roll(number, c, notes)) for c, notes in rolls.items())
+
+    def __missing__(self, channel: int) -> list[Note]:
+        raise KeyError(
+            f"No notes on channel {channel!r}. Occupied channel indices: {list(self)}. "
+            "Use Pattern.track(channel).write(notes) to add notes."
+        )
+
+    def __repr__(self) -> str:
+        total = sum(map(len, self.values()))
+        if not total:
+            return "No notes in this pattern."
+        lines = [f"{total} {'note' if total == 1 else 'notes'}. Dict keyed by channel.", "channel  count  MIDI     velocity"]
+        for channel, notes in self.items():
+            if not notes:
+                continue
+            keys = [n.key for n in notes]
+            velocities = [round(n.velocity * 127) for n in notes]
+            pitch = f"{min(keys)}-{max(keys)}"
+            lines.append(f"{channel:>7}  {len(notes):>5}  {pitch:<7}  {min(velocities)}-{max(velocities)}")
+        return "\n".join(lines)
+
+
 class Pattern(PatternInfo):
     """One of FL's patterns: fl.pattern(...), fl.new_pattern(...), or an item of fl.patterns.
-    Its number, name and beats are as FL reported them when you got it; its methods change
-    FL and return what FL now has."""
+    Its number, name and beats are as FL reported them when you got it."""
 
     _fl: FL = PrivateAttr()
 
@@ -1264,6 +1305,80 @@ class Pattern(PatternInfo):
     def track(self, channel: str | int) -> Track:
         """A channel's piano roll in this pattern: the channel as for fl.channel."""
         return Track(self._fl, self._fl.channel(channel).index, self.number)
+
+    def _rolls(self) -> dict[int, list[Note]]:
+        return {c: notes for _, c, notes in self._fl._session.scene_rolls([self.number])}
+
+    def notes(self) -> PatternNotes:
+        """Read all occupied piano rolls in one call, with the same detail as Track.notes().
+        Iterate with ``for channel, notes in p.notes().items()``. Channel indices can have gaps.
+        Print the dict for counts and MIDI ranges. Index it by channel for the actual notes.
+        Editing this snapshot leaves FL untouched. Pattern.edit() writes changes back.
+        """
+        return PatternNotes(self.number, self._rolls())
+
+    @contextmanager
+    def edit(self) -> Iterator[PatternNotes]:
+        """Edit the existing notes of one pattern. On normal exit, only changed rolls are written.
+
+        For example, to cap the velocity of every hit at MIDI 90:
+
+            with fl.pattern(1).edit() as rolls:
+                for notes in rolls.values():
+                    for n in notes:
+                        n.velocity = min(n.velocity, 90 / 127)
+
+        Change fields or use copies such as rolls[0] = theory.transpose(rolls[0], 12).
+        Use Track.write() to add, remove or reorder notes. All changes are checked before
+        writing. Writes are sequential. If FL refuses one, earlier writes remain in FL.
+        """
+        before = self._rolls()
+        rolls = PatternNotes(self.number, before)
+        yield rolls
+
+        pending = []
+        if rolls.keys() != before.keys():
+            raise ValueError("Keep the same channels in Pattern.edit(). Use Track.write() to change the rolls.")
+        for channel, original in before.items():
+            notes = rolls[channel]
+            if len(notes) != len(original) or any(
+                not isinstance(n, Note) or n._source is None
+                or n._source[2] != i or n._source[3] is not original[i]
+                for i, n in enumerate(notes)
+            ):
+                raise ValueError(
+                    f"Keep channel {channel}'s notes in order and edit their fields. "
+                    "Use Track.write() to replace them."
+                )
+            if notes != original:
+                track = Track(self._fl, channel, self.number)
+                pending.append(track._prepare(notes, "replace"))
+        if not pending:
+            return
+        current = self._rolls()
+        for target, _, _ in pending:
+            if current.get(target.channel) != before[target.channel]:
+                raise ValueError(f"Channel {target.channel} changed during the edit. Read it again.")
+        for index, (target, batch, mode) in enumerate(pending):
+            result = self._fl._session.write_notes(target, batch, mode)
+            if result.total != len(batch):
+                raise ValueError(
+                    f"Stopped at pattern {self.number}, channel {target.channel}. "
+                    f"Expected a note count of {len(batch)}, got {result.total}. "
+                    f"Skipped the remaining edits ({len(pending) - index - 1}). Check FL before retrying."
+                )
+
+    def midi(self, output: str | Path) -> Path:
+        """Export this pattern at the project tempo to a new .mid file, one track
+        per occupied channel. Checks the saved tracks and returns the path without changing FL. Keys are
+        MIDI numbers. Step hits get one tick. Sounds, pan and color stay in FL.
+        """
+        rolls = self._rolls()
+        if not rolls:
+            raise ValueError(f"Pattern {self.number} has no notes to export")
+        names = {c.index: c.name for c in self._fl._session.channel_names()}
+        tracks = [(names.get(i, f"Channel {i}"), notes) for i, notes in rolls.items()]
+        return save_midi(Path(output), self._fl.tempo, tracks, beats=self.beats)
 
     def clear(self) -> list[WriteResult]:
         """Clear the notes of every track in this pattern, as write([], mode="replace") does for one, so
@@ -1354,25 +1469,43 @@ class Track:
         self._fl = fl
 
     def write(self, notes: Sequence[NoteInput], mode: NoteWriteMode = "merge") -> WriteResult:
-        """Write notes to this track now; "merge" adds them, "replace" swaps the pattern's notes.
+        """Write to this channel in this pattern. "merge" adds notes. "replace" replaces only this roll.
+
+        When editing a saved song on disk, replacing this roll with notes read from it
+        keeps their fine pitch, release and other settings. Edit the notes directly
+        or use model_copy(). Live writes and fresh notes carry only Note fields.
 
         Returns how many notes were written and the track's total afterwards.
         The notes are in FL when this returns: read them back with notes(),
         hear them with fl.render(). Raises if FL did not take the edit.
         """
+        return self._fl._session.write_notes(*self._prepare(notes, mode))
+
+    def _prepare(
+        self, notes: Sequence[NoteInput], mode: NoteWriteMode,
+    ) -> tuple[Target, list[Note], NoteWriteMode]:
+        target = Target(pattern=self.pattern, channel=self.channel)
         try:
             normalized_notes = _NOTES.validate_python(notes)
             normalized_mode = _WRITE_MODE.validate_python(mode)
+            if normalized_mode == "replace":
+                for i, note in enumerate(normalized_notes):
+                    if note._source is None:
+                        continue
+                    pattern, channel, index, original = note._source
+                    if pattern == self.pattern and channel == self.channel:
+                        normalized_notes[i] = schemas.EditedNote(
+                            **{k: getattr(note, k) for k in Note.model_fields}, index=index, original=original,
+                        )
         except ValidationError as exc:
             raise errors.invalid_argument("Track.write", str(exc)) from None
-        target = Target(pattern=self.pattern, channel=self.channel)
-        return self._fl._session.write_notes(target, normalized_notes, normalized_mode)
+        return target, normalized_notes, normalized_mode
 
     def notes(self) -> list[Note]:
         """The notes on this track's pattern, read as fl's own description says: those in
         the song FL opened, with this session's writes applied."""
         target = Target(pattern=self.pattern, channel=self.channel)
-        return self._fl._session.read_notes(target)
+        return _from_roll(self.pattern, self.channel, self._fl._session.read_notes(target))
 
 
 class Effect(MixerEffect):

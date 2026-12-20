@@ -9,9 +9,12 @@ must NOT divert it (the pyscript/spool lane is TARGET-BLIND, dogfood docs/21 A12
 from __future__ import annotations
 
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
+import flpkit
 import pytest
+from flpkit.formats.notes import Note as FileNote
 from session_fakes import (
     FIVE_CHANNEL_PROJECT,
     HELLO,
@@ -27,7 +30,8 @@ from session_fakes import (
     snapshot_answer,
 )
 
-from fl_mcp import errors, flp
+from fl_mcp import errors, flp, sdk, theory
+from fl_mcp.kernel import wire
 from fl_mcp.schemas import Note, Target, WriteResult
 from fl_mcp.session import FLSession, NotePlaneUnavailable, WriteRejected
 
@@ -75,6 +79,41 @@ def test_notes_go_project_write_even_when_control_is_connected(project, no_reloa
     assert write[0] == TARGET and write[3:] == ("merge", "project-write", 0)
     assert keys(write[2]) == keys(NOTES), "the recorded state is the file's readback"
     assert no_reload == [True]
+
+
+def test_edits_keep_performance_data_through_the_kernel_and_file_lane(project, no_reload):
+    originals = [
+        FileNote(53, 0, 1, 100 / 127, fine_pitch=114, release=52, midi_channel=3, mod_x=77),
+        FileNote(53, 0, 1, 100 / 127, fine_pitch=128, release=77, mod_y=33),
+    ]
+    flpkit.write_notes(project, originals, channel=0, pattern=1, mode="replace")
+    session, _ = make_session(control=live_template(), project=project)
+
+    class LocalKernel:
+        def read_notes(self, target):
+            return session.read_notes(target)
+
+        def write_notes(self, *args):
+            call = wire.encode_call("write_notes", args, {})
+            return session.write_notes(**wire.decode_call(wire.parse_from_kernel(wire.encode(call))))
+
+    track = sdk.Track(sdk.FL(LocalKernel()), 0)
+    notes = track.notes()
+    assert notes[0] == notes[1] and notes[0].model_dump() == notes[1].model_dump()
+    edited = theory.transpose(notes[::-1], 12)
+    edited[0].velocity = 90 / 127
+    track.write([*edited, Note(36, 1, 0)], mode="replace")
+    target = flpkit.Target(pattern=1, channel=0)
+    result = flpkit.codec.read(project, flpkit.NotesFormat(), target)
+    assert result[:2] == [
+        replace(originals[1], key=65, velocity=90 / 127),
+        replace(originals[0], key=65),
+    ]
+    assert result[2].key == 36 and result[2].release == FileNote(36, 1, 0).release
+    before = project.read_bytes()
+    with pytest.raises(WriteRejected, match="original note changed"):
+        track.write(notes, mode="replace")
+    assert project.read_bytes() == before and no_reload == [True]
 
 
 def test_notes_without_a_project_raise_even_when_control_is_connected(no_reload):
@@ -231,6 +270,20 @@ def test_read_notes_prefers_the_store(monkeypatch, project):
     session, _ = make_session(store=store, project=project)
 
     assert session.read_notes(TARGET) == NOTES
+
+
+def test_selected_rolls_overlay_the_file_including_clears(monkeypatch, project):
+    _one_file_note(monkeypatch, 127)
+    session, store = make_session(project=project)
+    saved = Target(pattern=1, channel=0)
+    added = Target(pattern=2, channel=1)
+    assert session.scene_rolls([1]) == [(1, 0, session.read_notes(saved))]
+    store.record_write(saved, session.read_notes(saved), [], "replace", "bridge", 1)
+    store.record_write(added, [], NOTES, "replace", "bridge", 2)
+    assert session.scene_rolls([1]) == []
+    assert session.scene_rolls([1, 2], channel=0) == []
+    assert session.scene_rolls() == [(2, 1, NOTES)]
+    assert session.scene_rolls([2], channel=1) == [(2, 1, session.read_notes(added))]
 
 
 def _one_file_note(monkeypatch, velocity: int) -> None:

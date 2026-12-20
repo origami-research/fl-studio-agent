@@ -26,6 +26,16 @@ def test_the_run_description_fits_claude_codes_limit():
     assert server.run_description(fl_license=FLLicense.LICENSED) == DESCRIPTION
 
 
+def test_clients_that_forward_one_paragraph_get_the_whole_manual():
+    # Claude Code 2.1.351 sent only the text before the first blank line.
+    for license in (FLLicense.LICENSED, FLLicense.TRIAL, None):
+        description = server.run_description(fl_license=license)
+        assert not re.search(r"\n\s*\n", description)
+        if license is not None:
+            assert manual.PATTERN_EXAMPLE in description
+            assert "p.notes()" in description and 't.write(notes, mode="replace")' in description
+
+
 def _public(owner: object, prefix: str) -> set[str]:
     """The members the class defines for the model; pydantic's own (``model_config``, which it
     writes into a model's class) are its API, not the SDK's."""
@@ -132,3 +142,22 @@ def test_checked_in_reference_is_generated_from_the_docstrings():
     assert REFERENCE.read_text() == manual.reference_markdown(), (
         "docs/sdk-reference.md is stale; regenerate: uv run python -m fl_mcp.manual > ../docs/sdk-reference.md"
     )
+
+
+def test_short_signatures_keep_required_keyword_boundaries():
+    for group in manual.AREAS.values():
+        for entry in group:
+            obj = manual.member(entry)
+            if entry == "Note" or isinstance(obj, property):
+                continue
+            required = [p for p in inspect.signature(obj).parameters.values()
+                        if p.name != "self" and p.default is p.empty]
+            keywords = [p.name for p in required if p.kind is p.KEYWORD_ONLY]
+            if keywords:
+                assert "*, " + ", ".join(keywords) in manual._short(entry), entry
+
+
+def test_guide_help_reads_an_existing_pattern():
+    arrangement = next(g for g in guides.load() if g.name == "arrangement")
+    assert "help(fl.pattern().automate)" in arrangement.body
+    assert "help(fl.new_pattern(" not in arrangement.body

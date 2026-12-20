@@ -27,7 +27,7 @@ Planning leaves FL alone. Placement writes to the open song, so a separate proje
 
 ## Automation
 `Pattern.automate` draws a control's moves over bars, such as a channel's volume or an instrument parameter (find one with `fl.channel(ch).params("cutoff")`).
-It plays the automated bars in real time twice, and each `run` call has a time limit (`help(fl.new_pattern("name").automate)`).
+It plays the automated bars in real time twice, and each `run` call has a time limit (`help(fl.pattern().automate)`).
 A control holds the value its last move left it at.
 
 ## Timing and velocity

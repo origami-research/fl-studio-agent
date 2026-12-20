@@ -34,7 +34,7 @@ DESCRIPTION_MAX_CHARS = 4_096
 AREAS: dict[str, tuple[str, ...]] = {
     "Read": ("fl.scene", "fl.tempo", "fl.channels", "fl.mixer", "fl.playlist", "fl.patterns"),
     "Notes": (
-        "fl.pattern", "Pattern.track", "Track.write", "Track.notes", "Note",
+        "fl.pattern", "Pattern.notes", "Pattern.edit", "Pattern.midi", "Pattern.track", "Track.write", "Track.notes", "Note",
         "theory.chord", "theory.scale", "theory.drums", "theory.transpose", "theory.quantize",
     ),
     "Sound": (
@@ -107,9 +107,9 @@ def signature(entry: str, full: bool = True) -> str:
         params = [p for p in inspect.signature(obj).parameters.values() if p.name != "self"]
     if full:
         return f"{shown}({', '.join(_parameters(params))}){_returns(entry)}"
-    required = [p.name for p in params if p.default is p.empty]
+    required = [p.replace(annotation=p.empty) for p in params if p.default is p.empty]
     more = ["..."] if len(required) < len(params) else []
-    return f"{shown}({', '.join(required + more)})"
+    return f"{shown}({', '.join(_parameters(required) + more)})"
 
 
 def _parameters(params: list[inspect.Parameter]) -> list[str]:
@@ -150,15 +150,15 @@ def sdk_index(fl_license: FLLicense) -> str:
 
 # What run is, true with or without an FL session and on every host; the fields are the
 # run's own values (create_server fills them from the host), so no number here can drift.
-KERNEL = """Run Python in a persistent kernel, like a notebook cell; variables and imports persist between calls.
-The working directory is your workspace{confined}; files there last for the session.
-open(), subprocess, `!cmd` and `%pip install` work, and the internet is reachable.
-Pre-bound: {prebound}; a trailing expression is shown.
+KERNEL = """Run Python. Variables and imports persist. The last expression is shown.
+Pre-bound: {prebound}.
+{session}
+Working directory: session workspace{confined}.
+Supports open(), subprocess, `!cmd`, `%pip install` and internet access.
 Installed: {installed}.
-
 Returns {{outcome, stdout, result | traceback, actions, images}}.
-outcome is ok, error, interrupted (the call reached its {budget:g} s limit and stopped; variables are kept) or kernel_lost (variables gone, files kept).
-Images show as in a notebook: end with a figure or PIL image, call display(...), or leave figures open; at most {images} per call."""
+outcome is ok, error, interrupted (hit its {budget:g} s limit, variables kept) or kernel_lost (variables lost).
+Images: display(...), a final figure or PIL image, or open figures (at most {images} per call)."""
 
 CONFINED = ", the only place your code can write"
 
@@ -168,12 +168,21 @@ INSTALLED = ("numpy", "scipy", "soundfile", "librosa", "matplotlib", "pyloudnorm
 # With an FL session: what fl adds to a call, and facts about the session the model cannot
 # guess. Nothing about how to work: the brief and the model own the musical choices and the
 # workflow (owner, 2026-11-15).
-SESSION = """actions lists what FL did, one sentence per change, even when the cell failed.
-Time in fl calls counts toward the limit: a cell stops between fl calls, and an fl call that cannot finish in the time left, such as a long render, is refused before it starts, so split long work across calls.
+PATTERN_EXAMPLE = """p = fl.pattern(1)
+# p.notes() is a dict[int, list[Note]] keyed by occupied channel index.
+with p.edit() as rolls:  # same shape, writes changes on normal exit
+    print(rolls)  # compact counts, MIDI key and velocity ranges per channel
+    for channel, notes in rolls.items():
+        for n in notes: n.velocity *= 0.9
+print(p.notes())  # read back"""
 
-Good to know:
-- print(fl.scene()) shows the whole project in one digest: patterns, channels, playlist and mixer.
-- You hear by measuring: fl.meters() takes seconds, a render plays in real time."""
+SESSION = f"""{PATTERN_EXAMPLE}
+t = p.track(0)  # t.notes() reads. t.write(notes) adds. t.write(notes, mode="replace") replaces.
+Note takes MIDI key, start and length in beats, velocity and pan in 0..1. New notes reset fine pitch.
+p.midi("loop.mid") exports occupied channels as tracks, rereads and verifies all events and tempo.
+print(fl.scene()) summarizes the song. fl.channels, fl.patterns and fl.tempo are values.
+fl.meters() takes seconds. Renders run in real time. One mix returns a path.
+actions lists changes even on error. FL calls can be refused near the time limit."""
 
 NO_SESSION = (
     "This kernel has no FL Studio session. You can use fl.guide(), fl.search_sfx() "
@@ -183,10 +192,7 @@ NO_SESSION = (
     "on workspace files. Live calls and library access are unavailable. The actions list stays empty."
 )
 
-GUIDES = (
-    "Guides: optional reference on techniques and how this environment works, each with a worked "
-    'example; fl.guide("{first}") prints one:'
-)
+GUIDES = 'Optional examples via fl.guide("{first}").'
 
 
 def tool_description(*, fl_license: FLLicense | None, confined: bool, run_budget: float) -> str:
@@ -195,21 +201,21 @@ def tool_description(*, fl_license: FLLicense | None, confined: bool, run_budget
     None: no session) the session facts and the index of what that FL can use, and in both
     cases the guide index."""
     found = guides.load()
-    kernel = KERNEL.format(
-        confined=CONFINED if confined else "", installed=", ".join(INSTALLED), budget=run_budget,
-        images=MAX_IMAGES, prebound=", ".join(name for name in new_namespace(None) if not name.startswith("_")),
-    )
+    # Some clients forward just the first paragraph. Keep the SDK and guides in it.
     if fl_license is not None:
         fl_doc = " ".join(inspect.getdoc(sdk.FL).split())
         session = (
-            f"{SESSION}\n\n"
-            f"fl: {fl_doc} help(fl.render) gives a member's arguments, defaults, results and "
-            f"limits.\n{sdk_index(fl_license)}"
+            f"{SESSION}\n"
+            f"fl: {fl_doc} Use help(fl.render) for arguments, results and limits.\n{sdk_index(fl_license)}"
         )
     else:
-        session = f"\n{NO_SESSION}"
+        session = NO_SESSION
+    kernel = KERNEL.format(
+        session=session, confined=CONFINED if confined else "", installed=", ".join(INSTALLED), budget=run_budget,
+        images=MAX_IMAGES, prebound=", ".join(name for name in new_namespace(None) if not name.startswith("_")),
+    )
     guide_lines = "\n".join(f"  {line}" for line in guides.index(found).splitlines())
-    return f"{kernel}\n{session}\n\n{GUIDES.format(first=found[0].name)}\n{guide_lines}"
+    return f"{kernel}\n{GUIDES.format(first=found[0].name)}\n{guide_lines}"
 
 
 def reference_markdown() -> str:

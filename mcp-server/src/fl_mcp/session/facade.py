@@ -27,7 +27,6 @@ from fl_mcp.contract import (
     ENV_AGENT_PROJECT,
     ENV_SPOOL_ROOT,
     FLLicense,
-    SceneNotesResult,
     SceneSummary,
     fl_license_from_env,
 )
@@ -56,6 +55,7 @@ from fl_mcp.schemas import (
     ChannelSound,
     CheckResult,
     DoctorReport,
+    EditedNote,
     HelloEvent,
     LoadKind,
     MixerEffect,
@@ -65,6 +65,7 @@ from fl_mcp.schemas import (
     Note,
     NoteWriteMode,
     PatternInfo,
+    PianoRoll,
     PlacedClip,
     PlaylistClip,
     PluginParam,
@@ -367,7 +368,7 @@ class FLSession:
 
     # -- notes ----------------------------------------------------------------
 
-    def write_notes(self, target: Target, notes: list[Note], mode: NoteWriteMode) -> WriteResult:
+    def write_notes(self, target: Target, notes: list[EditedNote | Note], mode: NoteWriteMode) -> WriteResult:
         with self._write_guard("write_notes"):
             self._require_note_path()
             # The concurrency rule (docs/27 §5): never clobber a mid-edit user
@@ -825,11 +826,13 @@ class FLSession:
             )
         )
 
-    def scene_notes(self, channel: int | None = None, pattern: int | None = None) -> SceneNotesResult:
-        """fl.scene("notes"): every note FL has, by channel and pattern, optionally one of each."""
+    def scene_rolls(
+        self, patterns: list[int] | None = None, channel: int | None = None
+    ) -> list[PianoRoll]:
+        """Exact occupied rolls, grouped by pattern and channel for the kernel."""
         self._scene_project()
-        rows = scene.rows_from_notes(self.all_notes())
-        return SceneNotesResult.model_validate({"notes": scene.notes_detail(rows, channel, pattern)})
+        rolls = note_ops.all_notes(self, patterns=None if patterns is None else set(patterns), channel=channel)
+        return [(p, c, notes) for (p, c), notes in sorted(rolls.items()) if notes]
 
     def _scene_project(self) -> Path:
         """The song's layout (playlist, notes nobody wrote this session) is read from the

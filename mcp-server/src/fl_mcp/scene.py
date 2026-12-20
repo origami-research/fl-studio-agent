@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from . import flp
-from .schemas import Channel, MixerTrack, Note, PatternInfo, PlaylistClip
+from .schemas import Channel, MixerTrack, Note, PatternInfo, PianoRoll, PlaylistClip
 
 
 @dataclass(frozen=True)
@@ -429,21 +429,18 @@ def _mixer_track(track: MixerTrack) -> dict[str, Any]:
     }
 
 
-def notes_detail(
-    rows: Sequence[SceneRow], channel: int | None = None, pattern: int | None = None
-) -> list[dict[str, Any]]:
-    """Note-level data, for the cases that genuinely need it."""
-
+def notes_detail(rolls: Sequence[PianoRoll]) -> list[dict[str, Any]]:
+    """The analysis view of the exact piano rolls, in the same units as SceneRow."""
     return [
         {
-            "channel": r.channel,
-            "pattern": r.pattern,
-            "key": note_name(r.midi),
-            "midi": r.midi,
-            "start": r.start_beat,
-            "length": r.length_beats,
-            "velocity": round(r.velocity / 127, 2),  # SceneRow velocity is 0-127
+            "channel": channel,
+            "pattern": pattern,
+            "key": note_name(note.key),
+            "midi": note.key,
+            "start": note.start,
+            "length": note.length,
+            "velocity": round(round(note.velocity * 127) / 127, 2),
         }
-        for r in rows
-        if (channel is None or r.channel == channel) and (pattern is None or r.pattern == pattern)
+        for pattern, channel, notes in rolls
+        for note in notes
     ]

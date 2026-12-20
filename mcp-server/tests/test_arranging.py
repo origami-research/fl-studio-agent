@@ -3,7 +3,7 @@
 import pytest
 from sdk_fakes import StudioFake
 
-from fl_mcp import sdk
+from fl_mcp import errors, manual, sdk, theory
 from fl_mcp.kernel.cell import new_namespace, run_cell
 from fl_mcp.schemas import Note, PlaylistClip
 from fl_mcp.store import Store
@@ -21,6 +21,213 @@ def fl(tmp_path):
 
 def section(**edits):
     return {"name": "A", "bars": 2, **edits}
+
+
+def test_plan_reads_only_selected_rolls_and_one_rack_per_plan(fl, monkeypatch):
+    host = fl._session
+    reads, racks = [], []
+    scene_rolls, names = host.scene_rolls, host.channel_names
+
+    def rolls(patterns=None, channel=None):
+        reads.append(patterns)
+        return scene_rolls(patterns, channel)
+
+    def channels():
+        racks.append(True)
+        return names()
+
+    fl.pattern(1).track("Snare").write([Note(42, 0, 0, 0.652, 0.35, 7)])
+    monkeypatch.setattr(host, "scene_rolls", rolls)
+    monkeypatch.setattr(host, "channel_names", channels)
+    monkeypatch.setattr(host, "read_notes", lambda *_: pytest.fail("reread a single roll"))
+    plan = fl.arrange(1, [section(channels=["Kick", "Snare"]), section()])
+    assert reads == [[1]] and len(racks) == 1
+    assert plan.sections[0].tracks[1][0] == Note(42, 0, 0, 0.652, 0.35, 7)
+    assert "1-2 A" in repr(plan.sections) and "Note(" not in repr(plan.sections)
+
+
+def test_note_overview_keeps_the_rows_and_pattern_selection(fl):
+    ns = new_namespace(fl)
+    result = run_cell('score = fl.scene("notes")\nscore', ns)
+    assert result.outcome == "ok" and "6 notes by pattern {1: 2, 2: 4}" in result.result
+    assert "SceneNote(" not in result.result
+    assert len(ns["score"].notes) == 6
+    assert fl.scene("notes", channel="Pad", pattern=2).notes == ns["score"].notes[2:]
+    assert not fl.scene("notes", channel="Pad", pattern=1).notes
+
+
+def test_pattern_notes_are_exact_independent_snapshots(fl):
+    pattern = fl.pattern(1)
+    pattern.track("Snare").write([Note(36, 0, 0, 0.652, 0.35, 7)])
+    rolls = pattern.notes()
+    assert rolls == {i: pattern.track(i).notes() for i in (0, 1)}
+    header, columns, kick, snare = repr(rolls).splitlines()
+    assert header.startswith("3 notes") and columns.split() == ["channel", "count", "MIDI", "velocity"]
+    assert kick.split() == ["0", "2", "36-37", "76-102"]
+    assert snare.split() == ["1", "1", "36-36", "83-83"]
+    rolls[1][0].pan = 1
+    assert pattern.notes()[1][0].pan == 0.35
+    pattern.track(0).write([], mode="replace")
+    assert set(pattern.notes()) == {1} and len(rolls[0]) == 2
+    with pytest.raises(KeyError, match=r"channel 0.*\[1\].*write"):
+        pattern.notes()[0]
+    assert repr(fl.new_pattern("Empty").notes()) == "No notes in this pattern."
+
+
+def test_run_description_edits_sparse_channels_and_reads_back_in_one_call(fl):
+    p = fl.pattern(1)
+    p.track(0).write([], mode="replace")
+    p.track(1).write([Note(60, 0, 1, 0.5)])
+    p.track(14).write([Note(72, 2, 0.5, 1)])
+    before = p.notes()
+    out = run_cell(manual.PATTERN_EXAMPLE, new_namespace(fl))
+    assert out.outcome == "ok", out.traceback
+    assert p.notes() == {1: [Note(60, 0, 1, 0.45)], 14: [Note(72, 2, 0.5, 0.9)]}
+    assert out.stdout.strip() == f"{before!r}\n{p.notes()!r}"
+
+
+def test_edit_writes_only_changed_channels_and_accepts_transposed_copies(fl, monkeypatch):
+    p = fl.pattern(1)
+    p.track(1).write([Note(60, 0, 1, 0.4)])
+    host = fl._session
+    writes = []
+    write = host.write_notes
+
+    def record(target, notes, mode):
+        writes.append((target.pattern, target.channel, mode))
+        return write(target, notes, mode)
+
+    monkeypatch.setattr(host, "write_notes", record)
+    before = p.notes()
+    with p.edit() as rolls:
+        for notes in rolls.values():
+            for n in notes:
+                n.velocity = min(n.velocity, 90 / 127)
+    assert writes == [(1, 0, "replace")]
+    after = p.notes()
+    assert [n.velocity for n in after[0]] == [90 / 127, 0.6]
+    assert after[1] == before[1]
+    with p.edit() as rolls:
+        rolls[1] = theory.transpose(rolls[1], 12)
+        rolls[0][1].pan = 0.8
+    assert writes[1:] == [(1, 0, "replace"), (1, 1, "replace")]
+    assert p.notes()[1][0].key == 72 and p.notes()[0][1].pan == 0.8
+    with p.edit():
+        pass
+    assert len(writes) == 3
+
+
+def test_edit_validates_the_whole_pattern_before_first_write(fl):
+    p = fl.pattern(1)
+    p.track(1).write([Note(60, 0, 1)])
+    before = p.notes()
+    with pytest.raises(errors.ToolError, match="velocity"), p.edit() as rolls:
+        rolls[0][0].key += 1
+        rolls[1][0].velocity = 90
+    with pytest.raises(RuntimeError, match="stop"), p.edit() as rolls:
+        rolls[0][0].key += 1
+        raise RuntimeError("stop")
+    assert p.notes() == before
+
+
+def test_edit_refuses_to_overwrite_a_roll_changed_during_the_block(fl):
+    p = fl.pattern(1)
+    p.track(1).write([Note(60, 0, 1)])
+    before = p.notes()
+    with pytest.raises(ValueError, match="Channel 1 changed"), p.edit() as rolls:
+        rolls[0][0].key += 1
+        rolls[1][0].key += 1
+        p.track(1).write([Note(61, 1, 1)])
+    after = p.notes()
+    assert after[0] == before[0]
+    assert [n.key for n in after[1]] == [60, 61]
+
+
+def test_edit_stops_on_a_short_write_without_reapplying_earlier_changes(fl, monkeypatch):
+    p = fl.pattern(1)
+    for channel in (1, 14):
+        p.track(channel).write([Note(60, 0, 1)])
+    host = fl._session
+    write = host.write_notes
+    writes = []
+
+    def drop_one(target, notes, mode):
+        writes.append(target.channel)
+        return write(target, notes[:-1] if target.channel == 1 else notes, mode)
+
+    monkeypatch.setattr(host, "write_notes", drop_one)
+    problem = r"pattern 1, channel 1.*count of 1, got 0.*Skipped the remaining edits \(1\)"
+    with pytest.raises(ValueError, match=problem), p.edit() as rolls:
+        for notes in rolls.values():
+            notes[0].key += 1
+    assert writes == [0, 1]
+    after = p.notes()
+    assert after[0][0].key == 37 and 1 not in after and after[14][0].key == 60
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.clear(),
+    lambda r: r[0].pop(),
+    lambda r: r[0].reverse(),
+    lambda r: r[0].__setitem__(0, Note(36, 0, 0.25)),
+])
+def test_edit_refuses_lost_note_identity(fl, change):
+    p = fl.pattern(1)
+    before = p.notes()
+    with pytest.raises(ValueError, match=r"Track\.write"), p.edit() as rolls:
+        change(rolls)
+    assert p.notes() == before
+
+
+def test_pattern_midi_keeps_midi_keys_tempo_and_occupied_rolls(fl, tmp_path):
+    import mido
+
+    pattern = fl.pattern(1)
+    pattern.track("Snare").write([Note(60, 0.5, 0, 95 / 127)])
+    before = pattern.notes()
+    path = tmp_path / "roll.mid"
+    assert pattern.midi(path) == path
+    song = mido.MidiFile(path, charset="utf-8")
+    assert song.type == 1 and pattern.notes() == before
+    assert mido.tempo2bpm(song.tracks[0][0].tempo) == pytest.approx(fl.tempo, abs=0.001)
+    assert [t.name for t in song.tracks[1:]] == ["Kick", "Snare"]
+    ppq = song.ticks_per_beat
+    assert [(m.note, m.velocity, m.time) for m in song.tracks[2] if not m.is_meta] == [
+        (60, 95, ppq // 2), (60, 0, 1),
+    ]
+    for track in song.tracks:
+        assert sum(m.time for m in track) == pattern.beats * ppq
+    with pytest.raises(FileExistsError):
+        pattern.midi(path)
+    with pytest.raises(ValueError, match="no notes"):
+        fl.new_pattern("Empty").midi(tmp_path / "empty.mid")
+    assert not (tmp_path / "empty.mid").exists()
+
+
+def test_midi_checks_the_saved_file_and_removes_only_its_own_failed_export(fl, tmp_path, monkeypatch):
+    import mido
+
+    path = tmp_path / "one.mid"
+    pattern = fl.pattern(1)
+    pattern.midi(path)
+    single = mido.MidiFile(path, charset="utf-8")
+    assert single.type == 0 and single.tracks[0].name == "Kick"
+    original = path.read_bytes()
+    save = mido.MidiFile.save
+
+    def wrong_tempo(song, file):
+        tempo = next(m for m in song.tracks[0] if m.type == "set_tempo")
+        tempo.tempo += 1
+        save(song, file=file)
+        tempo.tempo -= 1
+
+    monkeypatch.setattr(mido.MidiFile, "save", wrong_tempo)
+    with pytest.raises(FileExistsError):
+        pattern.midi(path)
+    assert path.read_bytes() == original
+    with pytest.raises(OSError, match="MIDI readback"):
+        pattern.midi(tmp_path / "wrong.mid")
+    assert not (tmp_path / "wrong.mid").exists()
 
 
 def test_layered_parts_keep_microtiming_color_and_independent_periods(fl):
