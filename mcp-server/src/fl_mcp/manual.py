@@ -264,7 +264,7 @@ def _shapes() -> list[type]:
 def _type_name(annotation: Any) -> str:
     if isinstance(annotation, type):
         return annotation.__name__
-    return re.sub(r"\b(?:typing|fl_mcp(?:\.\w+)*)\.", "", str(annotation))
+    return re.sub(r"\b(?:typing|pathlib|fl_mcp)(?:\.\w+)*\.", "", str(annotation))
 
 
 def _short(entry: str) -> str:

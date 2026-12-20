@@ -124,6 +124,10 @@ def test_the_description_lists_every_guide():
         assert f"{guide.name}  " in DESCRIPTION and guide.description in DESCRIPTION, guide.name
 
 
+def test_nested_paths_use_the_same_public_name_as_standalone_paths():
+    assert manual._type_name(dict[str, Path]) == "dict[str, Path]"
+
+
 def test_checked_in_reference_is_generated_from_the_docstrings():
     assert REFERENCE.read_text() == manual.reference_markdown(), (
         "docs/sdk-reference.md is stale; regenerate: uv run python -m fl_mcp.manual > ../docs/sdk-reference.md"

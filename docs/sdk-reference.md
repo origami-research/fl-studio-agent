@@ -760,7 +760,7 @@ Fields: index: int, path: Path, overlap: float, similarity: float | None.
 A portable folder of WAVs. files and missing map labels to files and reasons.
 manifest is a JSON file with the labels, sources and hashes. Reopen with fl.open_bank.
 
-Fields: manifest: Path, files: dict[str, pathlib._local.Path], missing: dict[str, str].
+Fields: manifest: Path, files: dict[str, Path], missing: dict[str, str].
 
 ### `ChannelLevels`
 
