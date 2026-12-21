@@ -137,7 +137,7 @@ def run_cell(code: str, namespace: dict[str, Any]) -> RunResult:
             stdout=_bounded(output.getvalue()),
             traceback=_bounded(_model_traceback(exc) + _fix(exc, code, namespace)),
             actions=[],
-        ).with_images(shown.images, shown.dropped)
+        ).with_media(shown.images, shown.dropped, [])
     finally:
         displays.current = None
     return RunResult(
@@ -145,7 +145,7 @@ def run_cell(code: str, namespace: dict[str, Any]) -> RunResult:
         stdout=_bounded(output.getvalue()),
         result=None if result is None else _bounded(repr(result)),
         actions=[],
-    ).with_images(shown.images, shown.dropped)
+    ).with_media(shown.images, shown.dropped, shown.clips)
 
 
 def _model_traceback(exc: BaseException) -> str:

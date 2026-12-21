@@ -1,7 +1,6 @@
 """run shows images like a notebook, within caps the server enforces.
 
-The model cannot hear a render but can look at a picture of it, and at any plot its own
-code draws. These tests pin how a cell shows an image, the caps that bound what one run
+Any model with image support can see a spectrogram or a plot its own code draws. These tests pin how a cell shows an image, the caps that bound what one run
 costs in tokens, and that the server takes no image from the kernel on its word.
 """
 
@@ -145,7 +144,7 @@ def test_real_matplotlib_shows_through_the_backend_the_kernel_sets():
 def _done_with(image: display.ShownImage) -> bytes:
     from fl_mcp.contract import RunResult
 
-    return wire.encode(wire.Done.of(RunResult(outcome="ok", stdout="", actions=[]).with_images([image], 0)))
+    return wire.encode(wire.Done.of(RunResult(outcome="ok", stdout="", actions=[]).with_media([image], 0, [])))
 
 
 def test_the_server_refuses_an_image_whose_header_disagrees_with_its_claim():

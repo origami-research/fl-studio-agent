@@ -548,6 +548,17 @@ channels with notes in those bars are recorded (and only the mixer tracks they
 feed); the list's ``.skipped`` names the rest by index. ``stems=["Bass", 3]``
 records exactly those channels, each alone, notes or not.
 
+### `fl.listen(take: str | Path | Sound, *, before: str | Path | Sound | None = None, reference: str | Path | Sound | None = None, start: float = 0, seconds: float | None = None, tempo: float | None = None, attach: bool = False) -> ListeningReport`
+
+Check a render or file against an earlier take or reference without playing it.
+start and seconds select the same passage in each file, in seconds. By default
+use the full recording, excluding a Render's capture tail. Compare aligned edits
+of equal length. Tempo defaults to each Render's tempo. change_at locates
+the largest level-matched waveform difference in seconds from file start.
+For clients that accept MCP audio, attach=True sends up to 10 seconds per WAV
+in before, take, reference order, level matched when all have measurable LUFS.
+Measurements always describe the originals. See fl.guide("listening").
+
 ### `fl.read_wav(path: str | Path | Sound) -> tuple[np.ndarray, int]`
 
 Audio's samples, float (frames, channels), and its sample rate: a render, an
@@ -882,6 +893,17 @@ Fields: start_bar: int, bars: int, seconds: float, master_peak_dbfs: float | Non
 The stems a render recorded, one Render each, and ``skipped``: the channels it
 left out because they have no notes in the bars it played.
 
+### `ListeningReport`
+
+Measurements within the selected window. Add start to peak_at for file time.
+change is take minus before. gap and previous_gap are take and before minus
+reference. change_at is the file time of the strongest quarter second of
+the waveform difference after matching levels. residual_dbfs is its RMS.
+Both are absent for identical or unaligned formats. clip_gain_db applies
+only to attached WAVs.
+
+Fields: start: float, take: AudioReport, before: AudioReport | None, reference: AudioReport | None, change: Difference | None, gap: Difference | None, previous_gap: Difference | None, change_at: float | None, residual_dbfs: float | None, clip_gain_db: dict[str, float].
+
 ### `AudioReport`
 
 Acoustic measurements of one render, audio file or library sample, from fl.analyze.
@@ -994,7 +1016,7 @@ Fields: channel: int, name: str, sounded: bool | None, peak_dbfs: float | None, 
 
 - [`arrangement`](../mcp-server/src/fl_mcp/guides/arrangement.md): Arrange existing loops into sections, place clips and record automation.
 - [`chops`](../mcp-server/src/fl_mcp/guides/chops.md): Sampling, chopping a kit, matching groove and transcribing a melody to MIDI.
-- [`listening`](../mcp-server/src/fl_mcp/guides/listening.md): Reference matching, level-matched previews, low-end overlap and spectrograms.
+- [`listening`](../mcp-server/src/fl_mcp/guides/listening.md): Check an edit, compare a reference, attach WAV excerpts and inspect spectra.
 - [`mixing`](../mcp-server/src/fl_mcp/guides/mixing.md): How levels, panning, sends and effects are set from code.
 - [`sidechain`](../mcp-server/src/fl_mcp/guides/sidechain.md): Ducking one part under another, such as the kick, with drawn automation.
 - [`sounds`](../mcp-server/src/fl_mcp/guides/sounds.md): Finding local sounds and online sound effects, hearing and loading them.

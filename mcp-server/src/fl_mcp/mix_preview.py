@@ -49,10 +49,14 @@ def _measure(take: Sample) -> AudioReport:
     return report
 
 
-def _matched(takes: dict[str, tuple[Sample, AudioReport]]) -> list[Path]:
+def match_target(reports: Sequence[AudioReport]) -> float:
     # Attenuate only. Leave one 16-bit step below full scale for output rounding.
     ceiling = 20 * math.log10(1 - 2**-15)
-    target = min(r.integrated_lufs + min(0, ceiling - r.true_peak_dbtp) for _, r in takes.values())
+    return min(r.integrated_lufs + min(0, ceiling - r.true_peak_dbtp) for r in reports)
+
+
+def _matched(takes: dict[str, tuple[Sample, AudioReport]]) -> list[Path]:
+    target = match_target([r for _, r in takes.values()])
     directory = sample_files.folder("mix")
     paths = []
     for label, (take, report) in takes.items():

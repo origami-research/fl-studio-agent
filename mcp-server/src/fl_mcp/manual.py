@@ -53,7 +53,7 @@ AREAS: dict[str, tuple[str, ...]] = {
         "fl.set_tempo", "fl.new_pattern", "Pattern.rename", "Pattern.clear", "Pattern.place", "Playlist.place",
         "fl.arrange", "Arrangement.sections", "Arrangement.midi", "Arrangement.place", "Pattern.automate",
     ),
-    "Hear": ("fl.meters", "fl.render", "fl.read_wav", "fl.analyze", "fl.compare", "fl.level_match", "fl.match_reference", "fl.duck"),
+    "Hear": ("fl.meters", "fl.render", "fl.listen", "fl.read_wav", "fl.analyze", "fl.compare", "fl.level_match", "fl.match_reference", "fl.duck"),
     "Project": ("fl.save", "fl.undo", "fl.draft"),
     "Guides": ("fl.guide",),
 }
@@ -156,7 +156,7 @@ Pre-bound: {prebound}.
 Working directory: session workspace{confined}.
 Supports open(), subprocess, `!cmd`, `%pip install` and internet access.
 Installed: {installed}.
-Returns {{outcome, stdout, result | traceback, actions, images}}.
+Returns {{outcome, stdout, result | traceback, actions, images, audio}}.
 outcome is ok, error, interrupted (hit its {budget:g} s limit, variables kept) or kernel_lost (variables lost).
 Images: display(...), a final figure or PIL image, or open figures (at most {images} per call)."""
 
@@ -188,7 +188,7 @@ actions lists changes even on error. FL calls can be refused near the time limit
 NO_SESSION = (
     "This kernel has no FL Studio session. You can use fl.guide(), fl.search_sfx() "
     "for online effects, and fl.read_wav(), fl.sample(), fl.preview_samples(), "
-    "fl.collect_samples(samples), fl.open_bank(), fl.analyze(), fl.compare(), "
+    "fl.collect_samples(samples), fl.open_bank(), fl.listen(), fl.analyze(), fl.compare(), "
     "fl.level_match(), fl.match_reference() and fl.duck() "
     "on workspace files. Live calls and library access are unavailable. The actions list stays empty."
 )

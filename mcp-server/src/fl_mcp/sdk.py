@@ -30,13 +30,14 @@ from pydantic import (
     model_validator,
 )
 
-from fl_mcp import arranging, errors, guides, mix_preview, sample_files, sample_preview, scene, sfx
+from fl_mcp import arranging, errors, guides, listening, mix_preview, sample_files, sample_preview, scene, sfx
 from fl_mcp.arranging import Section
 from fl_mcp.audio import analyze_samples, compare_samples, read_wav
 from fl_mcp.contract import SceneNotesResult, SceneSummary
 
 from . import schemas
 from .kernel.wire import MAX_AUDIO_BYTES
+from .listening import ListeningReport
 from .midi_export import save_midi
 from .mix_preview import DuckPreview, ReferenceMatch
 from .sample_files import SampleBank
@@ -886,6 +887,27 @@ class FL:
         samples are reported by label and left out of files.
         """
         return sample_files.open_bank(Path(manifest))
+
+    def listen(
+        self, take: str | Path | Sound, *, before: str | Path | Sound | None = None,
+        reference: str | Path | Sound | None = None, start: float = 0, seconds: float | None = None,
+        tempo: float | None = None, attach: bool = False,
+    ) -> ListeningReport:
+        """Check a render or file against an earlier take or reference without playing it.
+        start and seconds select the same passage in each file, in seconds. By default
+        use the full recording, excluding a Render's capture tail. Compare aligned edits
+        of equal length. Tempo defaults to each Render's tempo. change_at locates
+        the largest level-matched waveform difference in seconds from file start.
+        For clients that accept MCP audio, attach=True sends up to 10 seconds per WAV
+        in before, take, reference order, level matched when all have measurable LUFS.
+        Measurements always describe the originals. See fl.guide("listening").
+        """
+        sources = {"before": before, "take": take, "reference": reference}
+        try:
+            window = listening.Window(start=start, seconds=seconds, tempo=tempo, attach=attach)
+            return listening.listen(self.sample, sources, window)
+        except ValueError as exc:
+            raise errors.invalid_argument("fl.listen", str(exc)) from None
 
     def analyze(self, audio: str | Path | Sound, *, tempo: float | None = None) -> AudioReport:
         """Measure an audio file, a Render or a library sample: loudness (LUFS), 4x

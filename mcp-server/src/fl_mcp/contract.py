@@ -15,7 +15,7 @@ from mcp.server.mcpserver.tools.base import Tool
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 from fl_mcp import __version__
-from fl_mcp.kernel.display import ShownImage, describe
+from fl_mcp.kernel.display import AudioClip, ShownImage, describe
 from fl_mcp.schemas import MIXER_HEADING, mixer_line, rounded
 
 ENV_SPOOL_ROOT = "FLMCP_SPOOL_ROOT"
@@ -111,6 +111,10 @@ class RunResult(BaseModel):
     # Every fl call the cell made that FL confirmed, including those before an error.
     actions: Actions
     images: ShownImages = Field(default_factory=list)
+    audio: list[str] = Field(
+        default_factory=list, exclude_if=lambda labels: not labels, description="Labels of attached WAV clips in order.",
+    )
+    _clips: list[AudioClip] = PrivateAttr(default_factory=list)
     # The images themselves: they reach the model as MCP image content, never as text here.
     _shown: list[ShownImage] = PrivateAttr(default_factory=list)
     _dropped: int = PrivateAttr(default=0)
@@ -123,9 +127,14 @@ class RunResult(BaseModel):
     def dropped(self) -> int:
         return self._dropped
 
-    def with_images(self, shown: list[ShownImage], dropped: int) -> RunResult:
-        """This result carrying the images a cell showed, and naming them."""
-        result = self.model_copy(update={"images": describe(shown, dropped)})
+    @property
+    def clips(self) -> list[AudioClip]:
+        return self._clips
+
+    def with_media(self, shown: list[ShownImage], dropped: int, clips: list[AudioClip]) -> RunResult:
+        """Derive labels from the validated media, ignoring any labels sent by the kernel."""
+        result = self.model_copy(update={"images": describe(shown, dropped), "audio": [c.label for c in clips]})
+        result._clips = list(clips)
         result._shown, result._dropped = list(shown), dropped
         return result
 

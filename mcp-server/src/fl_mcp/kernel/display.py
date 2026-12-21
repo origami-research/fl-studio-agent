@@ -8,7 +8,7 @@ spectrogram).
 
 The kernel runs model code, so the server checks every image it receives against the
 same caps (ShownImage's validator): the header's format and size, and the byte count.
-Audio is never shown: a model cannot take it, and it is millions of tokens as text.
+Only fl.listen(attach=True) adds audio. The server wraps bounded PCM in WAV headers.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import io
 import math
 import struct
 import sys
+import wave
 from pathlib import Path
 from typing import Any, Literal
 
@@ -36,6 +37,35 @@ _JPEG_QUALITY = 85
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
 _FILE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")
+
+
+MAX_CLIPS = 3
+MAX_CLIP_SECONDS = 10
+
+
+class AudioClip(BaseModel):
+    """Only raw, interleaved 16-bit little-endian PCM crosses the kernel boundary."""
+
+    model_config = ConfigDict(ser_json_bytes="base64", val_json_bytes="base64", extra="forbid")
+
+    label: Literal["before", "take", "reference"]
+    rate: int = Field(ge=1, le=192000)
+    channels: Literal[1, 2]
+    pcm: bytes = Field(min_length=1, max_length=MAX_BYTES)
+
+    @model_validator(mode="after")
+    def _check_frames(self) -> AudioClip:
+        frames, extra = divmod(len(self.pcm), 2 * self.channels)
+        if extra or frames > MAX_CLIP_SECONDS * self.rate:
+            raise ValueError("Invalid frame count for an audio clip")
+        return self
+
+    def wav(self) -> bytes:
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as stream:
+            stream.setparams((self.channels, 2, self.rate, 0, "NONE", "not compressed"))
+            stream.writeframes(self.pcm)
+        return buffer.getvalue()
 
 
 class ShownImage(BaseModel):
@@ -128,10 +158,11 @@ def image_size(fmt: str, data: bytes) -> tuple[int, int] | None:
 
 
 class Display:
-    """The images one cell has shown so far, in order, capped at MAX_IMAGES."""
+    """Images and optional audio clips accumulated by one cell."""
 
     def __init__(self) -> None:
         self.images: list[ShownImage] = []
+        self.clips: list[AudioClip] = []
         self.dropped = 0
         # The objects themselves, not their ids: a freed temporary's id is reused by the next object.
         self._shown: list[Any] = []

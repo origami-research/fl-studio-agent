@@ -27,8 +27,7 @@ from typing import Any
 
 import pydantic_core
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.types import CallToolResult, ImageContent, TextContent
-from pydantic import BaseModel
+from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent
 
 from fl_mcp import __version__, manual
 from fl_mcp.contract import (
@@ -42,7 +41,6 @@ from fl_mcp.contract import (
 )
 from fl_mcp.errors import ToolError
 from fl_mcp.fl.paths import numba_cache_dir
-from fl_mcp.kernel.display import ShownImage
 from fl_mcp.kernel.host import RUN_BUDGET_SECONDS, KernelHost, run_budget_from_env
 from fl_mcp.kernel.launch import Workspace
 from fl_mcp.platform import PlatformUnsupportedError, platform_for
@@ -134,7 +132,7 @@ def run(code: str, ctx: Context) -> RunResult:
     # the kernel and the guide index only. The kernel is a separate process (fl_mcp.kernel,
     # docs/38) and the OS, not Python filtering, confines it to its workspace.
     ran = ctx.request_context.lifespan_context["kernel"].run(code)
-    return _with_images(ran, ran.shown)
+    return _with_media(ran)
 
 
 def run_description(
@@ -160,17 +158,20 @@ def tool_definitions() -> tuple[Any, ...]:
     return (run,)
 
 
-def _with_images(result: BaseModel, images: list[ShownImage]) -> Any:
-    """The result as the model reads it, with each image after it as MCP image
-    content: a picture the client shows the model, never base64 in the text."""
-    if not images:
+def _with_media(result: RunResult) -> Any:
+    """Send media as native MCP blocks, never base64 in the text."""
+    if not result.shown and not result.clips:
         return result
     return CallToolResult(
         content=[
             TextContent(type="text", text=pydantic_core.to_json(result, indent=2).decode()),
             *(
                 ImageContent(type="image", data=base64.b64encode(image.data).decode(), mime_type=image.mime_type)
-                for image in images
+                for image in result.shown
+            ),
+            *(
+                AudioContent(type="audio", data=base64.b64encode(clip.wav()).decode(), mime_type="audio/wav")
+                for clip in result.clips
             ),
         ],
         structured_content=result.model_dump(mode="json"),

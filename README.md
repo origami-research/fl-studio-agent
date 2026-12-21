@@ -265,7 +265,12 @@ Files and shell are plain Python in the same sandbox.
 The tool's description is the short manual: the kernel, a few facts about the session, one line per SDK area and the guides.
 In `run`, `help(fl.render)` gives any method's detail and `fl.guide("listening")` opens a guide (optional reference on techniques such as measuring a render, ducking under the kick and finding sounds); [docs/sdk-reference.md](docs/sdk-reference.md) is the same docstrings as one page.
 
-A model hears by measuring: `fl.meters()` takes seconds, and a render plays in real time.
+`fl.meters()` takes seconds. A render plays in real time.
+With two renders of the same passage, `fl.listen(edit, before=original, reference=target)` checks how the edit changed loudness and frequency balance, and locates the strongest waveform difference.
+Both comparisons are optional. The default result contains measurements only.
+If your client accepts MCP audio, `fl.listen(edit, before=original, seconds=3, attach=True)` sends the first three seconds of both recordings to the client, level matched when possible.
+Use only audio you want to share with that client and its model provider.
+
 Every result is what FL now has, so nothing needs waiting for, saving, or re-reading.
 FL's transient refusals ("operation unsafe at current time", a busy control wire) are retried inside the engine; a model sees only errors it can act on.
 Setup diagnostics are for the operator, not the model: `fl-mcp-doctor` prints the same report as JSON.

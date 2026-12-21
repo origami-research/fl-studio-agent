@@ -51,7 +51,7 @@ def test_with_no_fl_session_run_describes_the_kernel_and_the_guides_only():
     assert manual.sdk_index(FLLicense.LICENSED) not in alone and "fl.scene()" not in alone and "help(fl." not in alone
     assert "fl.guide(" in alone and all(g.name in alone for g in guides.load())
     assert set(re.findall(r"\bfl\.(\w+)", alone)) == {
-        "guide", "read_wav", "analyze", "compare", "search_sfx", "sample", "preview_samples",
+        "guide", "read_wav", "listen", "analyze", "compare", "search_sfx", "sample", "preview_samples",
         "collect_samples", "open_bank", "level_match", "match_reference", "duck",
     }
 
@@ -67,6 +67,7 @@ def test_the_workspace_only_text_is_true_of_what_works_without_fl(tmp_path, monk
     fl = sdk.FL(None)  # type: ignore[arg-type]  # no session, as in --workspace-only
     samples, rate = fl.read_wav("t.wav")
     assert samples.shape == (480, 2) and rate == 48000
+    assert fl.listen("t.wav").take.silent
     assert fl.analyze("t.wav").silent is True
     assert fl.compare("t.wav", "t.wav").lufs_delta is None
     fl.guide()

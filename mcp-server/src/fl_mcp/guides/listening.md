@@ -1,9 +1,29 @@
 ---
 name: listening
-description: Reference matching, level-matched previews, low-end overlap and spectrograms.
+description: Check an edit, compare a reference, attach WAV excerpts and inspect spectra.
 ---
 
-Rendering to a WAV lets code measure levels, balance, stereo phase and bar-by-bar energy directly, or compute anything else from the samples.
+`fl.listen(take, before=original, reference=target)` measures an edit against an earlier recording and a reference.
+Either comparison is optional.
+Use aligned takes of equal length for an edit.
+The same `start` and `seconds` apply to every input.
+A Render excludes the capture tail, while its path includes the whole file.
+
+The level gap is in LU.
+Band distance is the fraction of total energy that would have to change bands to match the other recording.
+Turning up all bands equally leaves this distance unchanged.
+The largest changes in band share are in percentage points (pp).
+Neither measure determines musical preference.
+For aligned versions with the same sample rate and channels, `change_at` locates the strongest quarter second of the level-matched waveform difference.
+Timing and phase shifts also contribute to this difference.
+The position is in seconds from the beginning of the recording.
+
+For clients that accept MCP audio, `fl.listen(take, before=original, start=0, seconds=3, attach=True)` also sends WAVs to the client.
+Each run can send up to three clips of at most 10 seconds and 2 MiB each.
+When every excerpt has measurable loudness, the clips are matched by attenuation.
+Otherwise each clip keeps its own level up to the peak ceiling.
+The report measures the unmodified audio.
+The default sends measurements alone.
 
 `fl.analyze` measures a render, a workspace audio file or a library sample:
 
@@ -54,8 +74,9 @@ with fl.draft():
     part = fl.channel("Bass")
     part.set_levels(volume=part.volume * 0.8)
     edit = fl.render("edit.wav", bars=4)
+print(fl.listen(edit, before=wav))
 preview = fl.match_reference(edit, wav, max_db=3, bands=["bass"])
-print(preview.before, preview.after, preview.reference, preview.after_db)
+print(fl.listen(preview.after, before=preview.before, reference=preview.reference))
 
 # raw samples for a spectrogram with bar lines
 x, sr = fl.read_wav(wav)

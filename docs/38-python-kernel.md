@@ -89,7 +89,7 @@ It stays well under the client's limit because a run can still take a while past
 ### Images
 
 Since 2026-11-02 a cell can show images, like a notebook's inline output, so the model can look at what its code drew: a spectrogram of a render it read with `fl.read_wav`, a plot of its notes, any chart.
-This is how the model listens: it computes and plots what it wants itself, and the engine ships no canned analysis ([sdk-reference](sdk-reference.md), `fl.guide("listening")`).
+For audio measurements and a spectrogram example see [the SDK reference](sdk-reference.md) and `fl.guide("listening")`.
 A cell shows an image by ending with it (a PIL image, a matplotlib figure, or any object with `_repr_png_`), by calling `display(...)` (which also takes PNG/JPEG bytes or an image file path), or by leaving matplotlib figures open; `plt.show()` works.
 The kernel sets `MPLBACKEND` to `fl_mcp.kernel.mpl_inline`, so a figure never opens a window on the machine running FL; `!cmd` and `%pip` subprocesses get `Agg` instead, which every matplotlib has.
 Figures are closed once shown, and a figure that fails to draw fails only its own cell.
@@ -104,7 +104,32 @@ Figures are closed once shown, and a figure that fails to draw fails only its ow
 The kernel runs model code, so the server checks every image against these caps when the cell's `done` message arrives (`kernel/display.py`, `ShownImage`): the PNG or JPEG header must show the format and size the kernel declared, and the image must decode, since a client that cannot decode it would fail every later request carrying the result.
 The server writes the `images` lines itself from the images it checked.
 A message that breaks them is garbled and the kernel is killed, like any other malformed message.
-Audio is never shown: Claude cannot take audio input, and a WAV is millions of tokens as text.
+
+### Listening to edits
+
+`fl.listen` returns local measurements by default.
+For clients that accept audio, `attach=True` explicitly includes up to three WAV excerpts as MCP audio blocks.
+The server validates mono or stereo PCM frames, sample rate, duration (10 s) and payload size (2 MiB per clip) before building each WAV.
+The server derives the ordered labels in `audio` from the validated clips. It omits that field on ordinary calls.
+The SDK discards pending clips if the cell fails.
+An audio-capable client receives the WAVs directly. A text-only client can use the same method without attachments.
+
+For a reversible audition, record the same passage before and during a temporary edit.
+After `fl.draft()` exits, the recordings remain in the workspace.
+
+```python
+original = fl.render("original.wav", bars=2)
+with fl.draft():
+    part = fl.channel(0)
+    part.set_levels(volume=part.volume * 0.8)
+    edit = fl.render("edit.wav", bars=2)
+check = fl.listen(edit, before=original)
+print(check)
+```
+
+`check.change_at` gives the start of the quarter-second block with the largest level-matched waveform difference.
+Phase or timing changes can also produce a large difference.
+For another pass, use `start` and `seconds` to inspect just that region.
 
 
 ### Workspace

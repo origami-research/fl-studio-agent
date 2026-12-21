@@ -391,6 +391,13 @@ def analyze_samples(
     )
 
 
+def band_distance(a: AudioReport, b: AudioReport) -> float:
+    """Fraction of energy that must change bands to match the reference."""
+    if not a.bands or a.bands.keys() != b.bands.keys():
+        raise ValueError("Expected two audible reports with the same band definitions")
+    return math.fsum(abs(a.bands[k] - b.bands[k]) for k in a.bands) / 2
+
+
 def compare_samples(
     a_samples: np.ndarray,
     a_rate: int,

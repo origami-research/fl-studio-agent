@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_mode
 from fl_mcp import errors
 from fl_mcp.contract import RunResult
 from fl_mcp.errors import ErrorCategory, ToolError
-from fl_mcp.kernel.display import MAX_IMAGES, ShownImage
+from fl_mcp.kernel.display import MAX_CLIPS, MAX_IMAGES, AudioClip, ShownImage
 from fl_mcp.schemas import LocalAudioPath
 from fl_mcp.session import FLSession
 
@@ -160,18 +160,19 @@ class Call(BaseModel):
 class Done(BaseModel):
     op: Literal["done"] = "done"
     result: RunResult
-    # The images the cell showed. Validated on arrival against the display caps:
-    # a kernel that sends more, larger or malformed images is not trusted further.
+    # Media are validated on arrival against the display caps:
+    # a kernel that sends more, larger or malformed blocks is not trusted further.
+    clips: list[AudioClip] = Field(default_factory=list, max_length=MAX_CLIPS)
     images: list[ShownImage] = Field(default_factory=list, max_length=MAX_IMAGES)
     dropped: int = Field(default=0, ge=0)
 
     @classmethod
     def of(cls, result: RunResult) -> Done:
-        return cls(result=result, images=result.shown, dropped=result.dropped)
+        return cls(result=result, clips=result.clips, images=result.shown, dropped=result.dropped)
 
     def run_result(self) -> RunResult:
-        """The result with the images the server checked, named by the server, not the kernel."""
-        return self.result.with_images(self.images, self.dropped)
+        """Derive all media labels on the server from validated blocks."""
+        return self.result.with_media(self.images, self.dropped, self.clips)
 
 
 ToKernel = Annotated[Exec | Interrupt | Reply, Field(discriminator="op")]

@@ -7,6 +7,8 @@ hello/tempo round trip is the manager-run half of the gate.
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import logging
 import os
@@ -103,6 +105,32 @@ def test_run_shows_the_images_a_cell_draws_as_image_content(kernel):
     assert json.loads(text.text)["images"] == ["image 1: 320x200 PNG, about 86 tokens"]
     assert image.data not in text.text
     assert json.loads(text.text) == result.structured_content
+
+
+def test_listen_sends_matched_wavs_as_native_audio_only_by_request(kernel):
+    import numpy as np
+    import soundfile
+
+    ctx = _ctx(kernel=kernel)
+    result = server.run(
+        "import soundfile as sf, numpy as np\n"
+        "x = np.sin(2 * np.pi * 440 * np.arange(24000) / 24000)\n"
+        "for name, volume in [('v1', .1), ('v2', .4), ('ref', .2)]:\n"
+        "    sf.write(name+'.wav', np.column_stack([x, x]) * volume, 24000)\n"
+        "fl.listen('v2.wav', before='v1.wav')", ctx,
+    )
+    assert result.outcome == "ok" and not result.audio and "+12.04 LU" in result.result
+    result = server.run("fl.listen('v2.wav', before='v1.wav', reference='ref.wav', attach=True)", ctx)
+    text, *clips = result.content
+    assert json.loads(text.text) == result.structured_content
+    assert result.structured_content["audio"] == ["before", "take", "reference"]
+    assert len(clips) == 3 and "WAV -12.04 dB" in text.text
+    for clip in clips:
+        assert (clip.type, clip.mime_type) == ("audio", "audio/wav")
+        assert clip.data not in text.text
+        samples, rate = soundfile.read(io.BytesIO(base64.b64decode(clip.data)))
+        assert rate == 24000 and samples.shape == (24000, 2)
+        assert np.max(samples) == pytest.approx(0.1, abs=0.0001)
 
 
 def test_run_draws_matplotlib_into_the_result_never_a_window(kernel_with_font_cache):
