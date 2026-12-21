@@ -122,7 +122,7 @@ def dead_links(root: pathlib.Path) -> list[str]:
                     continue
                 path = target.split("#", 1)[0]
                 if path and not (md.parent / path).exists():
-                    found.append(f"{md.relative_to(root)}:{number}: {target}")
+                    found.append(f"{md.relative_to(root).as_posix()}:{number}: {target}")
     return found
 
 
