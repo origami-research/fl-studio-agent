@@ -13,7 +13,7 @@ import pytest
 from sdk_fakes import DEFAULT_CHANNELS, FakeControl, FakeSession
 
 from fl_mcp import sounds, user_sounds
-from fl_mcp.fl import install, sound_packs, sound_search
+from fl_mcp.fl import install, paths, sound_packs, sound_search
 from fl_mcp.fl.steps import InstallStep
 from fl_mcp.store import Store
 
@@ -72,6 +72,15 @@ def _no_real_sound_folders(tmp_path_factory, monkeypatch):
     clients = tmp_path_factory.mktemp("mcp-clients")
     real_client_configs = install.mcp_client_configs
     monkeypatch.setattr(install, "mcp_client_configs", lambda: real_client_configs(clients, env={}))
+
+
+@pytest.fixture(autouse=True)
+def _no_real_fl_registry(monkeypatch):
+    """This machine's HKCU Shared\\Paths is FL's real user-data folder. Tests
+    that script reg.xml / a fake home (or assert no FL settings exist) must
+    not see it: on Windows it outranks both. A test that wants the registry
+    lookup re-patches paths._windows_registry_user_data_dir itself."""
+    monkeypatch.setattr(paths, "_windows_registry_user_data_dir", lambda: None)
 
 
 @pytest.fixture

@@ -70,7 +70,7 @@ def test_windows_launch_spawns_the_executable_and_waits_for_its_bridge_pid(monke
 
     assert started == [
         (
-            [r"C:\\FL\\FL64.exe", str(tmp_path / "song.flp")],
+            [str(Path(r"C:\\FL\\FL64.exe")), str(tmp_path / "song.flp")],
             str(tmp_path / "spool"),
             str(tmp_path / "song.flp"),
             True,

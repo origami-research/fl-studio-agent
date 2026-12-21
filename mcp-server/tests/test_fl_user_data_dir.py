@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -48,5 +49,5 @@ def test_unavailable_error_names_the_resolved_folder(home):
     custom = home / "Music" / "Image-Line"
     _reg(home, f'<Value Name="Shared data" Type="2">{custom}/</Value>')
     carrier = SpoolCarrier()
-    with pytest.raises(SpoolUnavailable, match=str(custom)):
+    with pytest.raises(SpoolUnavailable, match=re.escape(str(custom))):
         carrier.send(SpoolCommand(id=1, op="ping", args={}))

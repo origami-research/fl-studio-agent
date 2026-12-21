@@ -20,6 +20,10 @@ from fl_mcp.fl import install
 def reg(tmp_path, monkeypatch):
     p = tmp_path / "reg.xml"
     monkeypatch.setattr(install, "reg_xml_path", lambda: p)
+    # These tests edit a reg.xml file: on Windows configure_midi() would
+    # otherwise dispatch to the real HKCU registry (and WARN while FL runs).
+    monkeypatch.setattr(install.sys, "platform", "darwin")
+    monkeypatch.setattr(install, "fl_process_running", lambda: False)
     return p
 
 
@@ -235,6 +239,9 @@ def test_install_all_needs_only_the_installed_package(tmp_path, monkeypatch, cap
     monkeypatch.setattr(install, "piano_roll_scripts_dir", lambda: settings / "Piano roll scripts")
     monkeypatch.setattr(install, "reg_xml_path", lambda: tmp_path / "missing-reg.xml")
     monkeypatch.setattr(install, "fl_process_running", lambda: False)
+    # The missing-reg.xml WARN below is the macOS branch; on Windows
+    # configure_midi() would dispatch to the real HKCU registry instead.
+    monkeypatch.setattr(install.sys, "platform", "darwin")
 
     from fl_mcp import make_agent_project
 
