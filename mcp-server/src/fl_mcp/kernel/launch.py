@@ -244,6 +244,17 @@ class _GroupPopen(subprocess.Popen[bytes]):
     """A kernel in its own session; kill takes its subprocesses (pip, !cmd) with it."""
 
     def kill(self) -> None:
+        if os.name == "nt":
+            # No process groups on Windows: taskkill /T takes the kernel's
+            # subprocesses (pip, !cmd) with it, as killpg does on POSIX.
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(  # fixed argv, no shell
+                    ["taskkill", "/PID", str(self.pid), "/T", "/F"],
+                    capture_output=True,
+                    check=False,
+                    timeout=30,
+                )
+            return
         # Gone already: Linux says ESRCH; macOS says EPERM when only the
         # unreaped leader is left.
         with contextlib.suppress(ProcessLookupError, PermissionError):
