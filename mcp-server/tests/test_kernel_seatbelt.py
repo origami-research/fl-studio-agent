@@ -73,6 +73,7 @@ def test_the_profile_denies_by_default_and_lets_only_the_workspace_be_written(wo
     assert f'(subpath (param "{_param(profile, workspace.root)}"))' not in profile.text
 
 
+@_on_a_mac
 def test_paths_reach_the_profile_only_as_parameters(tmp_path):
     """A workspace path with SBPL syntax in it must not change the profile."""
     hostile = Workspace.create(tmp_path / 'a") (allow default) ("')
@@ -99,6 +100,7 @@ def test_later_rules_carve_the_exceptions_out_of_the_allows(workspace):
     ]
 
 
+@_on_a_mac
 def test_a_runtime_behind_symlinks_is_readable_through_every_link(tmp_path):
     """A uv venv's python links into a version folder that is itself a link; each hop must resolve."""
     real = tmp_path / "python-3.12.9"

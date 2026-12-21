@@ -30,7 +30,7 @@ def test_checked_in_header_is_up_to_date(doc):
     a no-op, and a stale header is a test failure, not a silent drift."""
     if not GENERATED_HEADER.is_file():
         pytest.skip("generated native header is excluded from the public source tree")
-    assert GENERATED_HEADER.read_text() == generate(doc)
+    assert GENERATED_HEADER.read_text(encoding="utf-8") == generate(doc)
 
 
 def test_generation_is_deterministic(doc):
