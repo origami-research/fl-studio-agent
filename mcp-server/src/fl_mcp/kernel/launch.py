@@ -117,7 +117,15 @@ class Workspace:
         device names (``NUL.wav``) and alternate data streams (``a:b.wav``).
         """
         name = requested.name
-        if not _RENDER_NAME.fullmatch(name) or name.split(".")[0].upper() in _WINDOWS_DEVICES:
+        # On Windows, Path("a:b.wav").name is "b.wav" (the "a:" parses as a
+        # drive), so the colon a regex on .name would refuse never reaches it:
+        # reject any drive or colon in the raw request, on every platform.
+        if (
+            requested.drive
+            or ":" in str(requested)
+            or not _RENDER_NAME.fullmatch(name)
+            or name.split(".")[0].upper() in _WINDOWS_DEVICES
+        ):
             raise errors.invalid_argument(call, f"{str(requested)!r}: use a plain file name like 'mix.wav'")
         return self.renders / name
 
