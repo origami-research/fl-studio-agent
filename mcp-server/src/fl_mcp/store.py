@@ -103,7 +103,11 @@ class Store:
             return {
                 key: list(notes)
                 for key, (at, notes) in self._notes.items()
-                if saved_at is None or at > saved_at
+                # >=, not >: a save and the write's record can land in the same
+                # clock tick (Windows wall-clock granularity), and either way
+                # the record is the truth - a save after the write captured it,
+                # a save before it was superseded by it.
+                if saved_at is None or at >= saved_at
             }
 
     def snapshot(self) -> dict[tuple[int, int], tuple[datetime, list[Note]]]:
