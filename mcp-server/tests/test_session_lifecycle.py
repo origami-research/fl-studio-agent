@@ -64,6 +64,7 @@ def test_session_reload_is_refused_before_lifecycle_touches_fl(monkeypatch, tmp_
     assert launched == []
 
 
+@pytest.mark.platform("darwin")
 def test_launch_spawns_the_executable_and_returns_its_bridge_pid(monkeypatch, tmp_path):
     """A launch owns a new FL process; the port file supplies its real PID."""
     monkeypatch.setattr(process.sys, "platform", "darwin")
@@ -89,6 +90,7 @@ def test_launch_spawns_the_executable_and_returns_its_bridge_pid(monkeypatch, tm
         os.killpg(pid, signal.SIGKILL)
 
 
+@pytest.mark.platform("darwin")
 def test_two_session_launches_spawn_two_fl_processes(monkeypatch, tmp_path):
     """Direct executable launches cannot focus another session's FL instead."""
     monkeypatch.setattr(process.sys, "platform", "darwin")

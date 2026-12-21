@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 
@@ -128,9 +129,12 @@ def test_windows_sweep_kills_only_the_project_marked_fl_tree(monkeypatch, tmp_pa
             return subprocess.CompletedProcess(
                 args,
                 0,
-                '[{"ProcessId":11,"CommandLine":"FL64.exe '
-                + str(project)
-                + '"},{"ProcessId":12,"CommandLine":"FL64.exe other.flp"}]',
+                json.dumps(
+                    [
+                        {"ProcessId": 11, "CommandLine": f"FL64.exe {project}"},
+                        {"ProcessId": 12, "CommandLine": "FL64.exe other.flp"},
+                    ]
+                ),
             )
         return subprocess.CompletedProcess(args, 0, "")
 

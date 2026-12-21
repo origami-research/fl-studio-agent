@@ -82,7 +82,7 @@ def test_a_current_bridge_reruns_without_writing_anything(fl, monkeypatch):
         raise PermissionError(13, "Permission denied", str(self))
 
     record = fl / bridge.SOURCE_RECORD  # as Windows' text mode wrote it before this fix
-    record.write_bytes(record.read_bytes().replace(b"\n", b"\r\n"))
+    record.write_bytes(record.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
     monkeypatch.setattr(bridge.Path, "write_bytes", read_only)
     monkeypatch.setattr(bridge.Path, "write_text", read_only)
     step = bridge.install_release(fetch=release)
