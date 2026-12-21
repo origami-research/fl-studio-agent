@@ -122,7 +122,7 @@ class FakeFL:
         if self.ignores_loads:
             return
         parts = PurePosixPath(Path(path).as_posix()).parts
-        stem = PurePosixPath(path).stem
+        stem = Path(path).stem
         for index in self.selected:
             channel = self.channels[index]
             if "Effects" in parts:
@@ -182,7 +182,7 @@ class LoadingSpool(FakeSpool):
         if command.op == "load_audio_clip":
             # FL gives an audio clip a channel of its own (type 4), named after the file, at the end of the rack.
             path = self.sent[-1][1]["path"]
-            self.fl.channels.append({"name": PurePosixPath(path).stem, "type": 4, "plugin": None, "fx": 0})
+            self.fl.channels.append({"name": Path(path).stem, "type": 4, "plugin": None, "fx": 0})
             return SpoolResponse(id=command.id, ok=True, op="load_audio_clip")
         if command.op != "load_in_channel":
             return super().await_response(command, timeout)
