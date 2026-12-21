@@ -17,6 +17,7 @@ from session_fakes import (
     FakeControl,
     FakeSpool,
     arrangement,
+    isolate_spool,
     make_session,
 )
 
@@ -54,7 +55,10 @@ def test_set_tempo_live_returns_the_readback_not_the_request():
     assert ("mixer.setCurrentTempo", [130.0, 1]) in control.calls
 
 
-def test_render_wav_refuses_when_the_live_bridge_is_unavailable(tmp_path, caplog):
+def test_render_wav_refuses_when_the_live_bridge_is_unavailable(tmp_path, caplog, monkeypatch):
+    # A machine with FL running and the Bridge loaded would otherwise make
+    # caps.bridge_live true and take the live-render path instead of refusing.
+    isolate_spool(monkeypatch)
     control = FakeControl(hello=HELLO, handlers=arrangement())
     session, _ = make_session(control=control)
 
