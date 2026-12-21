@@ -65,12 +65,10 @@ def test_a_download_that_fails_is_advice_not_a_crash(tmp_path):
 
 def test_a_file_that_cannot_be_written_is_advice_not_a_crash(tmp_path):
     """Disk full or no permission: install_all must still print its JSON report."""
-    (tmp_path / "CC0").mkdir()
-    (tmp_path / "CC0").chmod(0o500)
-    try:
-        step = sound_packs.install(tmp_path, fetch=lambda url: GOOD)
-    finally:
-        (tmp_path / "CC0").chmod(0o700)
+    # A file where the CC0 folder belongs fails every write on every platform;
+    # a read-only directory does not stop writes on Windows.
+    (tmp_path / "CC0").write_bytes(b"not a directory")
+    step = sound_packs.install(tmp_path, fetch=lambda url: GOOD)
 
     assert step.status == "WARN" and "not written" in step.detail
 

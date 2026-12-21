@@ -72,7 +72,7 @@ def matplotlib_cache(tmp_path_factory):
 
     home = tmp_path_factory.mktemp("empty-home")  # only the cache's place under it is used
     probe = "import matplotlib; print(matplotlib.get_cachedir())"
-    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "LOCALAPPDATA": str(home), "APPDATA": str(home)}
     for name in ("MPLCONFIGDIR", "XDG_CACHE_HOME"):
         env.pop(name, None)
     out = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True)

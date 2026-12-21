@@ -15,9 +15,12 @@ from fl_mcp.session import state as state_mod
 
 
 @pytest.fixture(autouse=True)
-def bridge_installed(monkeypatch):
+def bridge_installed(monkeypatch, tmp_path):
     """The doctor reads FL's plugin folder; this machine's must not decide these tests."""
     monkeypatch.setattr(state_mod, "_bridge_install", lambda: BridgeInstall(installed=True, path="FL MCP Bridge"))
+    # Likewise the spool roots: a machine with FL installed has a live spool
+    # there, which must not decide doctor tests that script their own roots.
+    monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
 
 # --- snapshot ----------------------------------------------------------------
 
@@ -330,6 +333,9 @@ def test_note_plane_without_a_heartbeat_keeps_existing_script_behavior(tmp_path,
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
     monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == 123)
+    # FL actually running on this machine must not flip the verdict to the
+    # no-Bridge-ticking branch; this test scripts the pid-alive legacy path.
+    monkeypatch.setattr(state_mod, "fl_process_running", lambda: False)
 
     session, _ = make_session()
     assert state_mod.doctor(session, clock=lambda: 111.0).note_plane.connected is True
