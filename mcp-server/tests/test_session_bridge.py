@@ -33,6 +33,7 @@ from fl_mcp import errors, flp
 from fl_mcp.actions import ActionLog
 from fl_mcp.contract import FLLicense
 from fl_mcp.core.router import route
+from fl_mcp.observer import UserEditing
 from fl_mcp.ops import notes as ops_notes
 from fl_mcp.schemas import Note, SpoolResponse, Target
 from fl_mcp.session import FLSession, WriteRejected
@@ -679,6 +680,47 @@ def test_bridge_rewrite_saves_live_readback_for_replace_and_merge(
         Note(key=60, start=0, length=1, velocity=100 / 127, pan=0.5),
         Note(key=64, start=1, length=1, velocity=100 / 127, pan=0.5),
     ]
+
+
+def test_bridge_waits_for_fl_to_replace_the_file_before_recording_the_edit(
+    monkeypatch, tmp_path, bridge_env, no_reload
+):
+    """FL acknowledges save before replacing the file. Its rounded velocity is the baseline."""
+    project = tmp_path / "agent.flp"
+    project.write_bytes(b"old")
+    saved = FlpNote(position=0, length=96, key=60, channel=0, velocity=63, pan=64, pattern=1)
+
+    def read(path):
+        state = path.read_bytes()
+        if state == b"partial":
+            raise flp.FlpError("incomplete save")
+        return fake_project(notes=[saved] if state == b"complete" else [])
+
+    monkeypatch.setattr(flp, "read", read)
+    control = selected_channel_control(0)
+    stages = iter([None, b"partial", b"complete"])
+
+    def advance(seconds):
+        if not any(op == "ctl.save" for op, _ in control.calls):
+            return
+        state = next(stages)
+        if state is None:
+            project.unlink()
+        else:
+            project.write_bytes(state)
+            rewrite(project)
+
+    spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK})
+    session, _ = make_session(control=control, transport=spool, project=project, sleep=advance)
+    session.write_notes(TARGET, [Note(60, 0, 1, 0.49)], "replace")
+    assert session.read_notes(TARGET)[0].velocity == 63 / 127
+    session.observer.guard_write(TARGET)
+    assert [op for op, _ in control.calls].count("ctl.save") == 1
+
+    project.write_bytes(b"user cleared the roll")
+    rewrite(project)
+    with pytest.raises(UserEditing):
+        session.observer.guard_write(TARGET)
 
 
 def test_a_save_that_left_the_song_file_as_it_was_is_no_readback(monkeypatch, tmp_path, bridge_env, no_reload):

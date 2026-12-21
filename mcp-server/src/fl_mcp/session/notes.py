@@ -64,6 +64,10 @@ NO_COMMAND_ID = 0
 # The bridge applies on its next tick; its spool poll answers well within this.
 BRIDGE_RESPONSE_TIMEOUT_SECONDS = 10.0
 
+# On FL 2026 for Mac, the new file appeared 25-35 ms after ctl.save replied.
+# Check immediately, then back off through slower saves without resending the edit.
+SAVE_READBACK_DELAYS = (0.0, 0.01, 0.01, 0.02, 0.04, 0.08)
+
 # The op kinds these lanes execute (fl_mcp/ops/notes.py declares them).
 NOTE_KINDS = ("write_notes", "clear_notes")
 
@@ -401,17 +405,22 @@ class BridgeLane:
         try:
             before = project.stat().st_mtime_ns
             controls.save_project(session)
-            if project.stat().st_mtime_ns == before:
-                log.warning(
-                    "bridge command %d applied, but FL's save left %s unchanged (another song open, "
-                    "or the save not written yet); FL's acknowledgement confirms the write",
-                    command_id, project,
-                )
-                return None
-            return _project_notes(session, target)
-        except (errors.ToolError, flp.FlpError, OSError):
+            for delay in SAVE_READBACK_DELAYS:
+                if delay:
+                    session._sleep(delay)
+                try:
+                    if project.stat().st_mtime_ns != before:
+                        return _project_notes(session, target)
+                except (FileNotFoundError, flp.FlpError):
+                    # FL can remove the old file before the replacement is readable.
+                    continue
+            log.warning(
+                "bridge command %d applied, but no new readable save appeared at %s. "
+                "FL's acknowledgement confirms the write", command_id, project,
+            )
+        except (errors.ToolError, OSError):
             log.exception("bridge command %d applied; its saved-state readback failed", command_id)
-            return None
+        return None
 
 
 def _tool_note(note: flp.FlpNote, ppq: int) -> Note:

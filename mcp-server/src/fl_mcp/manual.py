@@ -169,18 +169,19 @@ INSTALLED = ("numpy", "scipy", "soundfile", "librosa", "matplotlib", "pyloudnorm
 # guess. Nothing about how to work: the brief and the model own the musical choices and the
 # workflow (owner, 2026-11-15).
 PATTERN_EXAMPLE = """p = fl.pattern(1)
-# p.notes() is a dict[int, list[Note]] keyed by occupied channel index.
-with p.edit() as rolls:  # same shape, writes changes on normal exit
-    print(rolls)  # compact counts, MIDI key and velocity ranges per channel
+# p.notes() is a dict[int, list[Note]] by occupied channel index.
+t = p.track(0)  # t.write(notes) adds.
+# For cuts, filter t.notes() then t.write(notes, mode="replace").
+with p.edit() as rolls:  # writes fields on normal exit. No adds, cuts or sorting.
+    print(rolls)  # counts, key and velocity ranges per channel
     for channel, notes in rolls.items():
         for n in notes: n.velocity *= 0.9
 print(p.notes())  # read back"""
 
 SESSION = f"""{PATTERN_EXAMPLE}
-t = p.track(0)  # t.notes() reads. t.write(notes) adds. t.write(notes, mode="replace") replaces.
 Note takes MIDI key, start and length in beats, velocity and pan in 0..1. New notes reset fine pitch.
 p.midi("loop.mid") exports occupied channels as tracks, rereads and verifies all events and tempo.
-print(fl.scene()) summarizes the song. fl.channels, fl.patterns and fl.tempo are values.
+fl.scene() returns a printable SceneSummary. fl.channels, fl.patterns and fl.tempo are values.
 fl.meters() takes seconds. Renders run in real time. One mix returns a path.
 actions lists changes even on error. FL calls can be refused near the time limit."""
 
