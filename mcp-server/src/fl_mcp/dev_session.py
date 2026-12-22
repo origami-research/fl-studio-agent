@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -45,8 +46,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         # hot-plug and hello answers at once (this is also the arena's order:
         # FL boots, then fl-studio-agent connects). So the broker is started by the first
         # session request below, never before launch_fl.
-        launch_fl(project, spool_root=spool)
-        endpoint = _wait_for_bridge(spool)
+        launched_pid = launch_fl(project, spool_root=spool)
+        # Windows has no Bridge UDP transport (bridge_udp_windows.cpp Start
+        # fails closed; the file spool is the live path), so no port file is
+        # ever published there and discover() would wait out the full
+        # timeout. The hello wait below proves the live path instead.
+        endpoint = None if sys.platform == "win32" else _wait_for_bridge(spool)
         _wait_for_hello(spool)
         with _session_environment(project, spool):
             fl = sdk.connect()
@@ -56,7 +61,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 code.interact("FL MCP dev session. Live SDK is bound as `fl`.", local={"fl": fl})
         return 0
     finally:
-        _teardown(marker, token, endpoint.pid if endpoint is not None else None)
+        _teardown(marker, token, endpoint.pid if endpoint is not None else launched_pid)
         if copied_project is not None:
             shutil.rmtree(copied_project.parent, ignore_errors=True)
         if temporary_spool:
@@ -174,3 +179,7 @@ def _teardown(marker: Path, token: str, pid: int | None) -> None:
     if pid is not None:
         fl_kill_pid(pid)
     marker.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
