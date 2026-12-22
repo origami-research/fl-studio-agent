@@ -29,10 +29,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import platform
 import sys
 from pathlib import Path
 
-from fl_mcp.profile import CapabilityProfile, load_profile, parse_profile, profile_to_dict
+from fl_mcp.profile import CapabilityProfile, build_from_plist, load_profile, parse_profile, profile_to_dict
 
 from . import scrape_rtti
 from .discovery import FileLedger, discover
@@ -47,15 +48,26 @@ def scrape_into(profile: CapabilityProfile, dylib: Path) -> CapabilityProfile:
     """The static phase: replace the scraper-owned blocks of ``profile`` with a
     fresh read of ``dylib`` (structs, VMT offset, dispatcher addresses/bound).
 
-    Live-probe-owned blocks (unsafe ids, getters, capabilities, tick) are
-    carried through untouched - the live passes own those. Raises ScrapeError
-    if the image does not carry the RTTI we expect, never a thinned profile.
+    A different engine needs its own bundle identity and live evidence.
+    Always preserve the safety ledger across builds.
     """
     from datetime import datetime, timezone
 
     result = scrape_rtti.scrape(dylib)
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     merged = scrape_rtti.merge_scrape(profile_to_dict(profile), result, generated)
+    if result.dylib_sha256 != profile.meta.engine_dylib_sha256:
+        build = build_from_plist(dylib.parent.parent / "Info.plist", "arm64")
+        if not build or result.handled_max_id is None or result.jump_table_addr is None:
+            raise scrape_rtti.ScrapeError("new engine requires its bundle Info.plist and complete dispatcher facts")
+        merged["meta"].update(
+            fl_version=build.version, fl_build=build.build, os=f"macOS {platform.mac_ver()[0]}", sources=["rtti", "vmt"]
+        )
+        merged["getters"] = []
+        merged["push_events"] = []
+        merged["dispatcher"]["inert_in_range"] = []
+        merged["capabilities"] = dict.fromkeys(merged["capabilities"], False)
+        merged["tick"] = {"mean_ms": 0, "max_ms": 0, "frontmost_required": True}
     return parse_profile(merged)
 
 

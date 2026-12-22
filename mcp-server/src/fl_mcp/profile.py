@@ -31,6 +31,7 @@ import plistlib
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from fl_mcp.fl import paths as flpaths
 
@@ -161,6 +162,9 @@ class FLBuild:
 
     def label(self) -> str:
         return f"FL {self.version} build {self.build} ({self.arch})"
+
+    def matches(self, meta: ProfileMeta) -> bool:
+        return (self.version, self.build, self.arch) == (meta.fl_version, meta.fl_build, meta.arch)
 
 
 def _arch() -> str:
@@ -510,13 +514,21 @@ def detect_fl_version() -> FLBuild | None:
     the build number. Returns None when there is no readable FL install -
     never guesses.
     """
-    plist = flpaths.fl_app() / "Contents" / "Info.plist"
+    return build_from_plist(flpaths.fl_app() / "Contents" / "Info.plist", _arch())
+
+
+def build_from_plist(plist: Path, arch: str) -> FLBuild | None:
+    """Read a macOS bundle identity for the requested slice."""
     try:
         with plist.open("rb") as fh:
             doc = plistlib.load(fh)
+        if not isinstance(doc, dict):
+            return None
         parts = str(doc["CFBundleShortVersionString"]).split(".")
-        return FLBuild(".".join(parts[:3]), int(parts[3]), _arch())
-    except (OSError, KeyError, ValueError, IndexError, plistlib.InvalidFileException):
+        if len(parts) != 4 or not all(part.isascii() and part.isdecimal() for part in parts):
+            return None
+        return FLBuild(".".join(parts[:3]), int(parts[3]), arch)
+    except (OSError, KeyError, ValueError, IndexError, plistlib.InvalidFileException, ExpatError):
         return None
 
 
@@ -537,11 +549,7 @@ def _packaged_match(build: FLBuild) -> CapabilityProfile | None:
         except ProfileError as exc:
             log.warning("packaged profile %s is malformed, skipping: %s", name, exc)
             continue
-        if (profile.meta.fl_version, profile.meta.fl_build, profile.meta.arch) == (
-            build.version,
-            build.build,
-            build.arch,
-        ):
+        if build.matches(profile.meta):
             log.info("capability profile: packaged %s (%s)", name, build.label())
             return profile
     return None
@@ -558,6 +566,8 @@ def load_profile() -> CapabilityProfile:
         log.info("capability profile: FLMCP_PROFILE=%s", override)
         return profile
 
+    detected = detect_fl_version()
+    build = _normalise_build(detected) if detected is not None else None
     spool_path = _spool_profile_path()
     if spool_path is not None:
         try:
@@ -565,12 +575,13 @@ def load_profile() -> CapabilityProfile:
         except ProfileError as exc:
             log.warning("spool profile %s unusable (%s); trying packaged profiles", spool_path, exc)
         else:
-            log.info("capability profile: spool %s", spool_path)
-            return profile
+            if build is None or build.matches(profile.meta):
+                log.info("capability profile: spool %s", spool_path)
+                return profile
+            log.warning("ignoring spool profile %s for a different build than %s", spool_path, build.label())
 
-    detected = detect_fl_version()
-    if detected is not None:
-        profile = _packaged_match(_normalise_build(detected))
+    if build is not None:
+        profile = _packaged_match(build)
         if profile is not None:
             return profile
 
@@ -604,6 +615,8 @@ def profile_gate() -> tuple[bool, str]:
     """
     detected = detect_fl_version()
     if detected is None:
+        if (flpaths.fl_app() / "Contents").is_dir():
+            return False, "unsupported FL build (could not read the installed app version)"
         # No install is not an unknown build. Offline development and test
         # sessions have no host to protect; a running FL install always yields
         # an identity before session mode can make a live call.
@@ -611,7 +624,7 @@ def profile_gate() -> tuple[bool, str]:
     build = _normalise_build(detected)
     if _packaged_match(build) is not None:
         return True, build.label()
-    return False, f"unsupported {build.label()}; capture a profile with `python -m fl_re.discover`"
+    return False, f"unsupported {build.label()}"
 
 
 # Written by fl-mcp-install --bridge beside the library; same text as profile_detail.

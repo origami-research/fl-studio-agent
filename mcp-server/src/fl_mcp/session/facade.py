@@ -923,7 +923,7 @@ class FLSession:
             raise errors.ToolError(
                 "unsupported_fl_build",
                 f"Live operation '{action}' refused: {self._profile_gate_detail}",
-                "Run the capture command on this FL install, ship its reviewed profile, then retry.",
+                "Update FL Studio Agent and restart your client. If still unsupported, report the exact FL build.",
             )
         if not self._write_lock.acquire(blocking=False):
             with self._write_state_lock:

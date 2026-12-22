@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import plistlib
 from pathlib import Path
 
 import pytest
@@ -128,6 +129,15 @@ def test_spool_profile_beats_packaged(pinned_env, monkeypatch, packaged_doc):
     assert load_profile().ppq_default == 222
 
 
+def test_upgrade_ignores_an_older_spool_profile(pinned_env, monkeypatch, packaged_doc):
+    _write(pinned_env / "profile.json", packaged_doc)
+    monkeypatch.setenv("FLMCP_SPOOL_ROOT", str(pinned_env))
+    monkeypatch.setattr(profile_mod, "detect_fl_version", lambda: FLBuild("26.2.2", 5735, "arm64"))
+    profile = load_profile()
+    assert profile.meta.fl_build == 5735
+    assert not profile.capabilities.channel_targeting_live
+
+
 def test_malformed_spool_profile_falls_through(pinned_env, monkeypatch, caplog):
     settings = pinned_env / "FL Studio" / "Settings"
     path = settings / "Piano roll scripts" / "FLMCP" / "profile.json"
@@ -178,9 +188,54 @@ def test_profile_gate_requires_version_build_and_arch(monkeypatch):
     monkeypatch.setattr(profile_mod, "detect_fl_version", lambda: FLBuild("26.1.5", 5384, "x86_64"))
     supported, detail = profile_gate()
     assert supported is False
-    assert detail == (
-        "unsupported FL 26.1.5 build 5384 (x86_64); capture a profile with `python -m fl_re.discover`"
-    )
+    assert detail == "unsupported FL 26.1.5 build 5384 (x86_64)"
+
+
+def test_existing_bundle_with_invalid_metadata_cannot_skip_the_gate(monkeypatch, tmp_path):
+    app = tmp_path / "FL Studio.app"
+    monkeypatch.setenv("FL_APP", str(app))
+    assert profile_gate() == (True, "FL build not detected")
+    contents = app / "Contents"
+    contents.mkdir(parents=True)
+    assert not profile_gate()[0]
+    for invalid in (plistlib.dumps([]), plistlib.dumps({})[:-12]):
+        (contents / "Info.plist").write_bytes(invalid)
+        assert not profile_gate()[0]
+    for text in ("26.2.2", "26.2.2.5735.extra", "26.2.2.invalid", "unknown"):
+        (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": text}))
+        assert not profile_gate()[0]
+
+
+def test_packaged_gate_accepts_exactly_the_reviewed_install_identities(monkeypatch, tmp_path):
+    """Exhaust every cross-product, including adjacent builds and unknown versions."""
+    app = tmp_path / "FL Studio.app"
+    (app / "Contents").mkdir(parents=True)
+    plist = app / "Contents/Info.plist"
+    monkeypatch.setenv("FL_APP", str(app))
+    monkeypatch.delenv("FLMCP_PROFILE", raising=False)
+    monkeypatch.setenv("FLMCP_SPOOL_ROOT", str(tmp_path))
+    supported = {("26.1.5", 5384, "arm64"), ("26.2.2", 5735, "arm64")}
+    assert set(packaged_profiles()) == {f"fl-{v}-{b}-{a}.json" for v, b, a in supported}
+    for version in ("26.1.5", "26.2.2", "26.2.3"):
+        for build in (5383, 5384, 5385, 5734, 5735, 5736):
+            plist.write_bytes(plistlib.dumps({"CFBundleShortVersionString": f"{version}.{build}"}))
+            for arch in ("arm64", "x86_64"):
+                monkeypatch.setattr(profile_mod, "_arch", lambda arch=arch: arch)
+                identity = (version, build, arch)
+                assert profile_gate()[0] == (identity in supported), identity
+                if identity in supported:
+                    meta = load_profile().meta
+                    assert (meta.fl_version, meta.fl_build, meta.arch) == identity
+
+
+def test_every_profile_matches_the_bridges_compiled_note_layout(packaged_doc):
+    baseline = parse_profile(packaged_doc)
+    for name, document in packaged_profiles().items():
+        actual = parse_profile(document)
+        assert actual.structs == baseline.structs, name
+        assert actual.dispatcher.vmt_first_method_offset == baseline.dispatcher.vmt_first_method_offset, name
+        assert actual.ppq_default == baseline.ppq_default, name
+        assert actual.dispatcher.unsafe.keys() >= baseline.dispatcher.unsafe.keys(), name
 
 
 # --- drift alarm -------------------------------------------------------------

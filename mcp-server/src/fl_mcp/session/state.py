@@ -234,7 +234,8 @@ def doctor(session: FLSession, *, clock: Callable[[], float] = time.time) -> Doc
         note_plane = PlaneStatus(
             connected=False,
             detail=profile_detail,
-            fix="Capture and review this build's profile with `python -m fl_re.discover`, then install the rebuilt Bridge.",
+            fix="Update FL Studio Agent and restart your client. If this build is still unsupported, "
+            "send the FL version, build and architecture to support. Reconfiguring MIDI won't fix it.",
         )
     installed_for = installed_bridge_build()
     if installed_for is not None and supported and installed_for != profile_detail:

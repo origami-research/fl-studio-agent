@@ -14,13 +14,15 @@ shifted field yields a different layout.
 from __future__ import annotations
 
 import json
+import plistlib
 import struct
 from pathlib import Path
 
 import pytest
+from fl_re import discover
 from fl_re import scrape_rtti as S
 
-from fl_mcp.profile import StructField, StructLayout, packaged_profiles, parse_profile
+from fl_mcp.profile import StructField, StructLayout, build_from_plist, packaged_profiles, parse_profile
 
 FL_DYLIB = Path("/Applications/FL Studio 2026.app/Contents/Libs/FLEngine_x64.dylib")
 PACKAGED_NAME = "fl-26.1.5-5384-arm64.json"
@@ -257,6 +259,27 @@ def _fake_result(bound: int | None = 109, table: int | None = 0x42DA00) -> S.Scr
     )
 
 
+def test_discover_requires_new_bundle_identity_and_drops_unverified_live_claims(tmp_path, monkeypatch):
+    base = parse_profile(packaged_profiles()[PACKAGED_NAME])
+    library = tmp_path / "Contents" / "Libs" / "FLEngine_x64.dylib"
+    library.parent.mkdir(parents=True)
+    monkeypatch.setattr(S, "scrape", lambda _: _fake_result(bound=111))
+    with pytest.raises(S.ScrapeError, match=r"bundle Info\.plist"):
+        discover.scrape_into(base, library)
+    plist = library.parent.parent / "Info.plist"
+    plist.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "26.2.2.5735"}))
+    fresh = discover.scrape_into(base, library)
+    assert (fresh.meta.fl_version, fresh.meta.fl_build, fresh.meta.arch) == ("26.2.2", 5735, "arm64")
+    assert fresh.meta.sources == ("rtti", "vmt")
+    assert not fresh.getters and not fresh.push_events
+    assert not fresh.capabilities.channel_targeting_live and not fresh.capabilities.pattern_targeting_live
+    assert fresh.dispatcher.unsafe == base.dispatcher.unsafe
+    assert fresh.dispatcher.handled_max_id == 111
+    monkeypatch.setattr(S, "scrape", lambda _: _fake_result(bound=None))
+    with pytest.raises(S.ScrapeError, match="dispatcher facts"):
+        discover.scrape_into(base, library)
+
+
 def test_merge_updates_scraper_blocks_only():
     doc = packaged_profiles()[PACKAGED_NAME]
     before = json.dumps(doc, sort_keys=True)
@@ -292,7 +315,12 @@ def golden_scrape() -> S.ScrapeResult:
 
 @pytest.fixture(scope="module")
 def packaged():
-    return parse_profile(packaged_profiles()[PACKAGED_NAME])
+    build = build_from_plist(FL_DYLIB.parent.parent / "Info.plist", "arm64")
+    assert build is not None, "cannot identify the installed FL engine"
+    profiles = map(parse_profile, packaged_profiles().values())
+    matches = [profile for profile in profiles if build.matches(profile.meta)]
+    assert len(matches) == 1, f"expected one reviewed profile for {build.label()}"
+    return matches[0]
 
 
 @needs_fl
