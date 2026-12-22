@@ -125,9 +125,11 @@ python_suite() {
   # Set the environment up first, as CI does (the server package plus the repo-root package with
   # fl_re), so the two runs below find it ready and never install at once.
   uv sync --directory mcp-server && uv pip install -q --python mcp-server/.venv/bin/python -e . || return 1
-  uv run --directory mcp-server pytest -q --shard 1/2 >"$work_dir/suite-1.log" 2>&1 &
+  # Both shards can compile librosa's pitch kernels at once. Sharing a cold
+  # Numba cache has crashed the second process inside the compiled ufunc.
+  NUMBA_CACHE_DIR="$work_dir/numba-1" uv run --directory mcp-server pytest -q --shard 1/2 >"$work_dir/suite-1.log" 2>&1 &
   local first=$!
-  uv run --directory mcp-server pytest -q --shard 2/2 >"$work_dir/suite-2.log" 2>&1 &
+  NUMBA_CACHE_DIR="$work_dir/numba-2" uv run --directory mcp-server pytest -q --shard 2/2 >"$work_dir/suite-2.log" 2>&1 &
   local second=$! status=0
   wait "$first" || status=1
   wait "$second" || status=1
