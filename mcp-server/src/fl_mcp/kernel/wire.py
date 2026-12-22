@@ -28,6 +28,7 @@ from fl_mcp.session import FLSession
 # The FLSession surface that sdk.FL and sdk.Track call; a test pins it to sdk.py.
 SessionMethod = Literal[
     "add_channel",
+    "attach_project",
     "audition",
     "automate",
     "channel_names",
