@@ -491,6 +491,44 @@ class FLSession:
         with self._write_guard("save_project"):
             return controls.save_project(self)
 
+    def attach_project(self, project: Path) -> Path:
+        """Point note/clip reads at another song file, without touching FL.
+
+        The session's project is captured at connect time
+        (``FLMCP_AGENT_PROJECT`` or the default template project), so opening a
+        different song in FL leaves reads describing the old file. Validate
+        the new file first (the session is unchanged on any failure), then
+        swap it in and drop this session's written-notes overlay, placed-clip
+        records and observer baseline, which all described the old song.
+        Live lanes (channels, tempo, renders) are unaffected: they read FL,
+        not the file."""
+        project = Path(project).expanduser()
+        if not project.is_file():
+            raise errors.invalid_argument(
+                "fl.attach_project",
+                f"{project}: no such file; the session still reads {self.project}",
+            )
+        try:
+            parsed = flp.read(project)
+        except (flp.FlpError, OSError) as exc:
+            raise errors.invalid_argument(
+                "fl.attach_project",
+                f"{project}: not a readable FL project ({exc}); the session is unchanged",
+            ) from None
+        if not parsed.ppq:
+            raise errors.invalid_argument(
+                "fl.attach_project",
+                f"{project}: readable but has no PPQ; the session is unchanged",
+            )
+        with self._write_guard("attach_project"):
+            self.project = project
+            self.store.restore({})
+            self.observer = Observer(project=project)
+            self._placed.clear()
+            self._audio_clips.clear()
+            self._mixer_track_total = None
+        return project
+
     def set_channel_levels(
         self,
         channel: int,

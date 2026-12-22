@@ -5,9 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from session_fakes import HELLO, FakeControl, make_session, snapshot_answer
+from session_fakes import HELLO, TARGET, FakeControl, make_session, snapshot_answer
 
-from fl_mcp import errors, flp
+from fl_mcp import errors, flp, sdk
 from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION
 from fl_mcp.core.carriers.broker_client import BrokerControl
 from fl_mcp.schemas import BridgeInstall
@@ -159,6 +159,37 @@ def test_doctor_not_ready_names_a_fix_per_plane(tmp_path, monkeypatch):
     assert report.note_plane.fix
     assert report.project_file.connected is False
     assert "make_agent_project" in report.project_file.fix
+
+
+def test_attach_project_switches_the_note_source(tmp_path, monkeypatch):
+    """Reads describe the project captured at connect time; attaching another
+    song repoints them and drops this session's overlay for the old one."""
+    from types import SimpleNamespace
+
+    from fl_mcp.schemas import Note
+
+    def fake(key):
+        note = SimpleNamespace(key=key, position=0, length=96, velocity=127, pan=64)
+        return SimpleNamespace(ppq=96, channels=(), notes=(), notes_in=lambda pattern, channel=None: [note])
+
+    old, new = tmp_path / "old.flp", tmp_path / "new.flp"
+    old.write_bytes(b"FLhd")
+    new.write_bytes(b"FLhd")
+    by_path = {str(old): fake(60), str(new): fake(72)}
+    monkeypatch.setattr(flp, "read", lambda path: by_path[str(path)])
+    session, store = make_session(project=old)
+
+    assert [n.key for n in session.read_notes(TARGET)] == [60]
+    store.record_write(TARGET, [], [Note(key=99, start=0, length=1)], "replace", "bridge", 1)
+    assert [n.key for n in session.read_notes(TARGET)] == [99]
+
+    assert sdk.FL(session).attach_project(new) == new
+    assert session.project == new
+    assert [n.key for n in session.read_notes(TARGET)] == [72], "overlay cleared, new file read"
+
+    with pytest.raises(errors.ToolError):
+        session.attach_project(tmp_path / "missing.flp")
+    assert session.project == new, "a rejected attach leaves the session unchanged"
 
 
 def test_doctor_names_an_unknown_fl_build_and_capture_command(tmp_path, monkeypatch):

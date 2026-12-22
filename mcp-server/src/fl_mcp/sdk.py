@@ -782,6 +782,19 @@ class FL:
         windows. A trial FL Studio cannot save."""
         self._session.save_project()
 
+    def attach_project(self, path: str | Path) -> Path:
+        """Point note and clip reads at another song file, without touching FL.
+
+        Reads describe the project captured when the session connected (or
+        ``FLMCP_AGENT_PROJECT``), so after opening a different song in FL,
+        attach its file here first: notes and playlist clips then read from
+        it, and this session's written-notes overlay and placed-clip records
+        for the old song are cleared. Live reads (channels, tempo, renders)
+        already come from FL itself and are unaffected. Nothing is opened or
+        saved in FL; attach the file of the song FL has open. Returns the
+        attached path."""
+        return self._session.attach_project(Path(path))
+
     def read_wav(self, path: str | Path | Sound) -> tuple[np.ndarray, int]:
         """Audio's samples, float (frames, channels), and its sample rate: a render, an
         audio file in your workspace, or a library sample (a Sound from fl.sounds, or its
