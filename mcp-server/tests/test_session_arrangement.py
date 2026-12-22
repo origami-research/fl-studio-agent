@@ -213,6 +213,28 @@ def test_a_clips_track_is_the_one_fl_newly_reports_playing(song):
     assert session._placed == [clip], "the playlist read adds what FL added this session"
 
 
+def test_a_clips_track_is_found_in_a_later_probe_window(song):
+    """FL does not report every clip's track in the first half-beat (live: a drum
+    clip went unreported there), so placement probes the first four beats."""
+    fake, session, control = song
+    fake.names[2], fake.lengths[2] = "Chorus", 32
+    start = 8 * 4 * PPQ
+
+    real_status = fake.status
+
+    def status(args):
+        spec = fake.jobs[-1]
+        if spec["mode"] == "record":
+            fake.active[start + PPQ - 2] = [5]  # only the second beat's window reports it
+        return real_status(args)
+
+    control.handlers["ctl.job"] = status
+
+    (clip,) = session.place("Chorus", [9])
+
+    assert clip.track == 5
+
+
 def test_a_placement_fl_recorded_nothing_for_raises(song):
     fake, session, _ = song
     fake.names[2], fake.lengths[2] = "Chorus", 32

@@ -215,10 +215,16 @@ def _seconds(beats: float, session: FLSession) -> float:
 
 def _active_tracks(session: FLSession, start: int, ppq: int) -> set[int]:
     """The playlist tracks FL reports playing a clip at ``start``: FL answers only while it
-    plays, and only for clips of notes (live)."""
-    spec = {"mode": "play", "start": start + 2, "length": max(1, ppq // 2), "seconds": 0.5, "tracks": True}
-    status = _run_job(session, spec, 0.5, "reading the playlist")
-    return set(status.get("tracks") or [])
+    plays, and only for clips of notes (live). One half-beat window is not reliable:
+    FL did not report a drum clip's track in a single window on a live run
+    (docs/research/arrangement-automation-live-2026-11-09.md), so probe the first
+    half-beat of each of the clip's first four beats and union what FL reports."""
+    tracks: set[int] = set()
+    for offset in (2, ppq, 2 * ppq, 3 * ppq):
+        spec = {"mode": "play", "start": start + offset, "length": max(1, ppq // 2), "seconds": 0.5, "tracks": True}
+        status = _run_job(session, spec, 0.5, "reading the playlist")
+        tracks.update(status.get("tracks") or [])
+    return tracks
 
 
 def place(session: FLSession, number: int, bars: list[int]) -> list[PlacedClip]:
