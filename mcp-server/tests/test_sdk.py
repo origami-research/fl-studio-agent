@@ -193,6 +193,17 @@ def test_clear_applies_immediately(fl):
     assert fl.pattern().track("Bass").notes() == []
 
 
+def test_track_clear_empties_only_that_track(fl):
+    fl.pattern().track("Bass").write(make_notes("C4"))
+    fl.pattern().track("Kick").write(make_notes("C2"))
+
+    receipt = fl.pattern().track("Bass").clear()
+
+    assert (receipt.wrote, receipt.total) == (0, 0)
+    assert fl.pattern().track("Bass").notes() == []
+    assert fl.pattern().track("Kick").notes() != []
+
+
 def test_pattern_clear_clears_every_track_that_has_notes_there(tmp_path):
     fl = connect(StudioFake(store=Store("clear", root=tmp_path / "store"), library=tmp_path / "library"))
     fl.new_pattern("Drop")

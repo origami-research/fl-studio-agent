@@ -1520,6 +1520,12 @@ class Track:
         target = Target(pattern=self.pattern, channel=self.channel)
         return _from_roll(self.pattern, self.channel, self._fl._session.read_notes(target))
 
+    def clear(self) -> WriteResult:
+        """Remove every note on this track, as write([], mode="replace") does.
+        The clip and the pattern stay; automation recorded on the pattern stays too (see
+        Pattern.clear). Returns the confirmed result: wrote 0, total 0."""
+        return self._fl._session.clear_notes(Target(pattern=self.pattern, channel=self.channel))
+
 
 class Effect(MixerEffect):
     """One mixer effect, live: where it is (``mixer_track``, ``slot``), its ``plugin``, and its
