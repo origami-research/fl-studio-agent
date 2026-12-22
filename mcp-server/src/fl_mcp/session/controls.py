@@ -148,6 +148,14 @@ def live_arrangement_span(session: FLSession) -> RenderSpan:
                 "Place a pattern on the playlist, or switch FL to pattern mode, then render again.",
             )
         beats = (last_tick + 1) / ppq
+        # Clips this session placed can extend past FL's reported song end
+        # (getSongLength does not count a just-recorded clip on every FL
+        # build), yet they play in the song: the span covers them too, as the
+        # playlist read already trusts the session's placed records.
+        placed_ends = [(clip.bar - 1) * BEATS_PER_BAR + clip.beats for clip in getattr(session, "_placed", ())]
+        placed_ends += [clip.start + clip.length for clip in getattr(session, "_audio_clips", ())]
+        if placed_ends:
+            beats = max(beats, max(placed_ends))
     elif loop_mode == FL_LOOP_MODE_PATTERN:
         source = "pattern"
         pattern = _live_int(session, "patterns.patternNumber")

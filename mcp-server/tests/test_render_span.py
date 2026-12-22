@@ -17,7 +17,7 @@ from session_fakes import (
 )
 
 from fl_mcp import budget, errors
-from fl_mcp.schemas import Note, SpoolResponse
+from fl_mcp.schemas import Note, PlacedClip, SpoolResponse
 from fl_mcp.session import FLSession, controls
 from fl_mcp.session.playback import ANSWER_BEFORE_PLAY_SECONDS
 
@@ -109,6 +109,19 @@ def test_a_span_past_the_maximum_refuses_before_capturing(monkeypatch, tmp_path,
 
     assert excinfo.value.category == "render_failed"
     assert transport.sent == []
+
+
+def test_the_span_covers_clips_this_session_placed_past_the_reported_end(monkeypatch, tmp_path):
+    """FL's getSongLength can lag a just-placed clip (live: a bar-5 placement on a
+    4-bar song rendered nothing, the span still said 4 bars), so a render
+    starting at that clip must not be refused as past the end."""
+    session, _, _ = _rig(monkeypatch, tmp_path, arrangement(loop_mode=1, song_last_tick=16 * 96 - 1))
+    session._placed.append(PlacedClip(pattern=2, name="Clear me", bar=5, beats=4.0, track=None))
+
+    span = controls.live_arrangement_span(session)
+
+    assert span.beats == 20.0
+    assert controls.bar_range(span, 5, bars=1).beats == 4.0
 
 
 def test_an_unknown_loop_mode_is_fl_api_error(monkeypatch, tmp_path):
