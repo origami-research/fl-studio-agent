@@ -54,7 +54,7 @@ AREAS: dict[str, tuple[str, ...]] = {
         "fl.set_tempo", "fl.new_pattern", "Pattern.rename", "Pattern.clear", "Pattern.place", "Playlist.place",
         "fl.arrange", "Arrangement.sections", "Arrangement.midi", "Arrangement.place", "Pattern.automate",
     ),
-    "Hear": ("fl.meters", "fl.render", "fl.read_wav", "fl.analyze", "fl.compare", "fl.level_match", "fl.match_reference", "fl.duck"),
+    "Hear": ("fl.meters", "fl.render", "fl.read_wav", "fl.listen", "fl.analyze", "fl.compare", "fl.level_match", "fl.match_reference", "fl.duck"),
     "Project": ("fl.attach_project", "fl.save", "fl.undo", "fl.draft"),
     "Guides": ("fl.guide",),
 }

@@ -561,6 +561,19 @@ audio file in your workspace, or a library sample (a Sound from fl.sounds, or it
 path), so a sample can be heard before it is loaded. Reads FL's Ogg-in-WAV and
 WavPack stock samples.
 
+### `fl.listen(seconds: float = 10.0, output: str | Path = 'listen.wav') -> Path`
+
+Record FL's live master mix for ``seconds`` (0.5 to 120) to a WAV.
+
+Transport is NOT touched: press play yourself (or let another agent
+play) and this captures whatever FL outputs meanwhile, through the
+Bridge stream. Returns the WAV's Path — read it with fl.read_wav,
+then measure peak/LUFS/bands in Python. A bare file name lands in the
+session's captures folder, like a render. Raises when no audio
+arrives (FL stopped with the Bridge unloaded, or no playback):
+silence chunks still arrive while FL is merely stopped, so zero
+chunks means the stream never started.
+
 ### `fl.analyze(audio: str | Path | Sound, *, tempo: float | None = None) -> AudioReport`
 
 Measure an audio file, a Render or a library sample: loudness (LUFS), 4x

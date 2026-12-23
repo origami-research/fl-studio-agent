@@ -139,7 +139,7 @@ def test_nested_paths_use_the_same_public_name_as_standalone_paths():
 
 
 def test_checked_in_reference_is_generated_from_the_docstrings():
-    assert REFERENCE.read_text() == manual.reference_markdown(), (
+    assert REFERENCE.read_text(encoding="utf-8") == manual.reference_markdown(), (
         "docs/sdk-reference.md is stale; regenerate: uv run python -m fl_mcp.manual > ../docs/sdk-reference.md"
     )
 
