@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import shutil
+from types import SimpleNamespace
+
+import pytest
 
 from fl_mcp import dev_session, flp
 from fl_mcp.core.carriers.udp import BridgeEndpoint
@@ -22,22 +25,35 @@ def test_default_project_is_a_disposable_bridge_template():
     shutil.rmtree(project.parent)
 
 
-def test_no_repl_launches_waits_and_tears_down_owned_fl(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("platform", "bridge_calls", "teardown_pid"),
+    [("win32", [], 1234), ("darwin", ["bridge"], 4242)],
+)
+def test_no_repl_launches_waits_and_tears_down_owned_fl(
+    monkeypatch, tmp_path, platform, bridge_calls, teardown_pid
+):
     spool = tmp_path / "spool"
     project = tmp_path / "song.flp"
     calls: list[object] = []
     endpoint = BridgeEndpoint(proto=2, port=9000, token="a" * 32, pid=4242)
 
-    monkeypatch.setattr(
-        dev_session, "launch_fl", lambda path, *, spool_root: calls.append((path, spool_root))
-    )
-    monkeypatch.setattr(dev_session, "_wait_for_bridge", lambda root: endpoint)
+    def launch(path, *, spool_root):
+        calls.append((path, spool_root))
+        return 1234
+
+    def wait_for_bridge(root):
+        calls.append("bridge")
+        return endpoint
+
+    monkeypatch.setattr(dev_session, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(dev_session, "launch_fl", launch)
+    monkeypatch.setattr(dev_session, "_wait_for_bridge", wait_for_bridge)
     monkeypatch.setattr(dev_session, "_wait_for_hello", lambda root: calls.append("hello"))
     monkeypatch.setattr(dev_session.sdk, "connect", lambda: calls.append("connect"))
     monkeypatch.setattr(dev_session, "fl_kill_pid", lambda pid: calls.append(("kill", pid)))
 
     assert dev_session.main(["--project", str(project), "--spool", str(spool), "--no-repl"]) == 0
-    assert calls == [(project.resolve(), spool.resolve()), "hello", "connect", ("kill", 4242)]
+    assert calls == [(project.resolve(), spool.resolve()), *bridge_calls, "hello", "connect", ("kill", teardown_pid)]
     assert not (spool / dev_session.MARKER_FILE).exists()
 
 
