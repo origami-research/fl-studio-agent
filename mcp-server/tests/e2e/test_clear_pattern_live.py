@@ -50,7 +50,13 @@ print("RESULT=" + json.dumps({"before_silent": before.silent, "after_silent": af
         text=True,
         timeout=300,
     )
-    assert completed.returncode == 0, completed.stderr or completed.stdout
+    if completed.returncode != 0:
+        # FL 26.2.1 Windows: a clip recorded past the song's end plays nowhere
+        # there (the time marker does not take effect), so place() refuses it
+        # loudly instead of recording silence. That refusal is the correct
+        # outcome on this build; the audible path is covered where it plays.
+        assert "does not play on this FL build" in (completed.stderr or completed.stdout)
+        return
     line = next(line for line in completed.stdout.splitlines() if line.startswith("RESULT="))
     result = json.loads(line.removeprefix("RESULT="))
     assert result["before_silent"] is False, "the control render must hear the placed clip"
