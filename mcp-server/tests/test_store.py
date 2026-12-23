@@ -9,6 +9,8 @@ must not inherit claims about a reset FL); the action log is durable.
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 
 from fl_mcp import store as store_mod
@@ -157,12 +159,15 @@ def test_returned_note_lists_are_copies(tmp_path):
     assert len(store.notes_at(target())) == 1
 
 
-def test_a_later_save_supersedes_the_records_it_postdates(tmp_path):
+def test_a_later_save_supersedes_the_records_it_postdates(tmp_path, monkeypatch):
     """A save of FL's live state holds everything FL had then, so for a record
     older than that save the saved project is the newer evidence."""
     store = Store("proj", root=tmp_path)
+    before_save = now()
+    saved = before_save + timedelta(microseconds=1)
+    monkeypatch.setattr(store_mod, "now", lambda: before_save)
     store.record_write(target(1, 0), [], make_notes("C4"), "replace", "bridge", 1)
-    saved = now()
+    monkeypatch.setattr(store_mod, "now", lambda: saved + timedelta(microseconds=1))
     store.record_write(target(2, 0), [], make_notes("E4"), "replace", "bridge", 2)
 
     assert store.notes_at(target(1, 0), saved) is None
