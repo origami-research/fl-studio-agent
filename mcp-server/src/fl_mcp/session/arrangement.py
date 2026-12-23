@@ -26,7 +26,16 @@ from fl_mcp.errors import WriteRejected
 from fl_mcp.schemas import AutomationPoint, AutomationTake, PatternInfo, PlacedClip
 
 from . import routing
-from .controls import BEATS_PER_BAR, FL_STEPS_PER_BEAT, _live_int, _live_read, _live_write, plugin_param_count
+from .controls import (
+    BEATS_PER_BAR,
+    FL_LOOP_MODE_SONG,
+    FL_SONGLENGTH_ABSTICKS,
+    FL_STEPS_PER_BEAT,
+    _live_int,
+    _live_read,
+    _live_write,
+    plugin_param_count,
+)
 
 if TYPE_CHECKING:
     from .facade import FLSession
@@ -253,6 +262,17 @@ def place(session: FLSession, number: int, bars: list[int]) -> list[PlacedClip]:
             "mode": "record", "pattern": number, "start": start, "length": PLACE_BEATS * ppq,
             "seconds": _seconds(PLACE_BEATS, session), "target": {"kind": "bridge"}, "marker": info.name,
         }
+        # A bar past FL's reported song end needs the time marker to extend
+        # playback there; on FL 26.2.1 Windows the marker may not take effect
+        # and the recorded clip plays nowhere (live: bar 5 silent at peak 0.0
+        # while the same notes render audibly in pattern mode). Refuse loudly
+        # instead of recording a clip the song will never play. The same
+        # refusal covers any placement FL does not newly report playing: an
+        # unconfirmed clip is not a placed clip.
+        past_end = (
+            _live_int(session, "transport.getLoopMode") == FL_LOOP_MODE_SONG
+            and start > _live_int(session, "transport.getSongLength", [FL_SONGLENGTH_ABSTICKS]) + 1
+        )
         status = _run_job(session, spec, spec["seconds"], f"placing {info.name} at bar {bar}")
         if not status.get("events"):
             raise WriteRejected(
@@ -260,6 +280,16 @@ def place(session: FLSession, number: int, bars: list[int]) -> list[PlacedClip]:
                 fix="Place it again.",
             )
         new = sorted(_active_tracks(session, start, ppq) - before)
+        if past_end and not new:
+            # In-range, an unreported track is the documented track=None
+            # readback; past the end it means the clip plays nowhere.
+            raise WriteRejected(
+                f"FL Studio recorded at bar {bar} but reports no track playing there: past the song's "
+                f"end the placed clip of {info.name} does not play on this FL build.",
+                fix="Extend the song in FL first (add a time marker past bar "
+                f"{bar} or place a pattern there manually), then place again.",
+                retryable=False,
+            )
         clip = PlacedClip(
             pattern=number, name=info.name, bar=bar, beats=info.beats, track=new[0] if len(new) == 1 else None
         )

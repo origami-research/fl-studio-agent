@@ -42,6 +42,7 @@ class FakeSong:
         self.gaps: list[int] = []  # the recording's widest step per span of the take, as the controller reports
         self.flat: float | None = None  # FL plays this value back, whatever was recorded
         self.fail: str | None = None
+        self.song_last_tick = 64 * PPQ - 1  # FL's reported song end (ticks); tests move it
 
     def default(self, n: int) -> bool:
         """Empty and unchanged: never named or given notes."""
@@ -99,6 +100,8 @@ class FakeSong:
             "plugins.getParamCount": lambda args: len(LEAD_PARAMS) if args[0] == 2 else 0,
             "plugins.getParamName": lambda args: LEAD_PARAMS[args[0]],
             "mixer.trackCount": lambda args: 8,
+            "transport.getLoopMode": lambda args: 1,
+            "transport.getSongLength": lambda args: self.song_last_tick if args == [2] else None,
             "mixer.isTrackPluginValid": lambda args: tuple(args) == (3, 0),
             "plugins.getPluginName": lambda args: "Fruity Filter",
             "ctl.record": start,
@@ -233,6 +236,18 @@ def test_a_clips_track_is_found_in_a_later_probe_window(song):
     (clip,) = session.place("Chorus", [9])
 
     assert clip.track == 5
+
+
+def test_a_past_the_end_placement_fl_never_plays_raises(song):
+    """Past the reported song end, a clip FL never reports playing there is
+    refused loudly instead of being recorded into silence (live FL 26.2.1)."""
+    fake, session, control = song
+    fake.names[2], fake.lengths[2] = "Chorus", 32
+    fake.song_last_tick = 8 * PPQ - 1  # 2 bars: bar 5 is well past the reported end
+
+    with pytest.raises(WriteRejected, match="does not play on this FL build"):
+        session.place("Chorus", [5])
+    assert session._placed == []
 
 
 def test_a_placement_fl_recorded_nothing_for_raises(song):
@@ -453,8 +468,17 @@ def test_automation_points_are_checked_before_fl_records_anything(song, points, 
 
 
 def test_place_takes_one_bar_or_several(song):
-    fake, session, _ = song
+    fake, session, control = song
     fake.names[2], fake.lengths[2] = "Chorus", 32
+    start = 24 * 4 * PPQ
+
+    def status(args):
+        spec = fake.jobs[-1]
+        if spec["mode"] == "record":
+            fake.active[start] = [3]  # FL reports the new clip playing on track 3
+        return fake.status(args)
+
+    control.handlers["ctl.job"] = status
     fl = sdk.FL(session)
 
     assert [c.bar for c in fl.pattern("Chorus").place(25)] == [25]
