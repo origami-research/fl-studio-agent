@@ -14,6 +14,7 @@ import math
 import os
 import shutil
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,6 +31,7 @@ from session_fakes import (
 )
 
 from fl_mcp import errors, flp
+from fl_mcp import store as store_mod
 from fl_mcp.actions import ActionLog
 from fl_mcp.contract import FLLicense
 from fl_mcp.core.router import route
@@ -102,9 +104,8 @@ def selected_channel_control(channel: int = 0) -> FakeControl:
 
 
 def rewrite(project: Path) -> None:
-    """What FL's save does to the song's file: rewrites it now, so its mtime moves on
-    (never into the future, which would supersede the write's own record)."""
-    stamp = max(time.time_ns(), project.stat().st_mtime_ns + 1)
+    """Advance the song's mtime by enough to survive datetime conversion."""
+    stamp = max(time.time_ns(), project.stat().st_mtime_ns + 1_000)
     os.utime(project, ns=(stamp, stamp))
 
 
@@ -569,6 +570,12 @@ def test_failed_saved_readback_leaves_the_acknowledgement_as_confirmation(
     project = tmp_path / "agent.flp"
     project.write_bytes(b"FLhd")
     control = fl_saves_to(selected_channel_control(0), project)
+    # The save attempt precedes the Store recording the acknowledged edit.
+    monkeypatch.setattr(
+        store_mod,
+        "now",
+        lambda: datetime.fromtimestamp(project.stat().st_mtime, tz=timezone.utc) + timedelta(microseconds=1),
+    )
     session, store = make_session(control=control, transport=spool, project=project)
 
     other = Target(pattern=2, channel=0)
