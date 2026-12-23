@@ -567,10 +567,10 @@ Record FL's live master mix for ``seconds`` (0.5 to 120) to a WAV.
 
 Transport is NOT touched: press play yourself (or let another agent
 play) and this captures whatever FL outputs meanwhile, through the
-Bridge stream. Returns the WAV's Path — read it with fl.read_wav,
+live stream. Returns the WAV's Path — read it with fl.read_wav,
 then measure peak/LUFS/bands in Python. A bare file name lands in the
 session's captures folder, like a render. Raises when no audio
-arrives (FL stopped with the Bridge unloaded, or no playback):
+arrives (FL stopped with the stream unloaded, or no playback):
 silence chunks still arrive while FL is merely stopped, so zero
 chunks means the stream never started.
 

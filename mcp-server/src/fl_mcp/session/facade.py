@@ -526,7 +526,7 @@ class FLSession:
                 raise errors.ToolError(
                     "audio_stream_unavailable",
                     f"No audio chunks arrived within {seconds:g}s.",
-                    "Press play in FL Studio (Bridge loaded on its Master) and retry.",
+                    "Press play in FL Studio (stream loaded on its Master) and retry.",
                     retryable=True,
                 )
             with wave.open(str(path), "wb") as wav:
