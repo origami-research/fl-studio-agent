@@ -110,6 +110,12 @@ hear them with fl.render(). Raises if FL did not take the edit.
 The notes on this track's pattern, read as fl's own description says: those in
 the song FL opened, with this session's writes applied.
 
+### `track.clear() -> WriteResult`
+
+Remove every note on this track, as write([], mode="replace") does.
+The clip and the pattern stay; automation recorded on the pattern stays too (see
+Pattern.clear). Returns the confirmed result: wrote 0, total 0.
+
 ### `Note(key: int, start: float, length: float, velocity: float = 0.8, pan: float = 0.5, color: int = 0)`
 
 One note: ``key`` a MIDI number (C4 = 60 = middle C; a name such as "F#3" is
@@ -602,6 +608,19 @@ level-matched before and after files include the trigger. Use stem
 for the processed part alone. FL and the inputs stay unchanged.
 
 ## Project
+
+### `fl.attach_project(path: str | Path) -> Path`
+
+Point note and clip reads at another song file, without touching FL.
+
+Reads describe the project captured when the session connected (or
+``FLMCP_AGENT_PROJECT``), so after opening a different song in FL,
+attach its file here first: notes and playlist clips then read from
+it, and this session's written-notes overlay and placed-clip records
+for the old song are cleared. Live reads (channels, tempo, renders)
+already come from FL itself and are unaffected. Nothing is opened or
+saved in FL; attach the file of the song FL has open. Returns the
+attached path.
 
 ### `fl.save() -> None`
 

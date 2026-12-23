@@ -34,7 +34,8 @@ DESCRIPTION_MAX_CHARS = 4_096
 AREAS: dict[str, tuple[str, ...]] = {
     "Read": ("fl.scene", "fl.tempo", "fl.channels", "fl.mixer", "fl.playlist", "fl.patterns"),
     "Notes": (
-        "fl.pattern", "Pattern.notes", "Pattern.edit", "Pattern.midi", "Pattern.track", "Track.write", "Track.notes", "Note",
+        "fl.pattern", "Pattern.notes", "Pattern.edit", "Pattern.midi", "Pattern.track", "Track.write", "Track.notes",
+        "Track.clear", "Note",
         "theory.chord", "theory.scale", "theory.drums", "theory.transpose", "theory.quantize",
     ),
     "Sound": (
@@ -54,7 +55,7 @@ AREAS: dict[str, tuple[str, ...]] = {
         "fl.arrange", "Arrangement.sections", "Arrangement.midi", "Arrangement.place", "Pattern.automate",
     ),
     "Hear": ("fl.meters", "fl.render", "fl.read_wav", "fl.analyze", "fl.compare", "fl.level_match", "fl.match_reference", "fl.duck"),
-    "Project": ("fl.save", "fl.undo", "fl.draft"),
+    "Project": ("fl.attach_project", "fl.save", "fl.undo", "fl.draft"),
     "Guides": ("fl.guide",),
 }
 
