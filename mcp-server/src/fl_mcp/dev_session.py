@@ -38,6 +38,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     token = uuid.uuid4().hex
     marker = spool / MARKER_FILE
     endpoint: BridgeEndpoint | None = None
+    launched_pid: int | None = None
     _prepare(spool, marker, token)
     try:
         # FL first, ports second. Measured 2026-09-04 on the dev Mac: when the
