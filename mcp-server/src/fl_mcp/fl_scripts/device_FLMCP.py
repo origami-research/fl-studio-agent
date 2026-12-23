@@ -642,7 +642,19 @@ def _job_step(job):
                     job["tracks"] = []
                     _finish(job)
                     return
-                arrangement.addAutoTimeMarker(start, spec.get("marker") or "")
+                if not job.get("marker_added"):
+                    arrangement.addAutoTimeMarker(start, spec.get("marker") or "")
+                    job["marker_added"] = True
+                elif waited <= JOB_STEP_SECONDS:
+                    # The marker was just added: FL's reported song end can lag
+                    # it by ticks (FL 26.2.1 Windows: seeking in the same tick
+                    # clamped to the old end and the recorded clip played
+                    # nowhere). Wait until the length covers the start, within
+                    # this step's existing timeout, then seek below.
+                    return
+                # Past the step timeout the retry below still seeks: a build
+                # whose getSongLength never moves keeps the old behaviour
+                # instead of failing every past-the-end placement.
             transport.setSongPos(start, midi.SONGLENGTH_ABSTICKS)
             if spec["mode"] == "record":
                 transport.record()
