@@ -441,7 +441,7 @@ def _note_plane_status(
             fix="Wait for FL Studio to finish loading, then re-check the connection.",
         )
     # A fresh file alone does not establish protocol compatibility or audio.
-    if heartbeat.abi != "ok" or heartbeat.proto != BRIDGE_PROTO:
+    if not heartbeat.handshake_ok:
         return _handshake_failure()
     if heartbeat.render_rate is None:
         return PlaneStatus(

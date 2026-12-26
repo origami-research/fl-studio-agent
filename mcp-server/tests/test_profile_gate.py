@@ -59,30 +59,52 @@ def test_first_hello_with_a_missing_or_malformed_identity_refuses(change):
 
 
 @pytest.mark.parametrize("isolated", [False, True], ids=["direct", "broker"])
-@pytest.mark.parametrize("abi,pid,age,allowed", [
-    ("ok", 413, 0, True),
-    ("mismatch", 413, 0, False),
-    ("mismatch", 413, 3600, False),  # a failed check writes once and stops ticking
-    ("probing", 413, 0, False),
-    ("garbled", 413, 0, False),
-    ("mismatch", 999, 3600, True),  # left behind by an FL that has since closed
+@pytest.mark.parametrize("operation", ["save", "tempo"])
+@pytest.mark.parametrize("change,age,allowed", [
+    ({}, 0, True),
+    ({}, 3600, True),  # an unbound MIDI edit needs no live Bridge
+    ({"abi": "mismatch"}, 0, False),
+    ({"abi": "mismatch"}, 3600, False),  # a failed check writes once and stops ticking
+    ({"abi": "probing"}, 0, False),
+    ({"abi": "garbled"}, 0, False),
+    ({"proto": None}, 0, False),
+    ({"proto": BRIDGE_PROTO + 1}, 0, False),
+    ({"proto": BRIDGE_PROTO + 1}, 3600, False),
+    ({"instances": 2}, 0, True),  # the controller, not the Bridge, carries these edits
+    ({"instances": 2}, 3600, True),  # a closed song's last count, beside a song with no Bridge
+    ({"project_epoch": None}, 3600, True),
+    ({"pid": 999}, 0, False),  # another live FL owns the Bridge
+    ({"pid": 999, "abi": "mismatch"}, 3600, True),  # left behind by an FL that has since closed
+    ({"pid": 999, "proto": BRIDGE_PROTO + 1}, 3600, True),
 ])
-def test_a_failed_bridge_check_refuses_the_edit(tmp_path, isolated, abi, pid, age, allowed):
+def test_a_failed_bridge_check_refuses_the_edit(tmp_path, isolated, operation, change, age, allowed):
+    fields = {
+        "pid": 413, "instances": 1, "project_epoch": BRIDGE_EPOCH, "unix_time": 10_000 - age,
+        "proto": BRIDGE_PROTO, "abi": "ok", **change,
+    }
     (tmp_path / "bridge_heartbeat.txt").write_text(
-        f"pid={pid}\ninstances=1\nproject_epoch={BRIDGE_EPOCH}\nunix_time={10_000 - age}\n"
-        f"proto={BRIDGE_PROTO}\nabi={abi}\n"
+        "".join(f"{k}={v}\n" for k, v in fields.items() if v is not None)
     )
     control = _wire(fl_version=UNKNOWN)
     session, _ = make_session(
         control=control, session_spool_root=tmp_path if isolated else None, clock=lambda: 10_000,
     )
+
+    def edit():
+        if operation == "save":
+            session.save_project()
+            assert ("ctl.save", []) in control.calls
+        else:
+            assert session.set_tempo(122) == 122
+
     if allowed:
-        assert session.set_tempo(122) == 122
+        edit()
         return
     with pytest.raises(errors.ToolError) as refusal:
-        session.set_tempo(122)
+        edit()
     assert refusal.value.category == "note_plane_unavailable"
     assert control.calls == []
+    assert control.frames == ["ctl.hello"]
 
 
 @pytest.mark.parametrize("isolated", [False, True], ids=["direct", "broker"])

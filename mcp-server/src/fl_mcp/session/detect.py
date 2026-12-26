@@ -64,6 +64,12 @@ class Heartbeat:
     instances: int | None = None
     project_epoch: str | None = None
 
+    @property
+    def handshake_ok(self) -> bool:
+        """The Bridge speaks this server's protocol and passed its check of the running FL. A
+        failed handshake writes one heartbeat and stops, so the verdict holds at any age."""
+        return self.proto == BRIDGE_PROTO and self.abi == "ok"
+
 
 _NO_HEARTBEAT = Heartbeat(age=math.inf, at=None, proto=None, pattern=None, channel=None, abi=None, render_rate=None)
 
@@ -158,8 +164,7 @@ def heartbeat_live(heartbeat: Heartbeat) -> bool:
     """A loaded, compatible Bridge that is ticking now: the one definition of "the Bridge is live"."""
     return (
         heartbeat.age <= BRIDGE_HEARTBEAT_FRESH_SECONDS
-        and heartbeat.proto == BRIDGE_PROTO
-        and heartbeat.abi == "ok"
+        and heartbeat.handshake_ok
         and heartbeat.instances == 1
         and bool(heartbeat.pid)
         and heartbeat.project_epoch is not None

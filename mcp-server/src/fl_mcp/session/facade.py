@@ -313,7 +313,7 @@ class FLSession:
         pid = bridge_pid(root)
         if self._audio_endpoint is not None and pid != self._audio_bridge_pid:
             self._stop_audio_stream(send_stop=False)
-        live = pid is not None and heartbeat.age <= 10.0 and heartbeat.proto == 2 and heartbeat.abi == "ok"
+        live = pid is not None and heartbeat.age <= 10.0 and heartbeat.handshake_ok
         if live and self._audio_endpoint is None:
             self._start_audio_stream(pid)
 
@@ -926,9 +926,7 @@ class FLSession:
                 "Check which song is open and reconnect before editing.",
             )
         hello = self.link.confirm_host()
-        # The Bridge checks the running FL before it says abi=ok. A failed check writes one
-        # heartbeat and stops, so this process's verdict counts however old it is.
-        if heartbeat.pid == hello.fl_pid and heartbeat.abi != "ok":
+        if heartbeat.pid == hello.fl_pid and not heartbeat.handshake_ok:
             raise errors.ToolError(
                 "note_plane_unavailable",
                 f"FL MCP has not passed its check of this FL Studio, so '{action}' was not run.",

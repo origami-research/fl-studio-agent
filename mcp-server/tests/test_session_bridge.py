@@ -457,17 +457,22 @@ def test_stale_heartbeat_with_fl_gone_is_not_blamed_on_the_gui_thread(
 
 @pytest.mark.parametrize("proto", [None, 1], ids=["missing", "mismatched"])
 def test_unspoken_heartbeat_proto_refuses_a_note_write(monkeypatch, tmp_path, bridge_env, no_reload, proto):
-    """A heartbeat whose protocol the server does not speak is no live Bridge -
-    exactly analogous to the wire's dropped-frames codec check."""
+    """A failed handshake is an update problem, not a reason to open another song."""
     write_heartbeat(bridge_env, proto=proto)
     writes: list[bool] = []
     monkeypatch.setattr(flp, "write_notes", lambda *args, **kwargs: writes.append(True))
     spool = FakeSpool()
-    session, _ = make_session(
-        control=selected_channel_control(0), transport=spool, project=template_copy(tmp_path)
-    )
+    control = selected_channel_control(0)
+    session, _ = make_session(control=control, transport=spool, project=template_copy(tmp_path))
 
-    assert_refused_without_writing(session, spool, writes, no_reload)
+    with pytest.raises(errors.ToolError) as refused:
+        session.write_notes(TARGET, NOTES, "merge")
+    assert refused.value.category == "note_plane_unavailable"
+    assert "has not passed its check" in refused.value.message
+    assert "update FL Studio Agent" in refused.value.fix
+    assert refused.value.retryable is False
+    assert control.frames == ["ctl.hello"]
+    assert spool.sent == [] and writes == [] and no_reload == []
 
 
 def test_a_target_selected_beside_another_channel_becomes_the_only_one(
