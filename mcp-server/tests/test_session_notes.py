@@ -24,7 +24,6 @@ from session_fakes import (
     FakeControl,
     FakeSpool,
     FakeStore,
-    isolate_spool,
     live_untargeted_bridge,
     make_session,
     snapshot_answer,
@@ -270,7 +269,7 @@ def test_no_live_bridge_refuses_plainly_and_logs_why(monkeypatch, project, no_re
     """The Bridge is required: with none ticking (FL on another song, or none
     installed) a write must not save FL's open song, rewrite the file and relaunch
     FL, as the old file fallback did. It refuses and says how to fix it."""
-    isolate_spool(monkeypatch)
+    monkeypatch.setattr("fl_mcp.session.detect.spool_roots", lambda: [])
     writes: list[bool] = []
     monkeypatch.setattr(flp, "write_notes", lambda *args, **kwargs: writes.append(True))
     control = FakeControl(hello=HELLO)

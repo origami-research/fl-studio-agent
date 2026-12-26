@@ -294,10 +294,3 @@ def live_untargeted_bridge(monkeypatch, root: Path) -> int:
     heartbeat = bridge_identity() + f"unix_time={stamp}\nproto={detect_mod.BRIDGE_PROTO}\nabi=ok\npat=-1\nchan=-1\nrender_rate=1\n"
     (root / detect_mod.BRIDGE_HEARTBEAT_FILE).write_text(heartbeat, encoding="utf-8")
     return stamp
-
-
-def isolate_spool(monkeypatch) -> None:
-    """detect() reads bridge heartbeats under the real spool roots; the fast
-    suite must never see this machine's. Call from an autouse fixture; bridge
-    tests re-point spool_roots at tmp_path instead."""
-    monkeypatch.setattr(detect_mod, "spool_roots", lambda: [])

@@ -13,7 +13,8 @@ import pytest
 from sdk_fakes import DEFAULT_CHANNELS, FakeControl, FakeSession
 
 from fl_mcp import logs, profile, sounds, user_sounds
-from fl_mcp.fl import install, sound_packs, sound_search
+from fl_mcp.core.carriers import spool
+from fl_mcp.fl import install, paths, sound_packs, sound_search
 from fl_mcp.fl.steps import InstallStep
 from fl_mcp.session import link as link_mod
 from fl_mcp.store import Store
@@ -76,6 +77,20 @@ def no_live_control_link(request, monkeypatch):
     if request.node.get_closest_marker("e2e") is None:
         monkeypatch.setattr(link_mod, "fl_pids", lambda: [])
         monkeypatch.setattr(link_mod, "fl_process_running", lambda: False)
+
+
+REAL_FL_SETTINGS = frozenset(paths.fl_settings_dirs())
+
+
+@pytest.fixture(autouse=True)
+def no_live_bridge(request, monkeypatch):
+    """Offline tests never read or write the Bridge folder of an FL installed on this
+    computer: an open FL's live heartbeat would change their results. Folders a test makes still count.
+    """
+    if request.node.get_closest_marker("e2e") is None:
+        monkeypatch.setattr(
+            spool, "fl_settings_dirs", lambda: [d for d in paths.fl_settings_dirs() if d not in REAL_FL_SETTINGS]
+        )
 
 
 @pytest.fixture(autouse=True)

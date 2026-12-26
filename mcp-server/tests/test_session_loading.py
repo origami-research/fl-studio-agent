@@ -28,7 +28,6 @@ from session_fakes import (
     HELLO,
     FakeControl,
     FakeSpool,
-    isolate_spool,
     live_untargeted_bridge,
     make_session,
     snapshot_answer,
@@ -66,11 +65,6 @@ REEVERB = "Plugin presets/Effects/Fruity Reeverb 2/Drum Room.fst"
 VST = "Plugin presets/VST/Some Synth/Init.fst"
 SAMPLER = "Channel presets/Sampler/Default.fst"
 PING_OK = SpoolResponse(id=0, ok=True, op="ping")
-
-
-@pytest.fixture(autouse=True)
-def _no_real_spool(monkeypatch):
-    isolate_spool(monkeypatch)
 
 
 @pytest.fixture

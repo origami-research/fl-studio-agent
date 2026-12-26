@@ -18,7 +18,6 @@ from session_fakes import (
     FakeControl,
     FakePlatform,
     FakeSpool,
-    isolate_spool,
     live_untargeted_bridge,
     make_session,
 )
@@ -34,11 +33,6 @@ from fl_mcp.session import link as link_mod
 from fl_mcp.session.link import ControlLink
 
 pytestmark = pytest.mark.usefixtures("known_install")
-
-
-@pytest.fixture(autouse=True)
-def isolated_spool(monkeypatch):
-    isolate_spool(monkeypatch)
 
 
 class FakeClock:

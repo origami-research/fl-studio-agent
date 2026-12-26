@@ -5,16 +5,11 @@ from __future__ import annotations
 import json
 
 import pytest
-from session_fakes import HELLO, FakeControl, FakePlatform, isolate_spool
+from session_fakes import HELLO, FakeControl, FakePlatform
 
 from fl_mcp import plugin_models
 from fl_mcp.plugin_models import load_bundled_param_models
 from fl_mcp.session import create_session
-
-
-@pytest.fixture(autouse=True)
-def isolated_spool(monkeypatch):
-    isolate_spool(monkeypatch)
 
 
 @pytest.fixture()

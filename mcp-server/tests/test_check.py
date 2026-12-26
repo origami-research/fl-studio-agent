@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from session_fakes import FIVE_CHANNEL_PROJECT, HELLO, FakeControl, isolate_spool, make_session
+from session_fakes import FIVE_CHANNEL_PROJECT, HELLO, FakeControl, make_session
 
 from fl_mcp import errors
 from fl_mcp.schemas import ControlResponse, Note, Target
@@ -26,11 +26,6 @@ from fl_mcp.session.controls import overlaps_looped
 from fl_mcp.store import file_revision
 
 pytestmark = pytest.mark.usefixtures("known_install")
-
-
-@pytest.fixture(autouse=True)
-def isolated_spool(monkeypatch):
-    isolate_spool(monkeypatch)
 
 
 class FakeClock:
