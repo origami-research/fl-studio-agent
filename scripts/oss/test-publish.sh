@@ -14,7 +14,9 @@ set -eu
 mkdir "$OSS_VERIFIED_DIST"
 echo wheel > "$OSS_VERIFIED_DIST/test.whl"
 echo source > "$OSS_VERIFIED_DIST/test.tar.gz"
-echo "Status: PASS" > "$OSS_VERIFICATION_REPORT"
+status=PASS
+if [ "$CASE" = failed-report ]; then status=FAIL; fi
+echo "Status: $status" > "$OSS_VERIFICATION_REPORT"
 echo "Public commit: $FAKE_SHA" >> "$OSS_VERIFICATION_REPORT"
 echo "Wheel SHA-256: $(cat files/digest)" >> "$OSS_VERIFICATION_REPORT"
 if [ "$CASE" = tampered ]; then echo changed > "$OSS_VERIFIED_DIST/test.whl"; fi
@@ -139,7 +141,7 @@ rehearse() {
   echo "passed $scenario"
 }
 echo previous > main
-for scenario in other-commit other-wheel malformed unpinned tampered; do
+for scenario in other-commit other-wheel malformed unpinned tampered failed-report; do
   rehearse "$scenario" fail ""
   test ! -s events
 done

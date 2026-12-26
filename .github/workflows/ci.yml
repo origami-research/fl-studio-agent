@@ -68,8 +68,8 @@ jobs:
       - if: matrix.shard == 1
         name: Rehearse interrupted publication offline
         run: bash ../scripts/oss/test-publish.sh
-      # The fake-FL suite runs anywhere; live e2e (FL_E2E) is local/nightly only.
-      - run: .venv/bin/python -m pytest -q --ignore=tests/e2e --shard ${{ matrix.shard }}/3 --durations=10
+      # The e2e directory also contains offline checks. Only marked tests need FL.
+      - run: .venv/bin/python -m pytest -q -m "not e2e" --shard ${{ matrix.shard }}/3 --durations=10
   # The macOS boundary (docs/38): real cells and shell commands under Seatbelt,
   # on a macOS runner. These tests start sandbox-exec, kernels and network
   # calls, so they run only where FLMCP_SANDBOX_TESTS=1 asks for them; a run

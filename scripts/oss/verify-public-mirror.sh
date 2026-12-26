@@ -19,7 +19,6 @@ trap 'rm -rf "$work_dir"' EXIT
 
 # Each check calls begin_check, so the counts in the report are derived, never maintained by
 # hand (2026-10-22: the hand-kept total had drifted one above the real number of checks).
-failures=()
 checks=0
 failed_checks=0
 current_failed=0
@@ -28,7 +27,6 @@ begin_check() {
   current_failed=0
 }
 record_failure() {
-  failures+=("$1")
   echo "FAIL: $1" >&2
   if ((current_failed == 0)); then
     failed_checks=$((failed_checks + 1))
@@ -221,7 +219,7 @@ if [[ -n "$identity_hits" ]]; then
 fi
 
 status=PASS
-if ((${#failures[@]})); then
+if ((failed_checks)); then
   status=FAIL
 fi
 report=$(cat <<EOF
@@ -244,7 +242,8 @@ if [[ -n "$report_file" ]]; then
   printf '%s\n' "$report" >"$report_file"
 fi
 
-((${#failures[@]} == 0))
+# Bash 3.2 on macOS can continue after a false arithmetic command under set -e.
+[[ "$status" == PASS ]] || exit 1
 if [[ -n ${OSS_VERIFIED_DIST:-} ]]; then
   [[ ! -e "$OSS_VERIFIED_DIST" ]] || { echo "refusing to replace existing distribution" >&2; exit 2; }
   mv "$work_dir/release" "$OSS_VERIFIED_DIST"

@@ -44,4 +44,4 @@ Every row above is live in the tree as written. Thin public wrappers such as `wr
 | Live matrix | `tests/e2e/test_matrix_live.py` | FL itself testifies to the same cycle |
 | Compose -> arrange -> render | `tests/e2e/test_matrix_render.py` | rendered WAV validates the top-level workflow |
 | Provenance | `tests/e2e/test_provenance.py` | capability tags are current and honest |
-| Router rule | `tests/e2e/test_router_generic.py` | first-serving-lane, priority order, kind-agnostic |
+| Router rule | `tests/test_router_ops.py` | first-serving-lane, priority order, kind-agnostic |

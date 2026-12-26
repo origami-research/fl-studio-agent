@@ -11,13 +11,13 @@ from fl_mcp.core.router import (
     FILE_PROVIDES,
     Capability,
     CapabilityUnavailable,
-    Target,
+    Operation,
     bridge_provides,
     route,
     satisfied,
 )
 from fl_mcp.ops import notes
-from fl_mcp.schemas import Note
+from fl_mcp.schemas import Note, Target
 
 # -- fakes: lanes are (name, served kinds, provides) - exactly the data a real
 # lane binds.
@@ -78,6 +78,23 @@ def caps(**overrides):
 
 
 TARGET = Target(pattern=1, channel=0)
+
+
+@pytest.mark.parametrize("kind", ["write_notes", "clear_notes", "set_levels", "set_mixer", "write_playlist"])
+@pytest.mark.parametrize("available,expected", [((0, 1), 0), ((1,), 1), ((), None)])
+def test_route_uses_the_first_serving_lane_for_any_kind(kind, available, expected):
+    op = Operation(kind=kind, target=TARGET, requires=Capability(0))
+    evidence, breaker = caps(), FakeBreaker(None)
+    lanes = [
+        FakeLane(name, {kind} if i in available else set(), lambda *_: FILE_PROVIDES)
+        for i, name in enumerate(("bridge", "project-write"))
+    ]
+    if expected is None:
+        with pytest.raises(CapabilityUnavailable):
+            route(op, evidence, lanes, breaker)
+    else:
+        assert route(op, evidence, lanes, breaker) is lanes[expected]
+
 
 # -- THE table: every op kind x evidence -> lane. expected None = no lane can
 # serve (route raises). verdict None = the ping gate must never fire.
