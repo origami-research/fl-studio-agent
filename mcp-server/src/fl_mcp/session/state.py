@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from fl_mcp import errors, flp
 from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION, controller_protocol_matches
 from fl_mcp.core.carriers.spool import spool_roots
-from fl_mcp.fl.paths import fl_user_data_dir, piano_roll_scripts_dir
+from fl_mcp.fl.paths import fl_user_data_dir, log_dir, piano_roll_scripts_dir
 from fl_mcp.fl.process import bridge_pid, fl_process_running, pid_alive
 from fl_mcp.profile import installed_bridge_build, profile_gate
 from fl_mcp.schemas import (
@@ -266,6 +266,7 @@ def doctor(session: FLSession, *, clock: Callable[[], float] = time.time) -> Doc
         bridge=bridge,
         sound_search=_sound_search(),
         stem_split=_stem_split(),
+        logs=str(log_dir()),
     )
 
 

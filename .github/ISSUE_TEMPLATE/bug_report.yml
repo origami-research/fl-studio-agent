@@ -1,13 +1,12 @@
 name: Bug report
-description: Report a reproducible problem after public launch.
+description: Report a reproducible problem.
 title: "bug: "
 labels: ["triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        This template is a launch draft. Do not include credentials, private projects,
-        or proprietary FL Studio files.
+        This page is public. Do not include credentials, private projects, or proprietary FL Studio files.
   - type: textarea
     id: expected
     attributes:
@@ -21,6 +20,19 @@ body:
       description: Include the smallest public-safe reproduction and command output.
     validations:
       required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Doctor report
+      description: With FL Studio open, run `uvx --python 3.12 --from fl-studio-agent fl-mcp-doctor` and paste what it prints. It shows file paths, which can contain your user name.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Engine log
+      description: The doctor report's `logs` names a folder. Attach its newest `server` log, after checking it for anything private; it can name your files, channels and presets.
   - type: input
     id: version
     attributes:

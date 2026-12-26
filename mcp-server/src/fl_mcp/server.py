@@ -8,7 +8,7 @@ model tool. ``--workspace-only`` serves ``run`` with no FL session.
 LANE W implements this module (docs/21). No module globals: the session is
 built in the lifespan and injected into tools via the framework's Context
 (verified supported by the installed MCP version). ``main()`` configures
-logging to STDERR - stdout is the JSON-RPC wire, one stray line corrupts it.
+logging away from stdout (logs.py): it is the JSON-RPC wire, one stray line corrupts it.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ import pydantic_core
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent
 
-from fl_mcp import __version__, manual
+from fl_mcp import __version__, logs, manual
 from fl_mcp.contract import (
     ENV_KERNEL_ROOT,
     WORKSPACE_ONLY_FLAG,
@@ -60,7 +60,6 @@ SERVER_INSTRUCTIONS = (
 WORKSPACE_ONLY_INSTRUCTIONS = (
     "A Python workspace with no FL Studio session: use the run tool; its description says what it has."
 )
-LOG_LEVEL_ENV = "FL_MCP_LOG"
 
 
 @contextlib.asynccontextmanager
@@ -107,6 +106,7 @@ def _tool_boundary(fn: Any) -> Any:
         try:
             return fn(*args, **kwargs)
         except ToolError as exc:
+            log.warning("%s refused: %s: %s", fn.__name__, exc.category, exc.message)
             return _tool_error_response(_tool_error_result(exc))
         except Exception as exc:
             log.exception("unexpected exception executing tool %s", fn.__name__)
@@ -228,8 +228,7 @@ def _confined() -> bool:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Entry point: logging.basicConfig(stream=sys.stderr, level from
-    $FL_MCP_LOG), construct the MCP server with the lifespan, run.
+    """Entry point: start the log, construct the MCP server with the lifespan, run.
 
     MCP clients start it with no arguments; ``--help`` and ``--version`` exist
     so a person checking an install gets an answer instead of a server waiting
@@ -246,11 +245,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="serve run with no FL session: plain Python in the confined kernel, fl calls refused",
     )
     args = parser.parse_args(argv)
-    logging.basicConfig(
-        stream=sys.stderr,
-        level=os.environ.get(LOG_LEVEL_ENV, "INFO").upper(),
-        format="%(asctime)s %(name)s %(levelname)s %(message)s",
-        force=True,  # stdout is the JSON-RPC wire; no prior handler may hold it
-    )
+    logs.configure("server")
     os.environ["NUMBA_CACHE_DIR"] = str(numba_cache_dir())
-    create_server(workspace_only=args.workspace_only).run()
+    try:
+        create_server(workspace_only=args.workspace_only).run()
+    except Exception:
+        log.exception("the server stopped")
+        raise SystemExit(1) from None

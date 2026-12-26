@@ -23,7 +23,7 @@ import anyio
 import pytest
 from mcp.types import CallToolResult
 
-from fl_mcp import __version__, server
+from fl_mcp import __version__, logs, server
 from fl_mcp.contract import build_version
 from fl_mcp.fl import paths as flpaths
 from fl_mcp.kernel.host import ENV_RUN_BUDGET, RUN_BUDGET_SECONDS, KernelHost
@@ -287,7 +287,7 @@ def test_main_logs_to_stderr_at_the_env_level(monkeypatch):
     honor $FL_MCP_LOG before serving."""
     ran = {}
     monkeypatch.setattr(server.MCPServer, "run", lambda self: ran.setdefault("ok", True))
-    monkeypatch.setenv(server.LOG_LEVEL_ENV, "debug")
+    monkeypatch.setenv(logs.LEVEL_ENV, "debug")
 
     root = logging.getLogger()
     saved_handlers, saved_level = root.handlers[:], root.level
@@ -295,7 +295,7 @@ def test_main_logs_to_stderr_at_the_env_level(monkeypatch):
         server.main([])
         assert ran == {"ok": True}
         assert root.level == logging.DEBUG
-        streams = [h.stream for h in root.handlers if isinstance(h, logging.StreamHandler)]
+        streams = [h.stream for h in root.handlers if not isinstance(h, logging.FileHandler)]
         assert streams == [sys.stderr]
     finally:
         root.handlers[:] = saved_handlers

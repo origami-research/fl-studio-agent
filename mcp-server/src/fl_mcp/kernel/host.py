@@ -385,6 +385,7 @@ class KernelHost:
 
     def _lost(self, kernel: _Kernel, what_happened: str) -> RunResult:
         kernel.kill()
+        log.warning("the kernel process %s", what_happened)
         return RunResult(
             outcome="kernel_lost",
             stdout="",
@@ -401,7 +402,10 @@ class KernelHost:
         try:
             value = self._dispatch(call, cell)
         except ToolError as exc:
-            log.info("fl.%s refused after %.1f s: %s", call.method, time.monotonic() - started, exc.category)
+            log.info(
+                "fl.%s refused after %.1f s: %s: %s",
+                call.method, time.monotonic() - started, exc.category, exc.message,
+            )  # fmt: skip
             return wire.Reply(id=call.id, error=wire.WireError.from_tool_error(exc))
         except Exception as exc:  # the RPC boundary: logged here, reported to the cell as its error
             log.exception("kernel call %s failed after %.1f s", call.method, time.monotonic() - started)

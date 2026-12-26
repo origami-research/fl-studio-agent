@@ -505,6 +505,8 @@ class DoctorReport(BaseModel):
     sound_search: str
     # Whether fl.separate can split audio here: "ready" or "unavailable: <why>". Not a plane either.
     stem_split: str
+    # The folder of the server's and the broker's logs, for finding out what failed earlier.
+    logs: str
 
 
 # -- spool wire (server <-> code inside FL) ----------------------------------

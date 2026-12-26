@@ -29,7 +29,8 @@ def _report(status: str) -> DoctorReport:
     bridge = BridgeInstall(installed=False, path='/FL/Plugins/Fruity/Effects/FL MCP Bridge')
     return DoctorReport(status=status, control_plane=plane, note_plane=plane, project_file=plane, bridge=bridge,
                         sound_search="by name only: the sound index is not installed",
-                        stem_split="unavailable: the stem model is not installed")
+                        stem_split="unavailable: the stem model is not installed",
+                        logs="/app-data/logs")
 
 
 @pytest.mark.parametrize(("status", "code"), [("ok", 0), ("not_ready", 1)])

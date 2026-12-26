@@ -18,6 +18,7 @@ Two distinct trees, easy to conflate:
       +-- projects/<project-key>/    shadow.json, actions.jsonl, manifest.json,
                                      params/<plugin>.json
       +-- sounds/CC0/<pack>/...      the CC0 sample packs (sound_packs.py)
+      +-- logs/                      the server's and the broker's logs (logs.py)
       +-- user-sounds/               roots.json, user-index.npz (user_sounds.py)
 
   The Bridge plugin and the store are native/host code with no sandbox
@@ -215,6 +216,11 @@ def numba_cache_dir() -> Path:
     source, is an install the user may not write, where Windows' tempfile retries forever (arena box,
     0.1.28: place() hung)."""
     return app_data_root() / "numba"
+
+
+def log_dir() -> Path:
+    """Where the server and the broker keep their logs (logs.py)."""
+    return app_data_root() / "logs"
 
 
 def sound_library_dir() -> Path:

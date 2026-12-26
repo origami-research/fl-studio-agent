@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from fl_mcp import logs
 from fl_mcp.core.carriers.wire import WIRE_PROTOCOL_VERSION, ControlUnavailable
 from fl_mcp.errors import ToolError
 from fl_mcp.fl.paths import app_data_root
@@ -248,7 +249,8 @@ class ControlBroker:
             return {"kind": "response", "response": result.model_dump()}
         except ToolError as exc:
             return _error(exc)
-        except Exception as exc:  # noqa: BLE001 - malformed client input must not drop the wire
+        except Exception as exc:  # malformed client input must not drop the wire
+            log.exception("a request failed in the broker")
             return {
                 "kind": "error",
                 "category": "fl_api_error",
@@ -270,7 +272,7 @@ def _endpoint_answers(endpoint: BrokerEndpoint) -> bool:
 
 
 def main() -> None:
-    logging.basicConfig(stream=sys.stderr, level=os.environ.get("FL_MCP_LOG", "INFO").upper())
+    logs.configure("broker")
     broker = ControlBroker()
     try:
         bound = broker.bind()
