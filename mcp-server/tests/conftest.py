@@ -51,6 +51,14 @@ def pytest_collection_modifyitems(config, items):
         index, count = (int(part) for part in shard.split("/"))
         if not 1 <= index <= count:
             raise pytest.UsageError(f"--shard {shard}: K must be between 1 and N")
+        # Shards are the gates' full suite. A filter there once hid broken tests until the release check.
+        narrowed = [
+            o for o in ("markexpr", "keyword", "ignore", "ignore_glob", "deselect") if config.getoption(o)
+        ]
+        if narrowed or config.args_source is not pytest.Config.ArgsSource.TESTPATHS:
+            raise pytest.UsageError(
+                f"--shard runs the whole suite; remove the test selection {narrowed or config.args}"
+            )
         config.hook.pytest_deselected(items=[item for n, item in enumerate(items) if n % count != index - 1])
         items[:] = [item for n, item in enumerate(items) if n % count == index - 1]
 
