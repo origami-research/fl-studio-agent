@@ -17,7 +17,6 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
 
 from fl_mcp import errors, flp, scene, stem_model
 from fl_mcp import sounds as stock_sounds
@@ -80,7 +79,7 @@ from fl_mcp.schemas import (
     Target,
     WriteResult,
 )
-from fl_mcp.store import Store, roll_revision
+from fl_mcp.store import NoteState, ProjectRevision, Store, roll_revision
 
 from . import arrangement, controls, lifecycle, loading, preview, routing, state
 from . import check as check_mod
@@ -100,6 +99,9 @@ from .link import ControlCarrier, ControlLink
 from .notes import BridgeLane, FileLane
 
 log = logging.getLogger(__name__)
+
+# What an undo puts back besides FL: note state, placed clips, audio clips, and the song file's revision.
+_Caches = tuple[NoteState, list[PlacedClip], list[PlaylistClip], ProjectRevision | None]
 
 # The project this session may rewrite (the project-write backend's target).
 ENV_PROJECT = ENV_AGENT_PROJECT
@@ -594,7 +596,10 @@ class FLSession:
         """A pattern FL copied reads as the source's notes: record them for the copy."""
         for (pattern, channel), notes in self.all_notes().items():
             if pattern == source and notes:
-                self.store.record_write(Target(pattern=dest, channel=channel), [], notes, "replace", "live", 0)
+                self.store.record_write(
+                    Target(pattern=dest, channel=channel), [], notes, "replace", "live", 0,
+                    revision=note_ops.project_revision(self),
+                )
 
     def presets(self, channel: ChannelTarget) -> list[str]:
         return preset_ops.presets(self, controls.channel_index(self, channel))
@@ -718,12 +723,15 @@ class FLSession:
         """Where FL's undo history is now, for ``undo(to=...)``."""
         return self._history.mark()
 
-    def _caches(self) -> tuple[Any, list[PlacedClip], list[PlaylistClip]]:
-        return self.store.snapshot(), list(self._placed), list(self._audio_clips)
+    def _caches(self) -> _Caches:
+        return self.store.snapshot(), list(self._placed), list(self._audio_clips), note_ops.project_revision(self)
 
-    def _restore_caches(self, caches: tuple[Any, list[PlacedClip], list[PlaylistClip]]) -> None:
-        notes, self._placed, self._audio_clips = caches
+    def _restore_caches(self, caches: _Caches, edited: bool) -> None:
+        """``edited``: the undone calls changed notes or clips, which are read from the song file."""
+        notes, self._placed, self._audio_clips, revision = caches
         self.store.restore(notes)
+        if edited and self.fl_license is not FLLicense.TRIAL and note_ops.project_revision(self) != revision:
+            note_ops.save_undone(self)
 
     # -- reads ----------------------------------------------------------------
 

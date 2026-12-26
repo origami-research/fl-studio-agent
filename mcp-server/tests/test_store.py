@@ -12,7 +12,6 @@ from __future__ import annotations
 import pytest
 
 from fl_mcp import store as store_mod
-from fl_mcp.clock import now
 from fl_mcp.schemas import Note, Target
 from fl_mcp.store import Store, diff_notes, note_hash, noteset_hash
 
@@ -159,8 +158,8 @@ def test_returned_note_lists_are_copies(tmp_path):
 
 def test_direct_lookup_has_the_same_strict_save_boundary_as_a_full_read(tmp_path):
     store = Store("proj", root=tmp_path)
-    saved = now()
-    store.restore({(1, 0): (saved, [])})
+    saved = (1, 2, 3, 4)
+    store.restore({(1, 0): ((1, 2, 3, 3), [])})
     assert store.notes_at(target()) == []
     assert store.notes_at(target(), saved) is None
     assert store.written(saved) == {}
@@ -171,8 +170,8 @@ def test_a_later_save_supersedes_the_records_it_postdates(tmp_path):
     older than that save the saved project is the newer evidence."""
     store = Store("proj", root=tmp_path)
     store.record_write(target(1, 0), [], make_notes("C4"), "replace", "bridge", 1)
-    saved = now()
-    store.record_write(target(2, 0), [], make_notes("E4"), "replace", "bridge", 2)
+    saved = (1, 2, 3, 4)
+    store.record_write(target(2, 0), [], make_notes("E4"), "replace", "bridge", 2, revision=saved)
 
     assert store.notes_at(target(1, 0), saved) is None
     assert [n.key for n in store.notes_at(target(2, 0), saved)] == [64]

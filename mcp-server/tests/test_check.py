@@ -23,6 +23,7 @@ from fl_mcp import errors
 from fl_mcp.schemas import ControlResponse, Note, Target
 from fl_mcp.session.check import METER_DECAY_SECONDS, PEAK_POLL_SECONDS
 from fl_mcp.session.controls import overlaps_looped
+from fl_mcp.store import file_revision
 
 pytestmark = pytest.mark.usefixtures("known_install")
 
@@ -128,9 +129,10 @@ def seeded(control: PlayingFL, clock: FakeClock, project: Path | None):
     """A session whose note record holds what each channel was written."""
     session, store = make_session(control=control, monotonic=clock, sleep=clock.sleep, project=project)
     beat = lambda b: [Note(key=60, start=b, length=1)]  # noqa: E731 - one expression
+    revision = file_revision(project) if project else None
     for channel in (0, 1, 3, 4, 5, 6):
-        store.record_write(Target(pattern=1, channel=channel), [], beat(0), "replace", "bridge", channel + 1)
-    store.record_write(Target(pattern=1, channel=2), [], beat(12), "replace", "bridge", 9)  # bar 4 only
+        store.record_write(Target(pattern=1, channel=channel), [], beat(0), "replace", "bridge", channel + 1, revision=revision)
+    store.record_write(Target(pattern=1, channel=2), [], beat(12), "replace", "bridge", 9, revision=revision)  # bar 4 only
     return session
 
 

@@ -46,7 +46,7 @@ def cache():
 
 @pytest.fixture
 def history(ring, cache):
-    def restore(taken):
+    def restore(taken, edited):
         cache.update(taken)
 
     return History(ring, lambda: dict(cache), restore)

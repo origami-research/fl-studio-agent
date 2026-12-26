@@ -85,7 +85,7 @@ class _Call:
 
 
 class History:
-    def __init__(self, link: ControlLink, snapshot: Callable[[], Any], restore: Callable[[Any], None]) -> None:
+    def __init__(self, link: ControlLink, snapshot: Callable[[], Any], restore: Callable[[Any, bool], None]) -> None:
         self._link = link
         self._snapshot = snapshot
         self._restore = restore
@@ -179,8 +179,8 @@ class History:
                 self._link.command(op, args)
         if budget:
             self._step_back_to(to, budget)
-        self._restore(taken[0].caches)
         self._calls = earlier
+        self._restore(taken[0].caches, any(c.action in REVERTS for c in taken))
         return sum(c.changes_song for c in taken)
 
     def _step_back_to(self, target: int, budget: int) -> None:

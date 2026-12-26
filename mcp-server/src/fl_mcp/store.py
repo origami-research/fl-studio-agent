@@ -4,7 +4,7 @@ FL has no live note getter (PROBE_VERDICT Q1, re-checked 2026-10-18), so the
 note state of a target this session wrote is the state FL confirmed for that
 write; every other target is whatever the project held when FL loaded it,
 and a later save of the project (FL saving its live state) supersedes the
-records it postdates (docs/27 "Note state"). The state is in memory on purpose: it describes the
+records from a different file revision (docs/27 "Note state"). The state is in memory on purpose: it describes the
 FL session this server drives, and a later server must not inherit claims
 about an FL that has since been reset. The action log (before/after hashes
 and the structured delta per write) is durable history. No FL IO here - the
@@ -18,12 +18,10 @@ import json
 import threading
 from collections import Counter
 from collections.abc import Iterator
-from datetime import datetime
 from pathlib import Path
 
 from pydantic import TypeAdapter
 
-from fl_mcp.clock import now
 from fl_mcp.fl import paths
 
 from .schemas import (
@@ -48,6 +46,16 @@ _HASH_LEN = 16  # 64 bits of sha256; ample for per-project note sets
 _MIN_MOVE_CONFIDENCE = 0.001
 
 
+# Device, file identifier, size and nanosecond mtime. Session caches only.
+ProjectRevision = tuple[int, int, int, int]
+NoteState = dict[tuple[int, int], tuple[ProjectRevision | None, list[Note]]]
+
+
+def file_revision(project: Path) -> ProjectRevision:
+    stat = project.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
 class Store:
     """Per-session note state plus a durable action log. Thread-safe: MCP dispatches concurrently."""
 
@@ -56,7 +64,7 @@ class Store:
         self.root = root if root is not None else paths.project_dir(project_key)
         self.actions_path = self.root / "actions.jsonl"
         self._lock = threading.Lock()
-        self._notes: dict[tuple[int, int], tuple[datetime, list[Note]]] = {}
+        self._notes: NoteState = {}
 
     def record_write(
         self,
@@ -66,6 +74,8 @@ class Store:
         mode: NoteWriteMode,
         backend: str,
         command_id: int,
+        *,
+        revision: ProjectRevision | None = None,
     ) -> NoteDelta:
         """Make ``after`` the target's state, then append the ActionEntry.
 
@@ -73,7 +83,7 @@ class Store:
         log append (raised to the caller) must not leave reads stale."""
         delta = diff_notes(before, after)
         with self._lock:
-            self._notes[(target.pattern, target.channel)] = (now(), list(after))
+            self._notes[(target.pattern, target.channel)] = (revision, list(after))
             entry = ActionEntry(
                 id=command_id,
                 op="clear_notes" if not after and mode == "replace" else "add_notes",
@@ -94,30 +104,29 @@ class Store:
                 f.write("\n")
         return delta
 
-    def notes_at(self, target: Target, saved_at: datetime | None = None) -> list[Note] | None:
-        """The target's state if this session wrote it after ``saved_at`` (the
-        project's last save, which holds everything FL had then), else None."""
+    def notes_at(self, target: Target, revision: ProjectRevision | None = None) -> list[Note] | None:
+        """Use a live write only while the song still has the same saved revision."""
         with self._lock:
             entry = self._notes.get((target.pattern, target.channel))
-            if entry is None or (saved_at is not None and entry[0] <= saved_at):
+            if entry is None or (revision is not None and entry[0] != revision):
                 return None
             return list(entry[1])
 
-    def written(self, saved_at: datetime | None = None) -> dict[tuple[int, int], list[Note]]:
-        """Every (pattern, channel) this session wrote after ``saved_at``, with its state."""
+    def written(self, revision: ProjectRevision | None = None) -> dict[tuple[int, int], list[Note]]:
+        """Same revision boundary as notes_at for a whole-song read."""
         with self._lock:
             return {
                 key: list(notes)
-                for key, (at, notes) in self._notes.items()
-                if saved_at is None or at > saved_at
+                for key, (saved, notes) in self._notes.items()
+                if revision is None or saved == revision
             }
 
-    def snapshot(self) -> dict[tuple[int, int], tuple[datetime, list[Note]]]:
+    def snapshot(self) -> NoteState:
         """The note state now, for ``restore`` after FL took the writes back."""
         with self._lock:
             return dict(self._notes)
 
-    def restore(self, notes: dict[tuple[int, int], tuple[datetime, list[Note]]]) -> None:
+    def restore(self, notes: NoteState) -> None:
         with self._lock:
             self._notes = dict(notes)
 

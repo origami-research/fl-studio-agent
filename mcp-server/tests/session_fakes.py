@@ -233,9 +233,9 @@ class FakeStore(Store):
         super().__init__("fake", root=Path(tempfile.mkdtemp(prefix="flmcp-fake-store-")))
         self.writes: list[tuple[Target, list[Note], list[Note], str, str, int]] = []
 
-    def record_write(self, target, before, after, mode, backend, command_id) -> NoteDelta:
+    def record_write(self, target, before, after, mode, backend, command_id, *, revision=None) -> NoteDelta:
         self.writes.append((target, before, after, mode, backend, command_id))
-        return super().record_write(target, before, after, mode, backend, command_id)
+        return super().record_write(target, before, after, mode, backend, command_id, revision=revision)
 
 
 def make_session(

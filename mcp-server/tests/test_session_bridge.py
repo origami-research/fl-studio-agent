@@ -109,10 +109,11 @@ def selected_channel_control(channel: int = 0) -> FakeControl:
 
 
 def rewrite(project: Path) -> None:
-    """What FL's save does to the song's file: rewrites it now, so its mtime moves on
-    (never into the future, which would supersede the write's own record)."""
-    stamp = max(time.time_ns(), project.stat().st_mtime_ns + 1)
+    """A distinct save even with NTFS 100 ns ticks and a coarse Python clock."""
+    before = project.stat().st_mtime_ns
+    stamp = max(time.time_ns(), before + 1_000)
     os.utime(project, ns=(stamp, stamp))
+    assert project.stat().st_mtime_ns != before
 
 
 def fl_saves_to(control: FakeControl, project: Path) -> FakeControl:
@@ -838,6 +839,28 @@ def test_a_save_after_the_write_supersedes_the_record(monkeypatch, tmp_path, bri
     assert len(session.read_notes(TARGET)) == 1, "the newer save wins"
 
 
+@pytest.mark.parametrize("clock_skew", [0, 3600])
+def test_live_write_expires_on_same_time_file_replacement(
+    monkeypatch, tmp_path, bridge_env, no_reload, clock_skew,
+):
+    project = project_flp(monkeypatch, tmp_path, file_notes=1)
+    stamp = int(time.time()) + clock_skew
+    os.utime(project, (stamp, stamp))
+    session, _ = make_session(
+        control=selected_channel_control(0), project=project, fl_license=FLLicense.TRIAL,
+        transport=FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK}),
+    )
+    live = [Note(key=72, start=0, length=1)]
+    session.write_notes(TARGET, live, "replace")
+    assert session.read_notes(TARGET) == live
+    assert session.all_notes()[(1, 0)] == live
+    replacement = tmp_path / "next.flp"
+    shutil.copy2(project, replacement)
+    replacement.replace(project)
+    assert session.read_notes(TARGET)[0].key == 60
+    assert session.all_notes()[(1, 0)][0].key == 60
+
+
 def test_bridge_writes_without_a_project_file_count_from_this_sessions_writes(
     monkeypatch, tmp_path, bridge_env, no_reload
 ):
@@ -888,7 +911,7 @@ def test_bridge_rewrite_saves_live_readback_for_replace_and_merge(
     session.observer._baseline = {
         (1, 0): [Note(key=existing.key, start=0, length=1, velocity=existing.velocity / 127, pan=0.5)]
     }
-    session.observer._baseline_mtime_ns = session.project.stat().st_mtime_ns
+    session.observer._baseline_revision = notes_mod.project_revision(session)
 
     replaced_result = session.write_notes(TARGET, [Note(key=60, start=0, length=1)], "replace")
     merged_result = session.write_notes(TARGET, [Note(key=64, start=1, length=1)], "merge")
@@ -936,10 +959,110 @@ def test_bridge_waits_for_fl_to_replace_the_file_before_recording_the_edit(
     session.observer.guard_write(TARGET)
     assert [op for op, _ in control.calls].count("ctl.save") == 1
 
+    # Same tick on Windows. A size change alone must still trigger a poll.
+    previous = project.stat().st_mtime_ns
     project.write_bytes(b"user cleared the roll")
-    rewrite(project)
+    os.utime(project, ns=(previous, previous))
     with pytest.raises(UserEditing):
         session.observer.guard_write(TARGET)
+
+
+class SongSpool(FakeSpool):
+    """The Bridge on one open song: its live notes, the notes last saved, and FL's undo steps."""
+
+    def __init__(self) -> None:
+        super().__init__(responses={"ping": PING_OK, "add_notes": BRIDGE_OK, "clear_notes": BRIDGE_OK})
+        self.live = [FlpNote(position=0, length=96, key=60, channel=0, velocity=100, pan=64, pattern=1)]
+        self.saved = list(self.live)
+        self.steps: list[list[FlpNote]] = []
+
+    def send(self, op, **args):
+        if op != "ping":
+            self.steps.append(list(self.live))
+            kept = [n for n in self.live if (n.pattern, n.channel) != (args["target"].pattern, args["target"].channel)]
+            self.live = (self.live if args.get("mode") == "merge" else kept) + [
+                FlpNote(position=int(n.start * 96), length=int(n.length * 96), key=n.key, channel=args["target"].channel,
+                        velocity=round(n.velocity * 127), pan=64, pattern=args["target"].pattern)
+                for n in args.get("notes", ())
+            ]
+        return super().send(op, **args)
+
+
+def song_session(monkeypatch, tmp_path, fl_license: FLLicense, **session_args):
+    project = tmp_path / "agent.flp"
+    project.write_bytes(b"FLhd")
+    song = SongSpool()
+    monkeypatch.setattr(flp, "read", lambda path: fake_project(notes=song.saved))
+
+    def save(_):
+        song.saved = list(song.live)
+        rewrite(project)
+
+    control = selected_channel_control(0)
+    control.handlers |= {
+        "ctl.save": save,
+        "state.undo_probe": lambda args: {"history_pos": len(song.steps), "history_last": 0},
+        "general.undoUp": lambda args: setattr(song, "live", song.steps.pop()),
+    }
+    session, _ = make_session(control=control, transport=song, project=project, fl_license=fl_license, **session_args)
+    return session, song, control
+
+
+@pytest.mark.parametrize("fl_license", [FLLicense.LICENSED, FLLicense.TRIAL])
+def test_after_undo_the_notes_read_as_they_were(monkeypatch, tmp_path, bridge_env, no_reload, fl_license):
+    """A licensed FL saves with every edit, so after an undo the song file still held the undone notes."""
+    session, song, _ = song_session(monkeypatch, tmp_path, fl_license)
+    second = Target(pattern=2, channel=0)
+    before, mark = session.all_notes(), session.undo_mark()
+    session.write_notes(TARGET, [], "replace")
+    session.write_notes(second, NOTES, "replace")
+
+    assert session.undo(mark) == 2
+
+    assert session.all_notes() == before
+    assert session.read_notes(TARGET) == before[(1, 0)] and session.read_notes(second) == []
+    assert song.saved == song.live, "the song on disk no longer holds the undone edits"
+    assert session.write_notes(TARGET, NOTES, "replace").total == 1, "fl's own undo is not a producer's edit"
+
+
+def test_undoing_an_edit_that_was_never_saved_does_not_save(monkeypatch, tmp_path, bridge_env, no_reload):
+    """A song the producer has not saved is not saved by an undo either."""
+    session, _, control = song_session(monkeypatch, tmp_path, FLLicense.LICENSED)
+    with session._write_guard("write_notes"):
+        session.transport.send("add_notes", target=TARGET, notes=NOTES, mode="merge")
+    assert session.undo() == 1
+    assert "ctl.save" not in [op for op, _ in control.calls]
+
+
+def test_undoing_a_level_does_not_save_the_song(monkeypatch, tmp_path, bridge_env, no_reload):
+    """The producer saved between the level change and its undo; the notes in the file are still right."""
+    session, song, control = song_session(monkeypatch, tmp_path, FLLicense.LICENSED)
+    control.handlers["channels.setChannelVolume"] = lambda args: song.steps.append(list(song.live))
+    session.write_notes(TARGET, NOTES, "replace")
+    before = session.read_notes(TARGET)
+    with session._write_guard("set_channel_levels"):
+        session._history.take_back("channels.setChannelVolume", [0, 0.8, 0])
+        session.link.command("channels.setChannelVolume", [0, 0.5, 0])
+        rewrite(session.project)
+    control.calls.clear()
+    assert session.undo() == 1
+    assert "ctl.save" not in [op for op, _ in control.calls]
+    assert session.read_notes(TARGET) == before
+
+
+def test_undo_says_so_when_fl_does_not_save_the_song_again(monkeypatch, tmp_path, bridge_env, no_reload):
+    session, song, control = song_session(monkeypatch, tmp_path, FLLicense.LICENSED)
+    session.write_notes(TARGET, NOTES, "replace")
+    session.write_notes(TARGET, [], "replace")
+    save = control.handlers["ctl.save"]
+    control.handlers["ctl.save"] = lambda args: None
+    with pytest.raises(errors.ToolError, match="undone in FL Studio") as failure:
+        session.undo()
+    assert not failure.value.retryable
+    control.handlers["ctl.save"] = save
+    session.save_project()
+    assert session.read_notes(TARGET)[0].key == NOTES[0].key
+    assert session.undo() == 1, "the earlier edit can still be taken back"
 
 
 def test_a_save_that_left_the_song_file_as_it_was_is_no_readback(monkeypatch, tmp_path, bridge_env, no_reload):

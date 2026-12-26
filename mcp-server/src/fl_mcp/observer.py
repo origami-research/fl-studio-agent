@@ -4,7 +4,7 @@ LAZY - read when a caller asks, never a realtime loop (owner directive; VERDICT
 Q4 makes realtime affordable, but nothing consumes it).
 
 ``poll()`` is the score-edit checkpoint. Score edits have NO push and NO
-  live readback (VERDICT Q1/Q3), so when the project file's mtime advances
+  live readback (VERDICT Q1/Q3), so when the project file changes
   (the user hit Cmd+S), the file is parsed ONCE and every (pattern, channel)
   is diffed against the last-seen baseline; each non-empty delta becomes a
   ``score_edit`` event. Between saves a user's edit is invisible by
@@ -32,7 +32,7 @@ from pydantic import ValidationError
 from fl_mcp import errors, flp
 from fl_mcp.clock import now
 from fl_mcp.schemas import Note, NoteDelta, Target
-from fl_mcp.store import diff_notes
+from fl_mcp.store import ProjectRevision, diff_notes, file_revision
 
 log = logging.getLogger(__name__)
 
@@ -117,7 +117,7 @@ class Observer:
         # None until the first poll SEEDS it: pre-existing notes are state,
         # not actions, so the first read never emits events.
         self._baseline: dict[tuple[int, int], list[Note]] | None = None
-        self._baseline_mtime_ns: int | None = None
+        self._baseline_revision: ProjectRevision | None = None
         self._recent_edits: deque[UserAction] = deque(maxlen=256)
 
     # -- score edits (lazy poll-and-diff at checkpoints) -------------------------
@@ -137,20 +137,20 @@ class Observer:
             return []
         with self._lock:
             try:
-                mtime_ns = self._project.stat().st_mtime_ns
+                revision = file_revision(self._project)
             except OSError as exc:
                 message = f"could not stat project file: {exc}"
                 if require_project_read:
                     raise errors.concurrency_guard_unavailable(self._project, message) from exc
                 log.warning("%s; skipping checkpoint diff", message)
                 return []
-            if self._baseline is not None and mtime_ns == self._baseline_mtime_ns:
+            if self._baseline is not None and revision == self._baseline_revision:
                 return []
             score = self._read_score(require_project_read=require_project_read)
             if score is None:
                 return []
             if self._baseline is None:
-                self._baseline, self._baseline_mtime_ns = score, mtime_ns
+                self._baseline, self._baseline_revision = score, revision
                 return []
             at = self._clock()
             actions: list[UserAction] = []
@@ -167,7 +167,7 @@ class Observer:
                         detail={"pattern": pattern, "channel": channel, "delta": delta},
                     )
                 )
-            self._baseline, self._baseline_mtime_ns = score, mtime_ns
+            self._baseline, self._baseline_revision = score, revision
             self._recent_edits.extend(actions)
             return actions
 
@@ -222,6 +222,11 @@ class Observer:
                     and action.detail["channel"] == target.channel
                 ):
                     raise UserEditing(target, action, window)
+
+    def reseed(self) -> None:
+        """Take the song's next read as the baseline: fl itself just changed the file."""
+        with self._lock:
+            self._baseline = None
 
     def record_agent_write(self, target: Target, notes: list[Note]) -> bool:
         """The agent-echo suppressant: after a verified write, the note lane

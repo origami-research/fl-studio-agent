@@ -34,6 +34,7 @@ from fl_mcp import errors, flp, sdk, theory
 from fl_mcp.kernel import wire
 from fl_mcp.schemas import Note, Target, WriteResult
 from fl_mcp.session import FLSession, NotePlaneUnavailable, WriteRejected
+from fl_mcp.store import file_revision
 
 pytestmark = pytest.mark.usefixtures("known_install")
 
@@ -340,12 +341,14 @@ def test_one_undo_takes_back_a_pattern_cleared_on_several_channels(project, no_r
     session, _ = make_session(control=control, project=project)
     for channel in (0, 1):
         session.write_notes(Target(pattern=1, channel=channel), NOTES, "replace")
-    before = session.undo_mark()
+    before, notes, song = session.undo_mark(), session.all_notes(), project.read_bytes()
 
     assert len(session.clear_pattern(1)) == 2
     assert session.undo_mark() == before + 2, "FL made one step for each channel"
+    control.handlers["ctl.save"] = lambda args: project.write_bytes(song)
     assert session.undo() == 1
     assert session.undo_mark() == before
+    assert session.all_notes() == notes
 
 
 def test_clear_pattern_older_snapshot_cannot_erase_a_later_addition(project, no_reload):
@@ -385,7 +388,7 @@ def test_clear_pattern_without_a_readable_song_cannot_claim_an_empty_pattern(no_
 
 def test_read_notes_prefers_the_store(monkeypatch, project):
     store = FakeStore()
-    store.record_write(TARGET, [], NOTES, "replace", "bridge", 1)
+    store.record_write(TARGET, [], NOTES, "replace", "bridge", 1, revision=file_revision(project))
     monkeypatch.setattr(
         flp, "notes_at", lambda *a: pytest.fail("must not touch the file when the store answers")
     )
@@ -400,8 +403,9 @@ def test_selected_rolls_overlay_the_file_including_clears(monkeypatch, project):
     saved = Target(pattern=1, channel=0)
     added = Target(pattern=2, channel=1)
     assert session.scene_rolls([1]) == [(1, 0, session.read_notes(saved))]
-    store.record_write(saved, session.read_notes(saved), [], "replace", "bridge", 1)
-    store.record_write(added, [], NOTES, "replace", "bridge", 2)
+    revision = file_revision(project)
+    store.record_write(saved, session.read_notes(saved), [], "replace", "bridge", 1, revision=revision)
+    store.record_write(added, [], NOTES, "replace", "bridge", 2, revision=revision)
     assert session.scene_rolls([1]) == []
     assert session.scene_rolls([1, 2], channel=0) == []
     assert session.scene_rolls() == [(2, 1, NOTES)]

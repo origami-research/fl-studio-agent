@@ -28,9 +28,8 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Sequence
-from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Literal
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from fl_mcp import errors, flp
 from fl_mcp.contract import FLLicense
@@ -44,7 +43,7 @@ from fl_mcp.core.router import (
 from fl_mcp.errors import NotePlaneUnavailable, WriteRejected
 from fl_mcp.fl.process import bridge_pid, fl_process_running, pid_alive
 from fl_mcp.schemas import Note, Target
-from fl_mcp.store import roll_revision
+from fl_mcp.store import ProjectRevision, file_revision, roll_revision
 
 from . import controls
 from .detect import (
@@ -60,6 +59,8 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+T = TypeVar("T")
+
 # ActionEntry.id for writes that never went through the spool.
 NO_COMMAND_ID = 0
 
@@ -69,6 +70,8 @@ BRIDGE_RESPONSE_TIMEOUT_SECONDS = 10.0
 # On FL 2026 for Mac, the new file appeared 25-35 ms after ctl.save replied.
 # Check immediately, then back off through slower saves without resending the edit.
 SAVE_READBACK_DELAYS = (0.0, 0.01, 0.01, 0.02, 0.04, 0.08)
+# An undo has no other confirmation of the file, so it waits for a large song's save.
+UNDO_SAVE_DELAYS = (*SAVE_READBACK_DELAYS, *[0.25] * 20)
 
 # The op kinds these lanes execute (fl_mcp/ops/notes.py declares them).
 NOTE_KINDS = ("write_notes", "clear_notes")
@@ -97,14 +100,13 @@ def refuse_if_bridge_stalled(session: FLSession) -> None:
     )
 
 
-def _saved_at(session: FLSession) -> datetime | None:
-    """When the project was last written. FL saving its live state (or the
-    file lane writing it) makes the file current for every target, so it
-    supersedes every record it postdates - including a person's Cmd+S."""
+def project_revision(session: FLSession) -> ProjectRevision | None:
+    """Compare file revisions directly. FL and Python clocks can disagree,
+    and replacing a file can preserve its timestamp."""
     if session.project is None:
         return None
     try:
-        return datetime.fromtimestamp(session.project.stat().st_mtime, tz=timezone.utc)
+        return file_revision(session.project)
     except OSError:
         return None
 
@@ -113,7 +115,7 @@ def known_notes(session: FLSession, target: Target) -> list[Note] | None:
     """The target's notes as FL has them now: this session's confirmed write,
     else the project (FL loaded it, or saved it since, so it holds the rest).
     None when neither exists: the session never saw that track's notes."""
-    written = session.store.notes_at(target, _saved_at(session))
+    written = session.store.notes_at(target, project_revision(session))
     if written is not None:
         return written
     if session.project is None or not session.project.is_file():
@@ -165,7 +167,7 @@ def all_notes(
         for note in project.notes:
             if selected(note.pattern, note.channel):
                 by_target.setdefault((note.pattern, note.channel), []).append(_tool_note(note, project.ppq))
-    for target, notes in session.store.written(_saved_at(session)).items():
+    for target, notes in session.store.written(project_revision(session)).items():
         if selected(*target):
             by_target[target] = notes
     return by_target
@@ -186,7 +188,9 @@ def _commit(
     an edit FL already applied, and it is logged with its traceback (found
     live: a store-path bug made every applied write report a traceback)."""
     try:
-        session.store.record_write(op.target, before, after, op.mode, backend, command_id)
+        session.store.record_write(
+            op.target, before, after, op.mode, backend, command_id, revision=project_revision(session)
+        )
     except Exception:
         log.exception("action-log append failed after the %s backend applied", backend)
     # The agent-echo suppressant (docs/27 §5): report the confirmed state so
@@ -418,28 +422,55 @@ class BridgeLane:
         failed save leave FL's acknowledgement as the confirmation (None here).
         """
         session = self._session
-        project = session.project
-        if session.fl_license is FLLicense.TRIAL or project is None or not project.is_file():
+        if session.fl_license is FLLicense.TRIAL or session.project is None or not session.project.is_file():
             return None
         try:
-            before = project.stat().st_mtime_ns
-            controls.save_project(session)
-            for delay in SAVE_READBACK_DELAYS:
-                if delay:
-                    session._sleep(delay)
-                try:
-                    if project.stat().st_mtime_ns != before:
-                        return _project_notes(session, target)
-                except (FileNotFoundError, flp.FlpError):
-                    # FL can remove the old file before the replacement is readable.
-                    continue
+            saved = read_next_save(session, lambda: _project_notes(session, target), SAVE_READBACK_DELAYS)
+        except errors.ToolError:
+            log.exception("bridge command %d applied; its saved-state readback failed", command_id)
+            return None
+        if saved is None:
             log.warning(
                 "bridge command %d applied, but no new readable save appeared at %s. "
-                "FL's acknowledgement confirms the write", command_id, project,
+                "FL's acknowledgement confirms the write", command_id, session.project,
             )
-        except (errors.ToolError, OSError):
-            log.exception("bridge command %d applied; its saved-state readback failed", command_id)
-        return None
+        return saved
+
+
+def read_next_save(session: FLSession, read: Callable[[], T], delays: Sequence[float]) -> T | None:
+    """Save the song through FL and ``read`` its file once FL has replaced it; None when
+    no new readable file appeared within ``delays``."""
+    before = project_revision(session)
+    if before is None:
+        return None  # nothing to tell a new file from
+    controls.save_project(session)
+    for delay in delays:
+        if delay:
+            session._sleep(delay)
+        try:
+            if project_revision(session) not in (None, before):
+                return read()
+        except (OSError, flp.FlpError):
+            # FL can remove or lock the file before its replacement is readable.
+            continue
+    return None
+
+
+def save_undone(session: FLSession) -> None:
+    """Make the song file hold what FL went back to. Each edit on a licensed FL saves the
+    song, so after an undo the file, and every read that falls back to it, has the undone edit."""
+    cause: errors.ToolError | None = None
+    try:
+        saved = read_next_save(session, lambda: flp.read(session.project), UNDO_SAVE_DELAYS)
+    except errors.ToolError as exc:
+        saved, cause = None, exc
+    if saved is None:
+        raise errors.ToolError(
+            "fl_api_error",
+            "The change was undone in FL Studio, but FL did not save the song afterwards, so its file still has the change.",
+            "Do not undo again. Save the song with fl.save(), then read the notes before editing.",
+        ) from cause
+    session.observer.reseed()
 
 
 def _tool_note(note: flp.FlpNote, ppq: int) -> Note:

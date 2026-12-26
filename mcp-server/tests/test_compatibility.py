@@ -115,7 +115,7 @@ def test_no_guess_if_native_header_drifted_or_ambiguous():
 
 def test_cli_only_creates_a_new_local_header(tmp_path, monkeypatch, capsys):
     ref = tmp_path / "reference.h"
-    ref.write_text(HEADER)
+    ref.write_text(HEADER, encoding="utf-8")
     monkeypatch.setattr(lab, "HEADER", ref)
     path = tmp_path / "candidate.h"
     monkeypatch.setattr(lab, "observe", lambda _: observed())
@@ -123,7 +123,7 @@ def test_cli_only_creates_a_new_local_header(tmp_path, monkeypatch, capsys):
     assert lab.main(args) == 0
     result = capsys.readouterr().out
     assert json.loads(result)["header_available"] and "private.app" not in result
-    assert path.read_text() == generate(LATER)
+    assert path.read_bytes() == generate(LATER).encode()
     path.write_text("preserve")
     assert lab.main(args) == 2
     assert path.read_text() == "preserve"
@@ -135,7 +135,7 @@ def test_cli_only_creates_a_new_local_header(tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize("case", ["success", "bad-input", "interrupted", "moved", "missing", "changed-header"])
 def test_lab_receipt_requires_current_inputs_and_completed_tests(tmp_path, monkeypatch, case):
     ref = tmp_path / "ref.h"
-    ref.write_text(HEADER)
+    ref.write_text(HEADER, encoding="utf-8")
     monkeypatch.setattr(lab, "HEADER", ref)
     monkeypatch.setattr(lab.sys, "platform", "darwin")
     directory = tmp_path / "rehearsal"
