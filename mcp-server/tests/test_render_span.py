@@ -21,6 +21,8 @@ from fl_mcp.schemas import Note, SpoolResponse
 from fl_mcp.session import FLSession, controls
 from fl_mcp.session.playback import ANSWER_BEFORE_PLAY_SECONDS
 
+pytestmark = pytest.mark.usefixtures("reviewed_install")
+
 
 def _rig(monkeypatch, tmp_path, handlers, *, project=None):
     """A verified Bridge capture whose only variable is FL's live arrangement."""

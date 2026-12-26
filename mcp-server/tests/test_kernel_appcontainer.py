@@ -40,6 +40,10 @@ def host(tmp_path) -> Iterator[KernelHost]:
 @sandbox
 def test_the_kernel_boots_confined_and_cannot_write_outside_its_workspace(host, tmp_path):
     """Booting at all means the boundary probe passed (canary, home, metadata, loopback)."""
+    # These extensions all failed to initialize on a noninteractive Windows
+    # worker. Boot alone could miss the regression after a lazy import.
+    modules = host.run("import _ctypes, _hashlib, _ssl, cryptography.exceptions")
+    assert modules.outcome == "ok", modules.traceback
     outside = tmp_path / "outside.txt"
     result = host.run(f"open({str(outside)!r}, 'w')")
     assert result.outcome == "error" and "PermissionError" in (result.traceback or "")

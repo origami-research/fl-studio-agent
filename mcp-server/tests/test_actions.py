@@ -26,6 +26,8 @@ from fl_mcp.schemas import (
     ChannelLevels,
     ChannelSound,
     CheckResult,
+    MixerEffect,
+    PlacedClip,
     PlaylistClip,
     PluginParam,
     RenderReceipt,
@@ -58,8 +60,7 @@ def note_write(actions: ActionLog, channel: int, wrote: int, mode: str = "merge"
                pattern: int = 1, track: str | None = None) -> None:
     """A write the way the session reports it: FL's counts, for (channel, pattern)."""
     result = WriteResult(wrote=wrote, track=track or NAMES[channel], pattern=pattern, mode=mode, total=total)
-    method = "clear_notes" if mode == "replace" and wrote == 0 and total == 0 else "write_notes"
-    actions.called(method, {"target": Target(pattern=pattern, channel=channel)}, result)
+    actions.called("write_notes", {"target": Target(pattern=pattern, channel=channel)}, result)
 
 
 def volume(actions: ActionLog, channel: int, value: float) -> None:
@@ -326,15 +327,16 @@ def test_parameter_sweeps_group_per_track():
 
 def test_an_effects_parameters_read_as_the_effect_they_are_on():
     actions = log()
+    limiter = MixerEffect(mixer_track=17, slot=0, plugin="Fruity Limiter")
     for index, (name, value) in enumerate([("Comp threshold", 0.1), ("Comp ratio", 1.0), ("Comp release time", 0.3)]):
         actions.called(
             "set_effect_param",
-            {"mixer_track": 17, "slot": 0, "param": name, "value": value},
+            {"effect": limiter, "param": name, "value": value},
             PluginParam(index=8 + index, name=name, value=value, display=str(value), kind="continuous"),
         )
     actions.called(
         "set_effect_param",
-        {"mixer_track": 0, "slot": 7, "param": "Gain", "value": 0.5},
+        {"effect": MixerEffect(mixer_track=0, slot=7, plugin="Fruity Balance"), "param": "Gain", "value": 0.5},
         PluginParam(index=0, name="Gain", value=0.5, display="0.5", kind="continuous"),
     )
     assert actions.sentences() == [
@@ -394,7 +396,7 @@ def host(session, tmp_path):
 
 
 def _ctx(**context: object) -> SimpleNamespace:
-    return SimpleNamespace(request_context=SimpleNamespace(lifespan_context=dict(context)))
+    return SimpleNamespace(request_context=SimpleNamespace(params=None, lifespan_context=dict(context)))
 
 
 def run(host: KernelHost, code: str):
@@ -478,6 +480,21 @@ def test_added_channel_is_visible_even_before_the_first_note() -> None:
     added = ChannelSound(channel=7, name="Air", sound="air.wav", kind="sample")
     actions.called("add_channel", {"sound": "requested.wav"}, added)
     assert actions.sentences() == ["Added channel 7 (Air)"]
+
+
+def test_pattern_placement_separates_verified_bars_from_ambiguous_ones():
+    actions = log()
+    actions.called("place", {"bars": [99]}, [])
+    assert not actions.sentences()
+    clips = [
+        PlacedClip(pattern=2, name="Chorus", bar=bar, beats=4, track=track)
+        for bar, track in [(1, None), (5, 2), (9, None)]
+    ]
+    actions.called("place", {"bars": [99]}, clips)
+    assert actions.sentences() == [
+        "Placed Chorus in the song at bar 5",
+        "FL did not confirm the placement of Chorus at bars 1, 9",
+    ]
 
 
 @pytest.mark.parametrize("method", ["place_audio", "place_sound"])

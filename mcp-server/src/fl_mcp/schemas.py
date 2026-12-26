@@ -9,13 +9,24 @@ from __future__ import annotations
 
 import base64
 import binascii
+import re
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple, TypeGuard
 
-from pydantic import BaseModel, Field, PlainSerializer, PlainValidator, PrivateAttr, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PlainSerializer,
+    PlainValidator,
+    PrivateAttr,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 
+from fl_mcp import __version__
 from fl_mcp.clock import now
 from fl_mcp.pitch import parse_key
 
@@ -59,6 +70,14 @@ AudioBytes = Annotated[
     PlainSerializer(_serialize_audio, when_used="json"),
 ]
 
+class NoteSource(NamedTuple):
+    pattern: int
+    channel: int
+    index: int
+    original: Note
+    revision: str
+
+
 class Note(BaseModel):
     """One note: ``key`` a MIDI number (C4 = 60 = middle C; a name such as "F#3" is
     accepted), ``start`` and ``length`` in beats from the pattern's start, ``velocity``
@@ -80,7 +99,7 @@ class Note(BaseModel):
 
     # Local to the SDK. A copy (including theory.transpose) carries its source
     # through edits, without adding a field to read results or action logs.
-    _source: tuple[int, int, int, Note] | None = PrivateAttr(default=None)
+    _source: NoteSource | None = PrivateAttr(default=None)
 
     def __eq__(self, other: object) -> bool:
         # Compare musical fields, independent of the original roll or write metadata.
@@ -475,6 +494,12 @@ class AutomationPoint(BaseModel):
 
 class PlaneStatus(BaseModel):
     connected: bool
+    # Stable recovery choice for clients. Missing is inconclusive, never an
+    # instruction to add a second Bridge to a song.
+    fault: Literal[
+        "bridge_missing", "bridge_unloaded", "bridge_stalled", "bridge_starting",
+        "bridge_abi", "bridge_mismatch", "heartbeat_incomplete", "audio_offline", "song_unverified",
+    ] | None = None
     detail: str | None = None
     fix: str | None = None
     fl_pid: int | None = None
@@ -489,13 +514,20 @@ class BridgeInstall(BaseModel):
     path: str
     source: str | None = None  # "fl-studio-agent vX.Y.Z release" or "local build <path>", as installed
     sha256: str | None = None
-    installed_for: str | None = None  # the FL build recorded at install (macOS)
+    installed_for: str | None = None  # the FL build recorded at install
 
 
 class DoctorReport(BaseModel):
     # Every plane is required (the Bridge included): one that is not connected
     # means the engine is not ready, never that it works partly.
     status: Literal["ok", "not_ready"]
+    engine_version: str = __version__
+    fl_build_supported: bool = Field(strict=True)
+    fl_build: int | None = Field(default=None, gt=0, strict=True)
+    # Only evidence from the controller. No marker never proves a paid license.
+    fl_license: Literal["trial"] | None = None
+    # Local continuity over a single FL load. This is not a path or a save receipt.
+    project_session: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     control_plane: PlaneStatus
     note_plane: PlaneStatus
     project_file: PlaneStatus
@@ -624,7 +656,13 @@ OP_ARGS: dict[str, type[BaseModel]] = {
 }
 
 
+def valid_project_epoch(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value) is not None
+
+
 class SpoolCommand(BaseModel):
+    project_epoch: str | None = None
+    request_id: str | None = None
     proto: int = SCHEMA_VERSION
     id: int
     op: SpoolOp
@@ -633,6 +671,10 @@ class SpoolCommand(BaseModel):
 
 
 class SpoolResponse(BaseModel):
+    outcome_unknown: bool = False
+    duplicate: bool = False
+    project_epoch: str | None = None
+    request_id: str | None = None
     id: int
     ok: bool
     op: SpoolOp | None = None
@@ -665,11 +707,17 @@ class ControlRequest(BaseModel):
     wait: float | None = None
 
 
-class ControlResponse(BaseModel):
+class ControlResponse(BaseModel, strict=True):
     id: int
     ok: bool
     ret: Any = None
     err: str | None = None
+
+    @model_validator(mode="after")
+    def _outcome_matches_payload(self) -> ControlResponse:
+        if self.ok != (self.err is None) or (not self.ok and self.ret is not None):
+            raise ValueError("a failed controller call must carry an error instead of a result")
+        return self
 
 
 class HelloEvent(BaseModel):
@@ -677,6 +725,10 @@ class HelloEvent(BaseModel):
 
     script_ver: str
     fl_ver: str
+    # Older controllers must still parse so doctor can explain how to update.
+    fl_version: tuple[StrictInt, StrictInt, StrictInt, StrictInt] | None = None
+    fl_pid: StrictInt | None = Field(default=None, gt=0)
+    controller_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     ppq: int
     tempo: float | None = None
 
@@ -716,6 +768,15 @@ def mixer_line(
             "sends " + ", ".join(str(target) if level is None else f"{target}:{rounded(level)}" for target, level in sends)
         )
     return "; ".join(parts)
+
+
+class ChannelRef(NamedTuple):
+    """A rack position with the name the caller actually observed."""
+    index: int
+    name: str
+
+
+ChannelTarget = int | ChannelRef
 
 
 class Channel(BaseModel):
@@ -774,6 +835,8 @@ class Sound(BaseModel):
 
 class MixerEffect(BaseModel):
     """An effect in one slot of a mixer track, as FL reports it (slots 0..9)."""
+
+    model_config = {"frozen": True}
 
     mixer_track: int = Field(ge=0)
     slot: int = Field(ge=0)
@@ -835,9 +898,21 @@ class MixerTrack(BaseModel):
 class PatternInfo(BaseModel):
     """One of FL's patterns: its number, name and length in beats."""
 
+    model_config = {"frozen": True}
+
     number: int = Field(ge=1)
     name: str
     beats: float = Field(ge=0)
+
+
+PatternTarget = int | str | PatternInfo
+
+
+class RollCheck(NamedTuple):
+    """Observations used to choose a roll. Only its numeric Target reaches FL."""
+    pattern: PatternInfo | None = None
+    channel: ChannelRef | None = None
+    revision: str | None = None
 
 
 class PlaylistClip(BaseModel):

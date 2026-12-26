@@ -75,9 +75,10 @@ venv_python="$work_dir/venv/bin/python"
 "$venv_python" -m pip install --quiet --no-deps --no-index "$wheel"
 "$venv_python" -m pip check
 (cd "$work_dir" && "$work_dir/venv/bin/fl-mcp-contract" >"$work_dir/contract.json")
-test -s "$work_dir/contract.json"
 (cd "$work_dir" && "$venv_python" - "$version" <<'PY'
+import json
 import sys
+from pathlib import Path
 from importlib.metadata import distribution, entry_points, version
 from importlib.resources import files
 
@@ -90,6 +91,13 @@ from fl_mcp.template import template_path
 expected = sys.argv[1]
 assert version("fl-studio-agent") == fl_mcp.__version__ == build_version() == expected, fl_mcp.__version__
 assert "site-packages" in fl_mcp.__file__, f"imported from {fl_mcp.__file__}, not the installed wheel"
+# Check the installed wheel against the same committed tree we packaged.
+# Only a development wheel's local +g<commit> stamp differs by design.
+contract = json.loads(Path("contract.json").read_bytes())
+assert contract["version"] == expected
+contract["version"] = expected.partition("+")[0]
+if contract != json.loads(Path("src/contracts/fl-mcp.json").read_bytes()):
+    sys.exit("Installed wheel contract mismatch. From mcp-server, run uv run fl-mcp-contract > ../contracts/fl-mcp.json and review the diff.")
 assert CONTROLLER_PROTOCOL_VERSION
 assert wire.encode_message
 # Every runtime file comes from the wheel: the box has no repository checkout.

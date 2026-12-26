@@ -25,7 +25,7 @@ import time
 from functools import cache
 from pathlib import Path
 
-from fl_mcp.contract import ENV_AGENT_PROJECT, ENV_SPOOL_ROOT
+from fl_mcp.contract import BRIDGE_PORT_FILE, ENV_AGENT_PROJECT, ENV_SPOOL_ROOT
 
 from .paths import app_data_root, fl_app
 
@@ -109,9 +109,9 @@ def pid_alive(pid: int | None) -> bool:
 def bridge_pid(spool_root: Path) -> int | None:
     """Read the current Bridge owner PID from one session's port or heartbeat file."""
     try:
-        payload = json.loads((spool_root / "bridge_udp.json").read_text(encoding="utf-8"))
-        pid = payload.get("pid")
-        if isinstance(pid, int) and pid > 0:
+        payload = json.loads((spool_root / BRIDGE_PORT_FILE).read_text(encoding="utf-8"))
+        pid = payload.get("pid") if isinstance(payload, dict) else None
+        if type(pid) is int and pid > 0:
             return pid
     except (OSError, ValueError):
         pass

@@ -17,26 +17,32 @@ Releases run on a fresh macOS runner, not on a developer Mac (owner rule of 2026
 After the release commit is merged, start the `publish` workflow by hand; starting it is the publication approval:
 
 ```bash
-gh workflow run publish.yml -f tag=vX.Y.Z            # add -f resume=true to finish a run that stopped after the PyPI upload
+# After review of the filtered main commit and the Desktop wheel pin
+gh workflow run publish.yml --ref main -f tag=vX.Y.Z \
+  -f commit="$REVIEWED_PUBLIC_COMMIT" -f wheel_sha256="$REVIEWED_WHEEL_SHA256"
 ```
 
+For the preview, build the mirror from a clean checkout of merged private main. Record the full result of `git -C <mirror.git> rev-parse refs/heads/main` and the digest from Desktop's `release/engine-wheel.sha256` with the release notes. Review those values before dispatch. To resume the same interrupted release add `-f resume=true` and reuse both approved values. A different commit or wheel requires a fresh review.
+
 It needs two repository Actions secrets: `PYPI_API_TOKEN` (the PyPI token for fl-studio-agent) and `PUBLIC_REPO_TOKEN` (a fine-grained GitHub token for origami-research/fl-studio-agent with Contents and Workflows read/write and Actions read).
-Without the secrets the run builds and verifies the mirror, then refuses at the PyPI token check before any upload or push, which makes it a dry run.
+For an offline rehearsal run `bash scripts/oss/test-publish.sh`. It runs the publisher with a synthetic mirror, isolated credentials and fake Git, GitHub, network and upload commands. The workflow runs this rehearsal before using the release secrets.
 The verification needs macOS: the native Bridge build fetches a Windows/macOS SDK, and a Linux box fails it (tried 2026-10-27).
 The workflow runs the same two commands a release machine would:
 
 ```bash
 scripts/oss/build-public-mirror.sh <mirror.git>
-scripts/oss/publish-public-mirror.sh --repo origami-research/fl-studio-agent --tag vX.Y.Z --mirror <mirror.git> --i-approve-publication
+scripts/oss/publish-public-mirror.sh --repo origami-research/fl-studio-agent --tag vX.Y.Z --mirror <mirror.git> \
+  --commit "$REVIEWED_PUBLIC_COMMIT" --wheel-sha256 "$REVIEWED_WHEEL_SHA256" --i-approve-publication
 ```
 
 Before a release, bump `version` in `mcp-server/pyproject.toml`, run `python3 scripts/install_links.py` (it regenerates `server.json` and the bundle manifest with the new version) and `uv run fl-mcp-contract > ../contracts/fl-mcp.json` from `mcp-server/` (the contract carries the version), relock with `uv lock`, and add the release notes at `docs/releases/vX.Y.Z.md`, all merged on main.
 
 The publish script runs the verifier on the mirror in the same invocation, builds and smoke-tests the release wheel and sdist and packs the Claude Desktop bundle from the mirror's `main`, confirms the PyPI version is free and a token is present (`UV_PUBLISH_TOKEN` or `~/.config/pypi/token`, never printed), and checks the target repository (the tag is new and its `main` is an ancestor).
-Then it uploads to PyPI and reads it back (a clean-venv `pip install`, the commands, `fl-mcp-contract`), pushes `main`, and only then pushes the tag.
-PyPI goes first so the public README's install buttons never point at a version PyPI does not have.
-The tag starts `.github/workflows/release.yml` in the public repository: it builds the Bridge for macOS (universal) and Windows x64 through `.github/workflows/native.yml`, creates the GitHub release with `fl-studio-agent.mcpb`, both Bridge libraries, `SHA256SUMS` and `BRIDGE-NOTICE.txt` (`fl-mcp-install` downloads the Bridge from it), and publishes `server.json` to the MCP Registry through GitHub OIDC (the `io.github.origami-research/*` namespace is granted to that account's workflows, so no token is stored).
-The script waits for that run, downloads the release, and checks every asset against `SHA256SUMS`.
+
+1. The publisher pushes the verified commit to public `main` and its lightweight tag. That tag starts `.github/workflows/release.yml`. Keep announcements on hold while the new version is visible on GitHub ahead of PyPI.
+2. The public workflow builds and tests both Bridges at that commit through `.github/workflows/native.yml`. It publishes the universal Mac library, Windows x64 DLL, Claude Desktop bundle, Bridge notice, `SOURCE_COMMIT` and `SHA256SUMS`. Retries leave published assets untouched.
+3. After the native release job succeeds, the publisher independently downloads each asset anonymously using the same URLs as `fl-mcp-install`. It checks the entire manifest, the source commit, public main and tag before uploading any Python file.
+4. The publisher compares both PyPI file digests with the verified builds and checks a clean install, installed commands and `fl-mcp-contract`. In the public run a Linux job waits for both Python files. A fresh Mac then exercises the published package over stdio before the registry job publishes `server.json` using GitHub OIDC. The publisher waits for this run to pass.
 
 Updates are fast-forward only.
 The mirror is rebuilt from the full private history every time, and `git filter-repo` is deterministic: with unchanged rules the rebuild reproduces every published commit (checked 2026-10-22: rebuilding from main de37cb9 reproduced the published 735c35d as an ancestor of the new main).
@@ -45,10 +51,13 @@ A source without them (a plain local clone) produces different hashes from the f
 So the script refuses when the rebuilt `main` does not descend from the published `main`, which means a rule changed published history, for example a removed or narrowed allowlist entry or a changed replacement or redaction rule.
 Only add allowlist entries for paths that never existed in history; rewriting public history is a separate owner decision.
 
-It also refuses when the verification is not PASS, a removal-set path is reachable, the tag does not match the package version, the release notes are missing, the version already exists on PyPI (without `--resume`), the tag already exists, `docs/oss/PUBLICATION-HOLD` exists, or the approval flag is missing.
-If a run stops after the upload, rerun with `--resume`: it accepts a PyPI version that already has its wheel and sdist and a public `main` already equal to the mirror's `main`, and finishes the remaining steps.
-If the release workflow fails, the script prints the `gh run rerun` command; `gh workflow run release.yml -f tag=vX.Y.Z` reruns a release for an existing tag.
-It never touches the private repository's refs.
+The publisher requires a fresh PASS, a clean removal set, release notes, a matching version tag, the approval flag and no `docs/oss/PUBLICATION-HOLD`. It never touches the private repository's refs.
+
+### Recover an interrupted release
+
+- Run the same publication with `-f resume=true` (script flag `--resume`). Keep main at the release commit until it finishes. An existing tag must match that exact public commit and main. A matching main with no tag can resume the tag push.
+- If the tag push started no public run, a public maintainer can run `gh workflow run release.yml -R origami-research/fl-studio-agent --ref vX.Y.Z` and resume the publisher. For failed jobs, inspect the run and use `gh run rerun RUN_ID -R origami-research/fl-studio-agent --failed`. This includes a timed-out wait for PyPI. The publisher token needs only Actions read.
+- Resume accepts only byte-identical, unyanked Python files. If PyPI accepted just the wheel or sdist, it sends the missing file. A mismatched commit or conflicting public file stops the run. Investigate before choosing a new version. Never move a public tag or overwrite downloads.
 
 ## How the mirror is built
 

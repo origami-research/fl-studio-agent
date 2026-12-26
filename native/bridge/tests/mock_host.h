@@ -17,10 +17,21 @@
 
 #include <string>
 
+#include "bridge_core.h"
 #include "fl_host_mock.h"
 #include FL_MCP_PLUGIN_API_HEADER
 
 namespace bridge_mock {
+
+// The mock recipient used by both native tests and the Python differential CLI.
+inline const std::string kEpoch(32, 'a');
+inline const bridge_core::ProjectEpoch kProject(kEpoch);
+
+inline std::string Mutation(int id) {
+  const std::string number = std::to_string(id);
+  return "{\"proto\":3,\"project_epoch\":\"" + kEpoch + "\",\"request_id\":\"" +
+         std::string(32 - number.size(), '0') + number + "\",\"id\":" + number;
+}
 
 // One host->FL dispatcher call, in Convolver's argument order.
 struct HostCall {

@@ -17,6 +17,7 @@
 // one ledger; only delivery and disposal differ per carrier.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -45,7 +46,25 @@ namespace bridge_core {
 // Must match mcp-server/src/fl_mcp/schemas.py SCHEMA_VERSION and the pyscript's
 // PROTO_VER; a mismatched command is claimed and refused with an error response.
 constexpr int kProtoVersion = 2;
-// Last-resort only; v2 commands carry a ppq stamp. ONE home when the generated
+// A v2 reader must refuse writes it cannot bind to the recipient song.
+constexpr int kMutationProto = 3;
+
+// One per plugin instance. Dispatcher can run on the mixer thread. It only
+// retires the old epoch. The next heartbeat creates the replacement.
+class ProjectEpoch {
+ public:
+  explicit ProjectEpoch(std::string initial = {}) : token_(std::move(initial)) {}
+  void Invalidate() { invalid_.store(true); }
+  std::string Publish();
+  bool Matches(const std::string &token) const;
+
+ private:
+  std::atomic<bool> invalid_{false};
+  mutable std::mutex mutex_;
+  std::string token_;
+};
+
+// Last-resort only. Note commands carry a ppq stamp. ONE home when the generated
 // profile is present (docs/27 s6), warned fallback otherwise.
 #ifdef FLMCP_PROFILE_GENERATED
 constexpr int kDefaultPPQ = fl_profile::kDefaultPPQ;
@@ -94,6 +113,7 @@ std::string UserDataDir(const char *home);
 // Image-Line tree. A non-empty `spool_root` is a per-session override and
 // deliberately replaces the fallback roots: a session has one mailbox.
 std::vector<std::string> SpoolRoots(const char *home, const char *spool_root = nullptr);
+std::vector<std::string> LiveSpoolRoots();
 
 // Owns a malloc'd TNotesParams sized for `count` notes. Frees on destruction.
 // Exposed (rather than kept internal to the apply path) so the test can inspect
@@ -124,7 +144,7 @@ struct NotesParamsBuffer {
 void SetNoteVol(TNoteParams *note, float vol);
 float NoteVol(const TNoteParams &note);
 
-// Build a TNotesParams from a v2 command's `args` object
+// Build a TNotesParams from a note command's `args` object
 // ({target:{pattern,channel}, notes:[...], mode, ppq}). `ppq_default` is used
 // only when args carries no "ppq" stamp (flagged in the buffer). Conversion:
 //   start/length (beats) -> Position/Length (PPQ ticks)
@@ -201,6 +221,7 @@ struct HeartbeatState {
   int tick_on_gui = 0;
   int instances = 0;
   int proto = kProtoVersion;
+  std::string project_epoch;
   int pattern = -1;
   int channel = -1;
   long long event_seq = 0;    // highest forwarded event seq (resync point for L3)
@@ -251,18 +272,25 @@ class CommandQueue {
   std::uint64_t dropped_ = 0;
 };
 
-// Ring of the last N response payloads keyed by command id, so a retransmitted
+// Ring keyed by command id and exact request bytes, so a retransmitted
 // datagram whose first ack was lost is re-acked verbatim without re-execution.
 // Tick-thread only; no locking.
 class ResultCache {
  public:
-  explicit ResultCache(std::size_t capacity = kMaxConsumedIds) : capacity_(capacity) {}
-  const std::string *Find(int id) const;
-  void Put(int id, std::string ack_json);
+  explicit ResultCache(std::size_t capacity = kMaxConsumedIds, std::size_t max_request_bytes = SIZE_MAX)
+      : capacity_(capacity), max_request_bytes_(max_request_bytes) {}
+  const std::string *Find(int id, const std::string &request) const;
+  void Put(int id, const std::string &request, std::string ack_json);
 
  private:
   std::size_t capacity_;
-  std::deque<std::pair<int, std::string>> entries_;
+  std::size_t max_request_bytes_;
+  struct Entry {
+    int id;
+    std::string request;
+    std::string ack;
+  };
+  std::deque<Entry> entries_;
 };
 
 // Forensic breadcrumb around every host Dispatcher call. A host call that
@@ -279,14 +307,14 @@ void SetHostCallTrace(HostCallTrace trace);
 
 struct ExecResult {
   PollOutcome outcome;
-  // The transport ack payload (the same v2 SpoolResponse-shaped JSON written
+  // The transport ack payload (the same SpoolResponse-shaped JSON written
   // to responses/<id>.json). Always non-empty: even malformed input gets an
   // explicit error ack.
   std::string ack_json;
   bool duplicate = false;  // id already in the ledger; nothing was executed
 };
 
-// THE executor - both carriers feed this with the v2 command JSON verbatim.
+// THE executor - both carriers feed this with the command JSON verbatim.
 // GUI THREAD ONLY: it calls back into the host, which FL forbids from a locked
 // mixer callback and which deadlocked live from the extended tick. The shell
 // guarantees the thread by construction (bridge_gui.h); nothing here checks.
@@ -301,10 +329,10 @@ struct ExecResult {
 // load_in_channel via FHD_LoadInChannel with a ChannelFileName + FHD_SetDirty -
 // see native/abi/fl_host_abi.h for why it is never `host->Dispatcher(...)`), and
 // writes responses/<id>.json in the SpoolResponse shape regardless of
-// carrier. Duplicates re-ack from `cache` (nullable) or with a minimal
-// consumed ack, and never re-execute.
+// carrier. Only an exact, still-current retry can reuse a cached response.
+// An unknown receipt cannot prove success.
 ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
-                          const std::vector<std::string> &roots, int ppq_default,
+                          const std::vector<std::string> &roots, const ProjectEpoch &project, int ppq_default,
                           const std::string &payload_json, ResultCache *cache,
                           CaptureControl *capture = nullptr);
 
@@ -316,7 +344,7 @@ ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
 // rewritten here - the server owns it (spool.py drops settled ids). Host may
 // be null only in tests that pass a mock; a real null host yields ok=false.
 PollOutcome PollOnce(TFruityPlugHost *host, std::intptr_t host_tag,
-                     const std::vector<std::string> &roots, int ppq_default,
+                     const std::vector<std::string> &roots, const ProjectEpoch &project, int ppq_default,
                      ResultCache *cache = nullptr, CaptureControl *capture = nullptr);
 
 // --- spool primitives, exposed for tests -------------------------------------

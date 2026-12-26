@@ -62,6 +62,12 @@ jobs:
       # accumulate there unseen. Once, in the first shard.
       - if: matrix.shard == 1
         run: .venv/bin/ruff check ..
+      - if: matrix.shard == 1
+        name: Prove exact FL build selection
+        run: bash ../.github/scripts/prove-build.sh
+      - if: matrix.shard == 1
+        name: Rehearse interrupted publication offline
+        run: bash ../scripts/oss/test-publish.sh
       # The fake-FL suite runs anywhere; live e2e (FL_E2E) is local/nightly only.
       - run: .venv/bin/python -m pytest -q --ignore=tests/e2e --shard ${{ matrix.shard }}/3 --durations=10
   # The macOS boundary (docs/38): real cells and shell commands under Seatbelt,
@@ -78,7 +84,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --locked
+      - run: uv sync --locked --python 3.12
       - run: uv pip install --python .venv/bin/python -e ..
       - name: Seatbelt tests, none skipped
         env:

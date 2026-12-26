@@ -33,6 +33,7 @@ from fl_mcp.schemas import (
     AutomationTake,
     ChannelLevels,
     ChannelPreset,
+    ChannelRef,
     ChannelRoute,
     ChannelSound,
     CheckResult,
@@ -242,23 +243,17 @@ class ActionLog:
             self._names[channel] = self._track_name(channel)
         return self._names[channel]
 
-    @staticmethod
-    def _notes_target(kwargs: Mapping[str, Any], result: WriteResult) -> tuple[tuple[int, int], str, int]:
-        target = kwargs["target"]
-        label = result.track if result.pattern == 1 else f"{result.track} in pattern {result.pattern}"
-        return (target.channel, target.pattern), label, target.channel
-
     def _write(self, kwargs: Mapping[str, Any], result: WriteResult) -> list[_Entry]:
-        target, label, track = self._notes_target(kwargs, result)
+        track = kwargs["target"].channel
+        target = (track, result.pattern)
+        label = result.track if result.pattern == 1 else f"{result.track} in pattern {result.pattern}"
         if result.mode == "merge":
             kind, value = _MERGED, result.wrote
+        elif result.wrote == result.total == 0:
+            return [_Entry(_CLEARED.one(label, None), _CLEARED, ("clear",), target, label, None, track)]
         else:  # FL's count afterwards, which is what the track now has
             kind, value = _REPLACED, result.wrote if result.total is None else result.total
         return [_Entry(kind.one(label, value), kind, ("notes", result.mode), target, label, value, track)]
-
-    def _clear(self, kwargs: Mapping[str, Any], result: WriteResult) -> list[_Entry]:
-        target, label, track = self._notes_target(kwargs, result)
-        return [_Entry(_CLEARED.one(label, None), _CLEARED, ("clear",), target, label, None, track)]
 
     def _levels(self, kwargs: Mapping[str, Any], result: ChannelLevels) -> list[_Entry]:
         channel = result.channel
@@ -276,14 +271,16 @@ class ActionLog:
         ]
 
     def _param(self, kwargs: Mapping[str, Any], result: PluginParam) -> list[_Entry]:
-        channel = kwargs["channel"]
+        target = kwargs["channel"]
+        channel = target.index if isinstance(target, ChannelRef) else target
         track = self._name(channel)
         value = _level(result.value) if result.kind == "continuous" or not result.display else result.display
         kind = _param_kind(track)
         return [_Entry(kind.one(result.name, value), kind, ("param", channel), (result.index,), result.name, value, channel)]
 
     def _effect_param(self, kwargs: Mapping[str, Any], result: PluginParam) -> list[_Entry]:
-        track, slot = kwargs["mixer_track"], kwargs["slot"]
+        effect = kwargs["effect"]
+        track, slot = effect.mixer_track, effect.slot
         value = _level(result.value) if result.kind == "continuous" or not result.display else result.display
         kind = _effect_param_kind(f"the effect in slot {slot} of {_where(track)}")
         return [_Entry(kind.one(result.name, value), kind, ("effect param", track, slot), (result.index,), result.name, value)]
@@ -350,6 +347,8 @@ class ActionLog:
 
     def _new_pattern(self, kwargs: Mapping[str, Any], result: PatternInfo) -> list[_Entry]:
         source = kwargs.get("copy_of")
+        if isinstance(source, PatternInfo):
+            source = source.number
         made = f"pattern {result.number} {result.name}"
         return [_Entry(f"Made {made}" if source is None else f"Copied pattern {source} into {made}")]
 
@@ -364,9 +363,17 @@ class ActionLog:
     def _place(self, kwargs: Mapping[str, Any], result: list[PlacedClip]) -> list[_Entry]:
         if not result:
             return []
-        bars = ", ".join(str(c.bar) for c in result)
-        where = "bar" if len(result) == 1 else "bars"
-        return [_Entry(f"Placed {result[0].name} in the song at {where} {bars}")]
+        name = result[0].name
+        entries = []
+        for confirmed, message in (
+            (True, f"Placed {name} in the song"),
+            (False, f"FL did not confirm the placement of {name}"),
+        ):
+            bars = [str(c.bar) for c in result if (c.track is not None) == confirmed]
+            if bars:
+                where = "bar" if len(bars) == 1 else "bars"
+                entries.append(_Entry(f"{message} at {where} {', '.join(bars)}"))
+        return entries
 
     def _automate(self, kwargs: Mapping[str, Any], result: AutomationTake) -> list[_Entry]:
         last = result.bar + max(1, math.ceil(result.beats / 4 - 1e-9)) - 1
@@ -418,7 +425,6 @@ class ActionLog:
 
 _CALLS: dict[str, Callable[[ActionLog, Mapping[str, Any], Any], list[_Entry]]] = {
     "write_notes": ActionLog._write,
-    "clear_notes": ActionLog._clear,
     "set_channel_levels": ActionLog._levels,
     "set_plugin_param": ActionLog._param,
     "set_effect_param": ActionLog._effect_param,

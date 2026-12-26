@@ -98,6 +98,17 @@ def test_track_ambiguous_substring_raises(fl):
     assert "ambiguous" in str(exc_info.value)
 
 
+def test_channel_error_shows_relevant_indices_even_at_the_end_of_a_large_rack():
+    channels = [Channel(index=i, name=f"Instrument {i}") for i in range(200)]
+    channels += [Channel(index=i, name="Bass") for i in (200, 201)]
+    with pytest.raises(ChannelNotFound, match="200: Bass, 201: Bass") as duplicate:
+        sdk.FL._resolve_channel("Bass", channels)
+    assert "Instrument" not in str(duplicate.value)
+    with pytest.raises(ChannelNotFound, match=r"fl\.channels") as missing:
+        sdk.FL._resolve_channel("Flute", channels)
+    assert str(missing.value).count("Instrument") == 8
+
+
 def test_track_out_of_range_index_raises(fl):
     with pytest.raises(ChannelNotFound):
         fl.pattern().track(9)

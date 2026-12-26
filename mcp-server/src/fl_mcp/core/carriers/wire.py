@@ -25,15 +25,18 @@ import itertools
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import ValidationError
 
-from fl_mcp.errors import ToolError, control_plane_busy, control_plane_unavailable
+from fl_mcp.errors import ToolError, control_outcome_unknown, control_plane_busy, control_plane_unavailable
+from fl_mcp.fl.process import fl_pids
 from fl_mcp.fl_scripts.flmcp_codec import (
     TYPE_CHUNK,
     TYPE_REQUEST,
@@ -49,17 +52,20 @@ log = logging.getLogger(__name__)
 
 REQ_PORT_NAME = "FLMCP Req"  # server -> FL (FL sees it as a MIDI input source)
 RES_PORT_NAME = "FLMCP Res"  # FL -> server (FL sees it as a MIDI output dest)
-# Bump only when the MIDI framing or request/response semantics change.  The
-# broker includes it in its identity so a resident process cannot keep serving
-# a client built for a different wire.
-WIRE_PROTOCOL_VERSION = 1
 
-RESPONSE_POLL_SECONDS = 0.005
 EVENT_BUFFER_SIZE = 256
 
 
 class ControlUnavailable(RuntimeError):
     """python-rtmidi is missing, or the virtual ports could not be opened."""
+
+
+@dataclass(slots=True)
+class _Pending:
+    op: str
+    deadline: float | None
+    ready: threading.Event = field(default_factory=threading.Event)
+    reply: ControlResponse | None = None
 
 
 class MidiControl:
@@ -86,12 +92,17 @@ class MidiControl:
                 "python-rtmidi is not installed; the MIDI control plane is unavailable"
             ) from exc
 
-        self._ids = itertools.count(1)
+        # loopMIDI can deliver replies from a previous process after reopen.
+        # Independent starting points avoid reusing its first request numbers.
+        self._ids = itertools.count(secrets.randbits(48) + 1)
+        self._midi_error = rtmidi.RtMidiError
         self._call_lock = threading.Lock()  # serializes send_request round trips
         self._lock = threading.Lock()  # port writes
         self._state_lock = threading.Lock()  # pending/responses/events/listeners across C callback & worker threads
-        self._pending: dict[int, ControlRequest] = {}
-        self._responses: dict[int, dict[str, Any]] = {}
+        self._pending: dict[int, _Pending] = {}
+        self._closed = False
+        self.orphan_replies = 0
+        self.duplicate_replies = 0
         self._events: deque[dict[str, Any]] = deque(maxlen=EVENT_BUFFER_SIZE)
         self._event_listeners: list[Callable[[dict[str, Any]], None]] = []
         self._reassembler = Reassembler()
@@ -101,7 +112,7 @@ class MidiControl:
         # Provisioned ports (Windows loopMIDI) exist before and after FL: the
         # controller's OnInit hello went out when FL bound them at startup,
         # usually before this process opened them, so hello must be asked for.
-        self._provisioned = not use_virtual_ports
+        self.announces_hello = use_virtual_ports
 
         # Assigned before the open attempt so close() (also invoked by the
         # failure path below) always finds both attributes.
@@ -134,46 +145,76 @@ class MidiControl:
         wire is plugged in but nobody is listening."""
         return self._hello is not None
 
+    def target_pid(self) -> int | None:
+        """A direct wire broadcasts. Only one FL may own its initial binding."""
+        pids = fl_pids()
+        return pids[0] if len(pids) == 1 else None
+
     def send(self, cmd: ControlRequest) -> None:
         """Frame and transmit one request, without waiting."""
-        with self._state_lock:
-            self._pending[cmd.id] = cmd
-        with self._lock:
-            for frame in encode_message(TYPE_REQUEST, cmd.model_dump(), msg_id=cmd.id):
-                self._out.send_message(list(frame))
+        self._send(cmd, deadline=None)
+
+    @contextlib.contextmanager
+    def _sending(self, op: str, deadline: float | None) -> Iterator[None]:
+        # Staged sends also use this lock. A queued call cannot reserve a
+        # second timeout window or transmit once its budget is spent.
+        remaining = -1.0 if deadline is None else max(0.0, deadline - time.monotonic())
+        if not self._lock.acquire(timeout=remaining):
+            raise control_plane_busy(op, remaining)
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def _send(self, cmd: ControlRequest, deadline: float | None) -> None:
+        with self._sending(cmd.op, deadline):
+            with self._state_lock:
+                if self._closed:
+                    raise control_plane_unavailable(cmd.op, 0)
+                if cmd.id in self._pending:
+                    raise control_plane_busy(cmd.op, 0)
+                if deadline is not None:
+                    cmd.wait = deadline - time.monotonic()
+                    if cmd.wait <= 0:
+                        raise control_plane_busy(cmd.op, 0)  # nothing sent
+                self._pending[cmd.id] = _Pending(cmd.op, deadline)
+            sent = False
+            try:
+                for frame in encode_message(TYPE_REQUEST, cmd.model_dump(), msg_id=cmd.id):
+                    self._out.send_message(list(frame))
+                sent = True
+            except self._midi_error as exc:
+                raise ToolError(
+                    "control_plane_unavailable", "The MIDI port failed during transmission.",
+                    "Reconnect and check the song before repeating any change.",
+                ) from exc
+            finally:
+                if not sent:
+                    with self._state_lock:
+                        self._pending.pop(cmd.id, None)
 
     def await_response(self, cmd_id: int, timeout: float) -> ControlResponse:
-        """Block for the correlated response.
-
-        NOTE(U4): FL parks engine calls that arrive "unsafe at current time"
-        for OnIdle retry, and OnIdle freezes under modal dialogs - callers see
-        that as a timeout, not an error (live-observed 2026-08-27).
-        """
+        """A reply wins by its arrival time, even if the caller resumes late."""
         with self._state_lock:
-            op = self._pending[cmd_id].op
+            slot = self._pending[cmd_id]
+            if slot.deadline is None:  # standalone send/await pair
+                slot.deadline = time.monotonic() + timeout
         try:
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                with self._state_lock:
-                    raw = self._responses.pop(cmd_id, None)
-                if raw is not None:
-                    return ControlResponse.model_validate(raw)
-                time.sleep(RESPONSE_POLL_SECONDS)
+            slot.ready.wait(max(0.0, slot.deadline - time.monotonic()))
         finally:
             with self._state_lock:
                 self._pending.pop(cmd_id, None)
-                self._responses.pop(cmd_id, None)
-        # Same category either way, but the language distinguishes the
-        # two live-measured failure modes (docs/21 A6): no hello means
-        # no controller is attached; hello + timeout usually means FL
-        # parked the call "unsafe at current time" - busy, not absent.
-        if self._hello is None:
-            raise control_plane_unavailable(op, timeout)
-        log.warning("no response to %r within %gs although the controller said hello: FL is busy", op, timeout)
+        if slot.reply is not None:
+            return slot.reply
+        if slot.op == "ctl.bound":  # may contain a mutation, even after disconnect
+            raise control_outcome_unknown()
+        if self._closed or self._hello is None:
+            raise control_plane_unavailable(slot.op, timeout)
+        log.warning("no response to %r within %gs after controller hello", slot.op, timeout)
         raise ToolError(
             "control_plane_unavailable",
-            "FL Studio is busy and did not answer in time.",
-            "Retry in a moment; FL is still connected.",
+            "FL Studio answered earlier but this request timed out.",
+            "Close any open dialog and check the song before repeating a change.",
             retryable=True,
         )
 
@@ -198,13 +239,14 @@ class MidiControl:
         session's calls queue behind it without limit. A caller that cannot get
         the wire within its own timeout fails fast and retryably instead of
         stacking into the multi-minute hang seen in the first live match."""
+        deadline = time.monotonic() + timeout
         if not self._call_lock.acquire(timeout=timeout):
             raise control_plane_busy(op, timeout)
         try:
             cmd = ControlRequest(
                 id=next(self._ids), op=op, args=args or [], kwargs=kwargs or {}, pid=pid, wait=timeout
             )
-            self.send(cmd)
+            self._send(cmd, deadline)
             return self.await_response(cmd.id, timeout)
         finally:
             self._call_lock.release()
@@ -216,7 +258,7 @@ class MidiControl:
         hello = self._hello
         if hello is not None:
             return hello
-        if self._provisioned:
+        if not self.announces_hello:
             response = self.send_request("ctl.hello", timeout=timeout)
             if not response.ok or not isinstance(response.ret, dict):
                 raise control_plane_unavailable("ctl.hello", timeout)
@@ -251,12 +293,21 @@ class MidiControl:
         return self._dropped_frames
 
     def close(self) -> None:
-        for port in (self._in, self._out):
-            if port is None:
-                continue
-            # Best-effort teardown: a port that fails to close is already gone.
-            with contextlib.suppress(Exception):
-                port.close_port()
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._hello = None
+            self._hello_event.set()
+            for slot in self._pending.values():
+                slot.ready.set()
+        with self._lock:
+            for port in (self._in, self._out):
+                if port is None:
+                    continue
+                # Best-effort teardown: a port that fails to close is already gone.
+                with contextlib.suppress(Exception):
+                    port.close_port()
 
     # -- helpers ---------------------------------------------------------------
 
@@ -275,6 +326,9 @@ class MidiControl:
             return
         if reassembled is None:
             return  # chunk buffered; the message is not complete yet
+        if not isinstance(reassembled, dict):
+            self._dropped_frames += 1
+            return
         # Chunking erases the frame type (the envelope doesn't carry it), so a
         # reassembled chunk is classified by shape: the controller's responses
         # always carry "ok", its events never do. v1 routed by frame type only
@@ -284,15 +338,21 @@ class MidiControl:
             self._correlate(reassembled)
             return
         with self._state_lock:
+            if self._closed:
+                return
             self._events.append(reassembled)
             listeners = list(self._event_listeners)
         if reassembled.get("op") == "hello":
             try:
-                self._hello = HelloEvent.model_validate(reassembled)
+                hello = HelloEvent.model_validate(reassembled)
             except ValidationError:
                 self._dropped_frames += 1
                 return
-            self._hello_event.set()
+            with self._state_lock:
+                if self._closed:
+                    return
+                self._hello = hello
+                self._hello_event.set()
         for fn in listeners:
             try:
                 fn(reassembled)
@@ -301,11 +361,21 @@ class MidiControl:
 
     def _correlate(self, response: dict[str, Any]) -> None:
         """Match a response frame to its pending request by id."""
-        msg_id = response.get("id")
+        received = time.monotonic()
+        try:
+            reply = ControlResponse.model_validate(response)
+        except ValidationError:
+            self._dropped_frames += 1
+            return
         with self._state_lock:
-            if msg_id in self._pending:
-                self._responses[msg_id] = response
-        # else: orphan (the call already timed out and was abandoned) -> drop.
+            slot = self._pending.get(reply.id)
+            if self._closed or slot is None or (slot.deadline is not None and received > slot.deadline):
+                self.orphan_replies += 1
+            elif slot.reply is not None:
+                self.duplicate_replies += 1
+            else:
+                slot.reply = reply
+                slot.ready.set()
 
 
 def _port_number(port: Any, name: str) -> int:

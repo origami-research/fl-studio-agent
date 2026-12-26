@@ -19,6 +19,7 @@ import contextlib
 import functools
 import logging
 import os
+import re
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -60,6 +61,7 @@ SERVER_INSTRUCTIONS = (
 WORKSPACE_ONLY_INSTRUCTIONS = (
     "A Python workspace with no FL Studio session: use the run tool; its description says what it has."
 )
+_PROJECT_SESSION = "origamiresearch.co/project_session"
 
 
 @contextlib.asynccontextmanager
@@ -131,8 +133,16 @@ def run(code: str, ctx: Context) -> RunResult:
     # FL's leaves out fl.save); without one (--workspace-only, where fl calls are refused),
     # the kernel and the guide index only. The kernel is a separate process (fl_mcp.kernel,
     # docs/38) and the OS, not Python filtering, confines it to its workspace.
-    ran = ctx.request_context.lifespan_context["kernel"].run(code)
-    return _with_media(ran)
+    request = ctx.request_context
+    kernel = request.lifespan_context["kernel"]
+    meta = (request.params or {}).get("_meta") or {}
+    if _PROJECT_SESSION in meta:
+        expected = meta[_PROJECT_SESSION]
+        if code != "fl.save()" or not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected):
+            raise ToolError("invalid_argument", "Invalid save request.", "Reconnect and try saving again.")
+        saved = kernel.checkpoint(expected)
+        return _with_media(saved, meta={_PROJECT_SESSION: expected})
+    return _with_media(kernel.run(code))
 
 
 def run_description(
@@ -158,9 +168,9 @@ def tool_definitions() -> tuple[Any, ...]:
     return (run,)
 
 
-def _with_media(result: RunResult) -> Any:
+def _with_media(result: RunResult, *, meta: dict[str, str] | None = None) -> Any:
     """Send media as native MCP blocks, never base64 in the text."""
-    if not result.shown and not result.clips:
+    if not result.shown and not result.clips and meta is None:
         return result
     return CallToolResult(
         content=[
@@ -175,6 +185,7 @@ def _with_media(result: RunResult) -> Any:
             ),
         ],
         structured_content=result.model_dump(mode="json"),
+        meta=meta,
     )
 
 

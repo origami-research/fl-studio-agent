@@ -106,9 +106,8 @@ class SpoolCarrier:
         """Block for the in-FL consumer's confirmation; raises ToolError
         (note_plane_unavailable) on timeout - never claims unverified success.
 
-        On timeout the command is first CANCELLED (tombstoned in every root and
-        dropped from the queue), so a late manual trigger can never apply a
-        write this call already reported as failed."""
+        On timeout stop queued copies. A consumer may already have read one or
+        applied the command before its reply was lost."""
         deadline = time.monotonic() + timeout
         while True:
             response = self._read_response(cmd_id)
@@ -120,13 +119,7 @@ class SpoolCarrier:
                 break
             time.sleep(min(_RESPONSE_POLL_INTERVAL, remaining))
         self._forget(cmd_id, tombstone=True)
-        raise errors.ToolError(
-            "note_plane_unavailable",
-            f"FL Studio did not take edit {cmd_id} within {timeout:g}s; "
-            "it was cancelled and will not apply later.",
-            "FL may be busy (a dialog or a long operation). Retry in a moment.",
-            retryable=True,
-        )
+        raise errors.note_plane_unavailable(cmd_id, timeout)
 
     # -- wire-format jobs -------------------------------------------------------
 

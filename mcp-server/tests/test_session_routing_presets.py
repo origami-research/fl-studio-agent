@@ -24,6 +24,8 @@ from fl_mcp.kernel import wire
 from fl_mcp.schemas import ChannelPreset, ChannelRoute, ControlResponse, MixerLevels, MixerSend, Sound
 from fl_mcp.session import WriteRejected
 
+pytestmark = pytest.mark.usefixtures("reviewed_install")
+
 MIXER_TRACKS = 127  # a full mixer as mixer.trackCount reports it, the master included
 DEFAULT_SEND_LEVEL = 0.8  # FL's level for a send just turned on (live)
 FLEX_PRESETS = ["Default", "Analog Bass", "Bright Pluck", "Deep Sub", "Glass Keys", "Hollow Lead", "Pure Feather"]
@@ -392,8 +394,20 @@ def test_a_step_that_fails_partway_says_how_far_it_got():
     plugin.fail_step_at = 1
     session, _ = session_with(plugin)
 
-    with pytest.raises(WriteRejected, match="after 1 of 3 steps"):
+    with pytest.raises(WriteRejected, match="after 1 of 3 steps") as stopped:
         session.set_preset(1, 3)
+    assert not stopped.value.retryable and "fl.channels" in stopped.value.fix
+    assert plugin.steps == 1 and plugin.name == "Analog Bass"
+
+
+def test_preset_step_with_a_lost_readback_requires_reselection():
+    plugin = FakePlugin(name="Default", position=0)
+    session, control = session_with(plugin)
+    control.handlers["channels.getChannelName"] = lambda _: refused("Busy") if plugin.steps else plugin.name
+    with pytest.raises(WriteRejected, match="after 1 of 1") as stopped:
+        session.set_preset(1, 1)
+    assert not stopped.value.retryable and "fl.channels" in stopped.value.fix
+    assert plugin.position == 1 and plugin.steps == 1
 
 
 def test_a_channel_name_that_never_shows_a_preset_cannot_be_confirmed():
@@ -413,6 +427,26 @@ def test_a_step_that_fails_after_the_locating_step_counts_it():
 
     with pytest.raises(WriteRejected, match="after 2 of 4 steps"):
         session.set_preset(1, 4)  # one step to learn the place (0 -> 1), then 3 more
+
+
+@pytest.mark.parametrize("target", ["Init", "init", 0, 2])
+def test_indistinguishable_target_presets_cannot_confirm_an_index(target):
+    plugin = FakePlugin(name="Init", position=2, presets=["Init", "Wide Pad", "Init", "Pluck"])
+    session, _ = session_with(plugin)
+
+    with pytest.raises(errors.ToolError, match="Init") as rejected:
+        session.set_preset(1, target)
+    assert rejected.value.category == "unknown_target" and not rejected.value.retryable
+    assert "unique" in rejected.value.fix and plugin.steps == 0
+
+
+def test_presets_differing_only_in_case_can_still_be_chosen_by_index():
+    plugin = FakePlugin(name="Init", position=0, presets=["Init", "INIT"])
+    session, _ = session_with(plugin)
+    with pytest.raises(errors.ToolError, match="several presets"):
+        session.set_preset(1, "init")
+    assert plugin.steps == 0
+    assert session.set_preset(1, 1) == ChannelPreset(channel=1, index=1, name="INIT")
 
 
 def test_a_name_two_presets_share_is_located_by_one_step_not_guessed():
@@ -538,6 +572,22 @@ def live(tmp_path, monkeypatch):
     session, control = session_with(mixer, plugin, project=saved)
     control.handlers["state.snapshot"] = lambda args: snapshot_answer(["808 Kick", plugin.name])
     return sdk.connect(session), control
+
+
+def test_channel_swap_during_preset_lookup_prevents_the_first_step(live):
+    fl, control = live
+    bass = fl.channel("FLEX")
+    get_name = control.handlers["plugins.getName"]
+
+    def swap(args):
+        control.handlers["channels.getChannelName"] = lambda _: "Choir"
+        return get_name(args)
+
+    control.handlers["plugins.getName"] = swap
+    with pytest.raises(errors.ToolError, match="Choir") as rejected:
+        bass.set_preset("Pure Feather")
+    assert rejected.value.category == "unknown_target"
+    assert not {"plugins.nextPreset", "plugins.prevPreset"} & set(ops(control))
 
 
 def test_sdk_calls_name_channels_like_fl_track(live):

@@ -35,6 +35,8 @@ from fl_mcp.kernel import wire
 from fl_mcp.schemas import Note, Target, WriteResult
 from fl_mcp.session import FLSession, NotePlaneUnavailable, WriteRejected
 
+pytestmark = pytest.mark.usefixtures("reviewed_install")
+
 
 @pytest.fixture(autouse=True)
 def bridge_ticking(monkeypatch, tmp_path):
@@ -111,15 +113,79 @@ def test_edits_keep_performance_data_through_the_kernel_and_file_lane(project, n
     ]
     assert result[2].key == 36 and result[2].release == FileNote(36, 1, 0).release
     before = project.read_bytes()
-    with pytest.raises(WriteRejected, match="original note changed"):
+    with pytest.raises(WriteRejected, match="original note roll changed"):
         track.write(notes, mode="replace")
     assert project.read_bytes() == before and no_reload == [True]
+
+
+@pytest.mark.parametrize("changed", ["channel", "pattern", None])
+def test_note_target_survives_the_kernel_until_dispatch(project, no_reload, changed):
+    control = live_template()
+    control.handlers.update({
+        "patterns.patternMax": lambda _: 1,
+        "patterns.getPatternName": lambda _: "Verse",
+        "patterns.getPatternLength": lambda _: 16,
+        "channels.getChannelName": lambda _: "808 Kick",
+    })
+    session, store = make_session(control=control, project=project)
+    track = sdk.FL(session).pattern().track("808 Kick")
+    args = wire.encode_call("write_notes", track._prepare(NOTES, "merge"), {})
+    decoded = wire.decode_call(wire.parse_from_kernel(wire.encode(args)))
+    if changed is None:
+        assert session.write_notes(**decoded).total == 1 and no_reload == [True]
+        return
+    op = "channels.getChannelName" if changed == "channel" else "patterns.getPatternName"
+    control.handlers[op] = lambda _: "Different"
+    before = project.read_bytes()
+    with pytest.raises(errors.ToolError, match="Different") as refused:
+        session.write_notes(**decoded)
+    assert refused.value.category == "unknown_target" and not refused.value.retryable
+    assert not store.writes and not no_reload and project.read_bytes() == before
+    assert not any(op == "ctl.save" for op, _ in control.calls)
+
+
+def test_replacing_from_an_old_read_cannot_erase_a_later_addition(project, no_reload):
+    session, _ = make_session(control=live_template(), project=project)
+    track = sdk.Track(sdk.FL(session), 0)
+    track.write([Note(53, 0, 1)])
+    saved = track.notes()
+    # The first note still matches its original index. Only the roll changed.
+    track.write([Note(65, 1, 1)])
+    current = project.read_bytes()
+    saved[0].velocity = 0.6
+    with pytest.raises(WriteRejected, match="changed"):
+        track.write(saved, mode="replace")
+    assert project.read_bytes() == current
+    assert [n.key for n in track.notes()] == [53, 65]
+    assert no_reload == [True, True]
+
+
+@pytest.mark.parametrize("replacement", [[], [Note(60, 0, 1)]], ids=["clear", "fresh"])
+def test_empty_read_protects_replacement_even_without_source_notes(project, no_reload, replacement):
+    session, _ = make_session(control=live_template(), project=project)
+    fl = sdk.FL(session)
+    track = sdk.Track(fl, 0)
+    assert track.notes() == []
+    sdk.Track(fl, 0).write([Note(65, 1, 1)])
+    current = project.read_bytes()
+    for _ in range(2):  # Retrying the failed write must not discard its precondition.
+        with pytest.raises(WriteRejected, match="changed") as refused:
+            track.write(replacement, mode="replace")
+        assert not refused.value.retryable
+    assert project.read_bytes() == current and no_reload == [True]
+    assert [n.key for n in track.notes()] == [65]
+    assert track.write(replacement, mode="replace").total == len(replacement)
+    # A completed write consumes the handle's previous read.
+    assert track.write([Note(71, 0, 1)], mode="replace").total == 1
 
 
 def test_notes_without_a_project_raise_even_when_control_is_connected(no_reload):
     """The Bridge ticks but cannot target and there is no file to fall back on."""
     session, store = make_session(control=FakeControl(hello=HELLO), project=None)
 
+    with pytest.raises(errors.NotePlaneUnavailable) as unreadable:
+        session.read_notes(TARGET)
+    assert "saved project" in unreadable.value.fix and "replace" not in unreadable.value.fix
     with pytest.raises(errors.ToolError):
         session.write_notes(TARGET, NOTES, "merge")
     assert store.writes == []
@@ -130,7 +196,7 @@ def test_recording_failure_never_fails_an_applied_write(project, no_reload, capl
     """Found live: the store crashed AFTER the file write landed, so every
     applied write reported a traceback. The action log is history - its
     failure logs, and the result still reports the readback."""
-    session, store = make_session(project=project)
+    session, store = make_session(control=live_template(), project=project)
 
     def boom(*a, **k):
         raise OSError("store root unwritable")
@@ -144,7 +210,7 @@ def test_recording_failure_never_fails_an_applied_write(project, no_reload, capl
 
 
 def test_project_write_records_the_readback_then_reloads(project, no_reload):
-    session, store = make_session(project=project)
+    session, store = make_session(control=live_template(), project=project)
     session.write_notes(TARGET, NOTES, "replace")
 
     result = session.write_notes(TARGET, [Note(key=64, start=1, length=1)], "merge")
@@ -171,7 +237,7 @@ def test_project_write_saves_live_state_before_writing_and_reloading(monkeypatch
     assert events == ["save", "write", "reload"]
 
 
-def test_project_write_skips_save_without_live_control(monkeypatch, project):
+def test_project_write_stops_without_live_control(monkeypatch, project):
     from fl_mcp.session import controls, lifecycle
 
     events = []
@@ -180,9 +246,10 @@ def test_project_write_skips_save_without_live_control(monkeypatch, project):
     monkeypatch.setattr(flp, "write_notes", lambda *args, **kwargs: events.append("write") or [])
     monkeypatch.setattr(lifecycle, "reload_fl", lambda project, link: events.append("reload"))
 
-    session.write_notes(TARGET, NOTES, "merge")
-
-    assert events == ["write", "reload"]
+    with pytest.raises(errors.ToolError) as refusal:
+        session.write_notes(TARGET, NOTES, "merge")
+    assert refusal.value.category == "control_plane_unavailable"
+    assert events == []
 
 
 def test_project_write_readback_mismatch_raises(monkeypatch, project, no_reload):
@@ -190,7 +257,7 @@ def test_project_write_readback_mismatch_raises(monkeypatch, project, no_reload)
         raise flp.FlpError("readback mismatch at note 3")
 
     monkeypatch.setattr(flp, "write_notes", failing_write)
-    session, store = make_session(project=project)
+    session, store = make_session(control=live_template(), project=project)
 
     with pytest.raises(WriteRejected, match="could not be written"):
         session.write_notes(TARGET, NOTES, "merge")
@@ -236,7 +303,7 @@ def test_clear_notes_is_project_write_even_when_connected(project, no_reload):
     session, _ = make_session(control=live_template(), transport=spool, project=project)
     session.write_notes(TARGET, NOTES, "replace")
 
-    result = session.clear_notes(TARGET)
+    result = session.write_notes(TARGET, [], "replace")
 
     assert result == WriteResult(wrote=0, track="808 Kick", pattern=1, mode="replace", total=0)
     assert session.read_notes(TARGET) == []
@@ -259,6 +326,41 @@ def test_clear_pattern_clears_each_track_with_notes_and_never_fls_clear_pattern(
     assert session.read_notes(kick) == [] and session.read_notes(bass) == []
     assert keys(session.read_notes(other)) == keys(NOTES), "another pattern keeps its notes"
     assert "patterns.clearPattern" not in [op for op, _ in control.calls]
+
+
+def test_clear_pattern_older_snapshot_cannot_erase_a_later_addition(project, no_reload):
+    for channel in range(3):
+        flpkit.write_notes(project, [Note(53, 0, 1)], channel=channel, pattern=1, mode="replace")
+    control = live_template()
+    control.handlers["patterns.patternMax"] = lambda args: 1
+    session, store = make_session(control=control, project=project)
+    assert [c for _, c, _ in session.scene_rolls([1])] == [0, 1, 2]
+    saved = []
+
+    def save(_):
+        # FL's save can expose an edit after the live user-edit guard has already run.
+        if len(no_reload) == 1:
+            flpkit.write_notes(project, [Note(65, 1, 1)], channel=1, pattern=1, mode="merge")
+            saved.append(project.read_bytes())
+
+    control.handlers["ctl.save"] = save
+    with pytest.raises(errors.ToolError, match="Cleared 1 of 3") as failure:
+        session.clear_pattern(1)
+    assert not failure.value.retryable
+    assert "original note roll changed" in failure.value.message
+    assert "channel 1" in failure.value.message and "fl.pattern(1).notes()" in failure.value.fix
+    assert saved == [project.read_bytes()]
+    assert [entry[0].channel for entry in store.writes] == [0]
+    assert [[n.key for n in notes] for _, _, notes in session.scene_rolls([1])] == [[53, 65], [53]]
+
+
+def test_clear_pattern_without_a_readable_song_cannot_claim_an_empty_pattern(no_reload):
+    control = live_template()
+    control.handlers["patterns.patternMax"] = lambda args: 1
+    session, store = make_session(control=control, project=None)
+    with pytest.raises(errors.ToolError, match="cannot be read"):
+        session.clear_pattern(1)
+    assert not store.writes and not no_reload
 
 
 def test_read_notes_prefers_the_store(monkeypatch, project):

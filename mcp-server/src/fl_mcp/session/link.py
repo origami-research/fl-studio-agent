@@ -3,10 +3,15 @@ the one call-to-policy conversion every live op shares."""
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
 import time
+from collections import deque
 from collections.abc import Callable
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol, TypeVar
+
+from pydantic import ValidationError
 
 from fl_mcp import errors
 from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION, controller_protocol_matches
@@ -14,12 +19,18 @@ from fl_mcp.core.carriers.wire import ControlUnavailable
 from fl_mcp.fl.process import FL_BOOT_TIMEOUT_SECONDS, fl_pids, fl_process_running
 from fl_mcp.schemas import ControlResponse, HelloEvent
 
+_Reply = TypeVar("_Reply", HelloEvent, ControlResponse)
+_Phase = Literal["attach", "settle", "ping", "verify", "request", "reopen", "identity"]
+
 
 class ControlCarrier(Protocol):
     """The surface the link needs; satisfied by MidiControl (wire) and
     BrokerControl (session mode, pid-addressed via the machine-wide broker, #158)."""
 
+    announces_hello: bool
+
     def is_live(self) -> bool: ...
+    def target_pid(self) -> int | None: ...
     def await_hello(self, timeout: float = ...) -> HelloEvent: ...
     def send_request(self, op: str, args: list[Any] | None = ..., kwargs: dict[str, Any] | None = ..., timeout: float = ...) -> ControlResponse: ...
     @property
@@ -147,6 +158,7 @@ class ControlLink:
         self.control = control
         self._control_factory = factory
         self._clock = clock
+        self._history: deque[dict[str, str | int]] = deque(maxlen=24)
         self._sleep = sleep
         # -inf, not 0.0: the monotonic clock counts from boot, so 0.0 would
         # refuse the first recycle on a host booted under the interval ago.
@@ -166,14 +178,186 @@ class ControlLink:
         self._answered_at = float("-inf")
         self._pid_checked_at = float("-inf")
         self._hello: HelloEvent | None = None
+        self._controller_id: str | None = None
+        self._target_pid: int | None = None
+        self.trial_observed = False
         self._last_ok_at: float = float("-inf")
         self.stopped_answering = False
+
+    def diagnostics(self) -> list[dict[str, str | int]]:
+        """Local, bounded evidence. Never retain operations, arguments, IDs or error text."""
+        return [step.copy() for step in self._history.copy()]
+
+    def _measure(self, phase: _Phase, timeout: float, call: Callable[[], _Reply]) -> _Reply:
+        start = time.monotonic()
+        result = "error"
+        try:
+            reply = call()
+        except errors.ToolError as exc:
+            result = {"control_plane_busy": "busy", "control_plane_unavailable": "unavailable"}.get(
+                exc.category, "error"
+            )
+            raise
+        else:
+            result = "refused" if isinstance(reply, ControlResponse) and not reply.ok else "reply"
+            return reply
+        finally:
+            self._history.append({
+                "phase": phase, "result": result,
+                "elapsed_ms": round((time.monotonic() - start) * 1000), "budget_ms": round(timeout * 1000),
+                "dropped": getattr(self.control, "dropped_frames", 0),
+                "unmatched": getattr(self.control, "orphan_replies", 0),
+                "duplicates": getattr(self.control, "duplicate_replies", 0),
+            })
+
+    def _exchange(self, op: str, *, timeout: float, args: list[Any] | None = None) -> ControlResponse:
+        control = self.control
+        if control is None:
+            raise errors.control_plane_unavailable(op, 0)
+        phase: _Phase = "ping" if op == "ping" else "request"
+        if op == "ctl.hello":
+            phase = "settle" if self._cold_ports() else "verify"
+        return self._measure(phase, timeout, lambda: control.send_request(op, args=args, timeout=timeout))
+
+    def _await_hello(self, timeout: float) -> HelloEvent:
+        """A Trial banner vetoes saving for the rest of this session, even across a reconnect."""
+        assert self.control is not None
+        control = self.control
+        hello = self._measure("attach", timeout, lambda: control.await_hello(timeout=timeout))
+        return self._observe(hello)
+
+    def _observe(self, hello: HelloEvent) -> HelloEvent:
+        if re.fullmatch(r"trial(?:\s+v[0-9]+(?:\.[0-9]+)*(?:\s+\[build [0-9]+\])?)?",
+                        hello.fl_ver.strip(), re.IGNORECASE | re.ASCII):
+            self.trial_observed = True
+        return hello
+
+    def _parse_hello(self, response: ControlResponse) -> HelloEvent:
+        if not response.ok:
+            raise errors.control_plane_unavailable("ctl.hello", LIVE_ANSWER_SECONDS)
+        try:
+            hello = self._observe(HelloEvent.model_validate(response.ret))
+        except ValidationError as exc:
+            raise self._unverified_host() from exc
+        self._check_controller_protocol(hello)
+        if self.stale_controller is not None:
+            raise errors.controller_mismatch(self.stale_controller, CONTROLLER_PROTOCOL_VERSION)
+        return hello
+
+    def _unverified_host(self) -> errors.ToolError:
+        self._history.append({"phase": "identity", "result": "mismatch"})
+        self._record_error()
+        return errors.ToolError(
+            "unsupported_fl_build",
+            "The running FL Studio version or controller session could not be verified.",
+            "Check which FL Studio is open, then reconnect to start a fresh session.",
+        )
+
+    def _cold_ports(self) -> bool:
+        return self._hello is None and self.control is not None and self.control.announces_hello
+
+    def _settle_ports(self, hello: HelloEvent, deadline: float) -> HelloEvent:
+        """New virtual ports can answer once, then drop the next request as FL
+        rebinds. Require two consecutive solicited replies from the same host.
+        Only ctl.hello is safe to repeat here. A late edit must never be replayed."""
+        assert self.control is not None
+        self._check_controller_protocol(hello)
+        if self.stale_controller is not None:
+            return hello  # report the stale script without sending it anything
+        if not hello.controller_id or hello.controller_id != self._controller_id or not hello.fl_pid or not hello.fl_version:
+            raise self._unverified_host()
+        # Cover the ~2s hot-plug window with short probes. A packet sent
+        # during a rebind may never arrive. Then allow two slow replies.
+        replies = 0
+        for wait in (HELLO_PROBE_SECONDS,) * 10 + (LIVE_ANSWER_SECONDS,) * 2:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                break
+            timeout = min(wait, remaining)
+            try:
+                response = self._exchange("ctl.hello", timeout=timeout)
+            except errors.ToolError as exc:
+                if exc.category != "control_plane_unavailable":
+                    raise
+                replies = 0
+                continue
+            fresh = self._parse_hello(response)
+            if (fresh.controller_id != hello.controller_id or fresh.fl_pid != hello.fl_pid
+                    or fresh.fl_version != hello.fl_version or fresh.script_ver != hello.script_ver):
+                raise self._unverified_host()
+            replies += 1
+            if replies == 2:
+                self._record_ok()
+                return fresh
+        raise errors.control_plane_unavailable("ctl.hello", LIVE_ANSWER_SECONDS)
+
+    def confirm_host(self, version: str, build: int, *, recycle_limit: float | None = None) -> HelloEvent:
+        """Read numeric FL identity from the recipient, bypassing both carrier caches."""
+        if self.control is None:
+            raise errors.control_plane_unavailable("ctl.hello", 0)
+        if self.stale_controller is not None:
+            raise errors.controller_mismatch(self.stale_controller, CONTROLLER_PROTOCOL_VERSION)
+        if self._cold_ports():
+            # Observe the initial announcement (including Trial) and require
+            # the same two fresh identity replies as the first live read.
+            hello = self._connect(force=True, recycle_limit=recycle_limit)
+            if hello is None or self.control is None:
+                raise errors.control_plane_unavailable("ctl.hello", LIVE_ANSWER_SECONDS)
+            if self.stale_controller is not None:
+                raise errors.controller_mismatch(self.stale_controller, CONTROLLER_PROTOCOL_VERSION)
+        else:
+            hello = self._fresh_identity(recycle_limit)
+        # Bind once. A broker already addresses its selected PID. On a direct
+        # carrier this avoids running a process-list command for every edit.
+        target = self._target_pid or self.control.target_pid()
+        if (
+            hello.fl_version is None or not hello.controller_id
+            or target is None or hello.fl_pid != target
+            or hello.fl_version != (*map(int, version.split(".")), build)
+            or hello.controller_id != self._controller_id
+        ):
+            raise self._unverified_host()
+        self._target_pid = target
+        self._hello = hello
+        self._record_ok()
+        return hello
+
+    def _fresh_identity(self, recycle_limit: float | None) -> HelloEvent:
+        assert self.control is not None
+        try:
+            response = self._exchange("ctl.hello", timeout=LIVE_ANSWER_SECONDS)
+        except errors.ToolError as exc:
+            if exc.category != "control_plane_unavailable":
+                raise
+            # Preserve hot-plug recovery, but never grant a write from a cached
+            # hello or a ping. Only retry the read, never the mutation.
+            if self.stopped_answering:
+                raise errors.fl_stopped_answering("nothing was changed") from exc
+            if self.hello(force=True, recycle_limit=recycle_limit) is None or self.control is None:
+                raise
+            if self.stale_controller is not None:
+                raise errors.controller_mismatch(self.stale_controller, CONTROLLER_PROTOCOL_VERSION) from exc
+            response = self._exchange("ctl.hello", timeout=LIVE_ANSWER_SECONDS)
+        return self._parse_hello(response)
+
+    def project_session(self, bridge_pid: int | None, epoch: str | None) -> str | None:
+        """After confirm_host, match one Bridge and the controller's still-unambiguous FL."""
+        if (
+            not epoch or not bridge_pid or bridge_pid != self._target_pid or not self._controller_id
+            or self.control is None or self.control.target_pid() != bridge_pid
+        ):
+            return None
+        return hashlib.sha256(f"{bridge_pid}:{self._controller_id}:{epoch}".encode("ascii")).hexdigest()
 
     def _check_controller_protocol(self, hello: HelloEvent) -> HelloEvent:
         """Record whether the controller that announced itself is the one this server installs;
         warn once for each one that is not."""
         stale = not controller_protocol_matches(hello.script_ver)
+        if not stale and self._controller_id is None:
+            self._controller_id = hello.controller_id
         self.stale_controller = hello.script_ver if stale else None
+        if stale:
+            self._history.append({"phase": "identity", "result": "stale"})
         if stale and hello.script_ver not in self._warned_controller_versions:
             self._warned_controller_versions.add(hello.script_ver)
             log.warning(
@@ -184,7 +368,7 @@ class ControlLink:
             )
         return hello
 
-    def hello(self, *, force: bool = False) -> HelloEvent | None:
+    def hello(self, *, force: bool = False, recycle_limit: float | None = None) -> HelloEvent | None:
         """The ONE connectivity probe: the controller's hello, or None. Every
         backend choice keys off this so "connected" cannot drift between
         methods (one canonical function per rule).
@@ -196,6 +380,13 @@ class ControlLink:
         order of server and FL irrelevant to the user. Rate-limited so an FL
         that is genuinely unconfigured costs one wait per interval, not per call.
         """
+        try:
+            return self._connect(force=force, recycle_limit=recycle_limit)
+        except errors.ToolError:
+            # Liveness is optional. Write authorization needs the precise refusal.
+            return None
+
+    def _connect(self, *, force: bool, recycle_limit: float | None) -> HelloEvent | None:
         if self.control is None:
             return None
         now = self._clock()
@@ -208,22 +399,22 @@ class ControlLink:
             return self._hello
         hello: HelloEvent | None = None
         try:
-            hello = self.control.await_hello(timeout=HELLO_PROBE_SECONDS)
-            # The stored hello is STICKY across an FL death (dogfood A12): a
-            # stale "connected" routes live ops into a void. A ping (answered
-            # on the controller's next OnIdle: tens of ms, seconds when FL is loaded) confirms the
-            # wire is current before anything trusts it.
-            if self.control.send_request("ping", timeout=LIVE_ANSWER_SECONDS).ok:
-                checked = self._check_controller_protocol(hello)
-                self._hello = checked
-                self._answered(self._clock())
-                return checked
-            self._record_error()
+            # FL may still be attaching newly created ports at 200 ms. Give
+            # the original ports the same first wait as a replacement pair.
+            limit = LIVE_ANSWER_SECONDS if recycle_limit is None else min(recycle_limit, LIVE_ANSWER_SECONDS)
+            wait = RECYCLE_HELLO_RETRY_INITIAL_SECONDS if self._cold_ports() and fl_process_running() else HELLO_PROBE_SECONDS
+            hello = self._await_hello(min(wait, limit))
+            # A stored hello is sticky across FL death. Confirm it on the wire.
+            if self._cold_ports():
+                hello = self._settle_ports(hello, now + limit)
+            elif not self._exchange("ping", timeout=limit).ok:
+                raise errors.control_plane_unavailable("ping", LIVE_ANSWER_SECONDS)
         except errors.ToolError as exc:
             self._record_error()
-            # A contended shared wire is LIVE, not dead: another session's op
-            # held it. Recycling here (reopening ports) would be wrong and would
-            # make every control op flap under load. Trust the hello we have.
+            # An announcing port in the middle of binding is already present.
+            # Recycling would start the race over and its greeting alone is insufficient.
+            if hello is not None and self._cold_ports():
+                raise
             if exc.category == "control_plane_busy":
                 if hello is not None:
                     checked = self._check_controller_protocol(hello)
@@ -236,7 +427,14 @@ class ControlLink:
                 log.debug("control wire busy before the first hello: %s", exc.message)
                 return None
             log.debug("control hello probe failed: %s", exc.message)
-        return self._recycle()
+        else:
+            self._hello = self._check_controller_protocol(hello)
+            self._answered(self._clock())
+            return self._hello
+        wait = RECYCLE_HELLO_WAIT_SECONDS
+        if recycle_limit is not None:
+            wait = min(wait, recycle_limit - (self._clock() - now))
+        return self._recycle(max(0.0, wait))
 
     def _answered(self, now: float) -> None:
         """FL answered: remember when, and (at most every PID_RECHECK_SECONDS) which FL it is."""
@@ -253,7 +451,7 @@ class ControlLink:
     def _record_error(self) -> None:
         self._last_ok_at = float("-inf")
 
-    def _recycle(self) -> HelloEvent | None:
+    def _recycle(self, wait: float) -> HelloEvent | None:
         """Recycle a silent wire for a hot-plug bind; ``self.control`` is
         non-None (the caller's guard in :meth:`hello`)."""
         if not fl_process_running():
@@ -270,16 +468,19 @@ class ControlLink:
         if now - self._last_recycle < RECYCLE_MIN_INTERVAL_SECONDS:
             return None  # recycled too recently - one wait per interval, not per call
         self._last_recycle = now
+        self._history.append({"phase": "reopen", "result": "started"})
         log.info("FL is running but the wire is silent; recycling ports for a hot-plug bind")
         self._record_error()
+        self._hello = None
         self.control.close()
         try:
             self.control = self._control_factory()
         except ControlUnavailable:
+            self._history.append({"phase": "reopen", "result": "error"})
             log.exception("port recycle failed; control plane stays down")
             self.control = None
             return None
-        deadline = self._clock() + RECYCLE_HELLO_WAIT_SECONDS
+        deadline = self._clock() + wait
         retry_wait = RECYCLE_HELLO_RETRY_INITIAL_SECONDS
         attempt = 0
         last_error: errors.ToolError | None = None
@@ -292,8 +493,12 @@ class ControlLink:
                 remaining,
             )
             try:
-                hello = self.control.await_hello(timeout=min(retry_wait, remaining))
+                hello = self._await_hello(min(retry_wait, remaining))
+                if self._cold_ports():
+                    hello = self._settle_ports(hello, min(deadline, self._clock() + LIVE_ANSWER_SECONDS))
             except errors.ToolError as exc:
+                if exc.category != "control_plane_unavailable":
+                    return None
                 last_error = exc
             else:
                 self._pid_checked_at = float("-inf")  # a new FL may have bound: record its process
@@ -306,7 +511,7 @@ class ControlLink:
                 detail = last_error.message if last_error is not None else "no detail"
                 log.error(
                     "port recycle completed but FL did not answer hello within %gs after %d attempts: %s",
-                    RECYCLE_HELLO_WAIT_SECONDS,
+                    wait,
                     attempt,
                     detail,
                 )
@@ -329,6 +534,8 @@ class ControlLink:
             return
         self._record_error()
         self._hello = None
+        self._controller_id = None
+        self._target_pid = None
         self.control.close()
         try:
             self.control = self._control_factory()
@@ -349,6 +556,7 @@ class ControlLink:
         args: list[Any] | None = None,
         *,
         timeout: float,
+        retry: bool = True,
     ) -> ControlResponse:
         """THE way a session talks to the controller: one round trip, retried
         while FL plainly did not take it.
@@ -362,19 +570,38 @@ class ControlLink:
         No wire raises control_plane_unavailable. A channel is always FL's global
         index (GLOBAL_INDEX_FLAG_AT). A controller this server does not match is sent
         nothing (controller_mismatch)."""
+        # Some readers call the link directly, without probing liveness first.
+        if self._cold_ports() and self.hello(recycle_limit=timeout) is None:
+            raise errors.control_plane_unavailable(op, timeout)
         if self.stale_controller is not None:
             raise errors.controller_mismatch(self.stale_controller, CONTROLLER_PROTOCOL_VERSION)
         args = global_index_args(op, args)
-        delays = list(TRANSIENT_RETRY_DELAYS)
+        delays = list(TRANSIENT_RETRY_DELAYS) if retry else []
         deadline = self._clock() + TRANSIENT_RETRY_WINDOW_SECONDS
         while True:
+            # The first hello can arrive inside save_project, after its policy check.
+            if op == "ctl.save" and self.trial_observed:
+                raise errors.fl_trial_unsupported("saving")
+            if op == "ctl.save" and self._target_pid is None:
+                raise errors.ToolError(
+                    "unsupported_fl_build",
+                    "Saving needs a verified FL Studio session.",
+                    "Reconnect to FL Studio before saving.",
+                )
             if self.control is None:
                 raise errors.control_plane_unavailable(op, 0.0)
             try:
-                response = self.control.send_request(op, args=args, timeout=timeout)
+                # Keep the same recipient through retries, including an FL
+                # restart between the read-only check and the actual write.
+                if self._controller_id is not None and op != "ping":
+                    response = self._exchange(
+                        "ctl.bound", args=[self._controller_id, op, args or []], timeout=timeout,
+                    )
+                else:
+                    response = self._exchange(op, args=args, timeout=timeout)
             except errors.ToolError as exc:
                 self._record_error()
-                if exc.category != "control_plane_busy" or not self._may_retry(delays, deadline):
+                if exc.category != "control_plane_busy" or not exc.retryable or not self._may_retry(delays, deadline):
                     raise
                 why = "the wire is busy"
             else:
@@ -412,6 +639,28 @@ class ControlLink:
         """A mutating call with no answer to read (transport, undo)."""
         self.call(op, args, timeout=LIVE_ANSWER_SECONDS)
 
+    def probe(
+        self,
+        op: Literal["channels.selectedChannel", "state.snapshot"],
+        args: list[Any] | None = None,
+        *,
+        timeout: float = LIVE_ANSWER_SECONDS,
+    ) -> ControlResponse | None:
+        """Optional routing evidence. Spend one budget on attachment and one
+        bound read. An absent, changed or busy controller supplies no evidence."""
+        deadline = self._clock() + timeout
+        hello = self.hello(recycle_limit=timeout)
+        if hello is None or not hello.controller_id or hello.controller_id != self._controller_id:
+            return None
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+            return None
+        try:
+            reply = self.request(op, args, timeout=remaining, retry=False)
+        except errors.ToolError:
+            return None
+        return reply if reply.ok else None
+
     def settle(self) -> None:
         """Block until FL answers a composite read, so no live op lands in the
         boot window where FL parks it for a LATE OnIdle retry (issue #47,
@@ -420,13 +669,8 @@ class ControlLink:
         if self.control is None:
             return
         deadline = self._clock() + FL_BOOT_TIMEOUT_SECONDS
-        while self._clock() < deadline:
-            try:
-                if self.control.send_request("state.snapshot", timeout=5.0).ok:
-                    self._record_ok()
-                    return
-            except errors.ToolError as exc:
-                self._record_error()
-                log.debug("settle snapshot probe failed: %s", exc.message)
-            self._sleep(SETTLE_POLL_SECONDS)
+        while (remaining := deadline - self._clock()) > 0:
+            if self.probe("state.snapshot", timeout=min(5.0, remaining)) is not None:
+                return
+            self._sleep(min(SETTLE_POLL_SECONDS, max(0.0, deadline - self._clock())))
         log.warning("FL did not settle within %ss of relaunch", FL_BOOT_TIMEOUT_SECONDS)

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import get_type_hints
 
@@ -11,12 +14,39 @@ import anyio
 from mcp.client._memory import InMemoryTransport
 from mcp.client.session import ClientSession
 
-from fl_mcp import server
+from fl_mcp import contract, server
 from fl_mcp.contract import BRIDGE_PORT_FILE, ENV_AGENT_PROJECT, ENV_SPOOL_ROOT, build_contract, contract_json
 from fl_mcp.errors import ToolError
 from fl_mcp.server import create_server, tool_definitions
 
 CONTRACT_PATH = Path(__file__).resolve().parents[2] / "contracts" / "fl-mcp.json"
+
+
+def test_diagnostic_and_install_imports_do_not_load_the_mcp_server():
+    probe = """
+import sys
+import fl_mcp.session, fl_mcp.catalog, fl_mcp.fl.install
+assert 'mcp.server' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", probe], check=True)
+
+
+def test_only_a_source_checkout_uses_git_for_provenance(tmp_path, monkeypatch):
+    monkeypatch.setattr(contract, "__version__", "1.0.0")
+    (tmp_path / ".git").touch()  # Worktrees use a file here.
+    calls = []
+
+    def git(argv, *, cwd, **kwargs):
+        calls.append((argv[1], cwd))
+        return "abc123\n"
+
+    monkeypatch.setattr(subprocess, "check_output", git)
+    monkeypatch.setattr(contract, "__file__", str(tmp_path / "lib/site-packages/fl_mcp/contract.py"))
+    assert contract.build_version() == "1.0.0"
+    assert calls == []
+    monkeypatch.setattr(contract, "__file__", str(tmp_path / "mcp-server/src/fl_mcp/contract.py"))
+    assert contract.build_version() == "1.0.0+abc123"
+    assert calls == [("show", tmp_path.resolve()), ("log", tmp_path.resolve())]
 
 
 def test_checked_in_contract_is_current():
@@ -25,6 +55,18 @@ def test_checked_in_contract_is_current():
     assert checked_in == generated, (
         "contract changed, regenerate and bump: uv run fl-mcp-contract > ../contracts/fl-mcp.json"
     )
+
+
+def test_desktop_install_contract_matches_the_exact_shipped_controller():
+    from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION, controller_script_bytes
+
+    script = controller_script_bytes()
+    assert script.splitlines().count(f'SCRIPT_VER = "{CONTROLLER_PROTOCOL_VERSION}"'.encode()) == 1
+    assert build_contract()["desktop"] == {
+        "protocol": 1,
+        "controller_version": CONTROLLER_PROTOCOL_VERSION,
+        "controller_sha256": hashlib.sha256(script).hexdigest(),
+    }
 
 
 def test_contract_configuration_vocabulary_is_centralized():

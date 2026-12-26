@@ -5,15 +5,15 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fl_mcp import errors, flp
+from fl_mcp.contract import FLLicense
 from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION, controller_protocol_matches
 from fl_mcp.core.carriers.spool import spool_roots
-from fl_mcp.fl.paths import fl_user_data_dir, log_dir, piano_roll_scripts_dir
+from fl_mcp.fl.paths import fl_user_data_dir, log_dir
 from fl_mcp.fl.process import bridge_pid, fl_process_running, pid_alive
-from fl_mcp.profile import installed_bridge_build, profile_gate
+from fl_mcp.profile import installed_bridge_build
 from fl_mcp.schemas import (
     BridgeInstall,
     Channel,
@@ -27,7 +27,13 @@ from fl_mcp.schemas import (
 )
 
 from . import controls
-from .detect import BRIDGE_HEARTBEAT_FILE, BRIDGE_HEARTBEAT_FRESH_SECONDS, read_heartbeat
+from .detect import (
+    BRIDGE_HEARTBEAT_FILE,
+    BRIDGE_HEARTBEAT_FRESH_SECONDS,
+    BRIDGE_PROTO,
+    heartbeat_live,
+    read_heartbeat,
+)
 
 if TYPE_CHECKING:
     from .facade import FLSession
@@ -38,7 +44,9 @@ log = logging.getLogger(__name__)
 # 5-channel/18-track project, addendum A5); give bigger projects headroom.
 SNAPSHOT_TIMEOUT_SECONDS = 10.0
 
-PYSCRIPT_NAME = "MCP Write Notes.pyscript"
+# Allow a normal hot-plug (~2s) and a retry at either diagnostic probe.
+# Only an operation waiting for FL to boot needs two minutes.
+DOCTOR_RECYCLE_SECONDS = 6.0
 
 
 def channel_names(session: FLSession) -> list[Channel]:
@@ -217,6 +225,18 @@ def doctor(session: FLSession, *, clock: Callable[[], float] = time.time) -> Doc
         liveness_error = liveness_error or exc
     liveness = {"fl_pid": fl_pid, "fl_pid_alive": fl_pid_alive}
 
+    # Bind the native instance and project load before asking the controller
+    # to identify itself. A later doctor cannot repoint a held session.
+    bridge = _bridge_install()
+    try:
+        note_plane = _note_plane_status(
+            bridge_installed=bridge.installed, clock=clock, bind_project=session.transport.bind_project,
+        )
+    except errors.ToolError as exc:
+        note_plane = PlaneStatus(connected=False, detail=exc.message, fix=exc.fix)
+    except Exception as exc:  # noqa: BLE001 - doctor must report failed probes
+        note_plane = failed_probe("note plane", exc)
+
     try:
         control_plane = _control_plane_status(session, liveness)
         if liveness_error is not None:
@@ -224,13 +244,9 @@ def doctor(session: FLSession, *, clock: Callable[[], float] = time.time) -> Doc
     except Exception as exc:  # noqa: BLE001 - doctor must report failed probes
         control_plane = failed_probe("control plane", exc)
 
-    bridge = _bridge_install()
-    try:
-        note_plane = _note_plane_status(bridge_installed=bridge.installed, clock=clock)
-    except Exception as exc:  # noqa: BLE001 - doctor must report failed probes
-        note_plane = failed_probe("note plane", exc)
-    supported, profile_detail = profile_gate()
-    if not supported and profile_detail.startswith("unsupported "):
+    check = session._current_build()
+    supported, profile_detail = check.supported, check.detail
+    if not supported:
         note_plane = PlaneStatus(
             connected=False,
             detail=profile_detail,
@@ -242,6 +258,7 @@ def doctor(session: FLSession, *, clock: Callable[[], float] = time.time) -> Doc
         detail = f"Bridge installed for {installed_for}, running {profile_detail}"
         note_plane = PlaneStatus(
             connected=False,
+            fault="bridge_mismatch",
             detail=detail,
             fix="Rerun fl-mcp-install after an FL update; if the Bridge still does not answer, "
             "build it for this FL build (SETUP.md, 'Build the Bridge yourself').",
@@ -252,14 +269,32 @@ def doctor(session: FLSession, *, clock: Callable[[], float] = time.time) -> Doc
     except Exception as exc:  # noqa: BLE001 - doctor must report failed probes
         project_file = failed_probe("project file", exc)
 
-    all_connected = (
-        control_plane.connected
-        and note_plane.connected
-        and project_file.connected
-        and (fl_pid_alive is not False)
-    )
+    # Desktop must identify a live song before selecting its file. A matching
+    # PID alone is insufficient: confirm_host also pins the current load ID.
+    project_session = None
+    live = control_plane.connected and note_plane.connected and fl_pid_alive is not False
+    if live:
+        try:
+            binding = session.link.project_session(note_plane.fl_pid, session.transport.project_epoch)
+            if binding is None or fl_pid not in (None, note_plane.fl_pid):
+                live = False
+                note_plane = PlaneStatus(
+                    connected=False,
+                    fault="song_unverified",
+                    detail="The Bridge and MIDI controller could not identify one FL Studio session.",
+                    fix="Close extra FL Studio instances, then reconnect to the intended song.",
+                )
+            elif session.fl_license is not FLLicense.TRIAL:
+                project_session = binding
+        except Exception as exc:  # noqa: BLE001 - doctor must report failed probes
+            control_plane = failed_probe("project session", exc)
+            live = False
     return DoctorReport(
-        status="ok" if all_connected else "not_ready",
+        status="ok" if live and project_file.connected else "not_ready",
+        fl_build_supported=supported,
+        fl_build=check.build,
+        fl_license="trial" if session.link.trial_observed else None,
+        project_session=project_session,
         control_plane=control_plane,
         note_plane=note_plane,
         project_file=project_file,
@@ -315,11 +350,18 @@ def _control_plane_status(session: FLSession, liveness: dict[str, int | bool | N
     # Captured BEFORE the probe: the hello probe may recycle a silent wire,
     # and the old wire's dropped-frame count is the diagnostic.
     dropped = session.control.dropped_frames
-    hello = session._ensure_hello()
+    hello = session.link.hello(recycle_limit=DOCTOR_RECYCLE_SECONDS)
     if hello is not None:
         stale_controller = not controller_protocol_matches(hello.script_ver)
+        if not stale_controller:
+            try:
+                hello = session.link.confirm_host(
+                    session.profile.meta.fl_version, session.profile.meta.fl_build, recycle_limit=DOCTOR_RECYCLE_SECONDS,
+                )
+            except errors.ToolError as exc:
+                return PlaneStatus(connected=False, detail=exc.message, fix=exc.fix, **liveness)
         return PlaneStatus(
-            connected=True,
+            connected=not stale_controller,
             detail=(
                 f"installed controller is stale vs this server "
                 f"(controller {hello.script_ver}, expected {CONTROLLER_PROTOCOL_VERSION}); "
@@ -345,6 +387,14 @@ def _control_plane_status(session: FLSession, liveness: dict[str, int | bool | N
             **liveness,
         )
     if fl_process_running():
+        steps = session.link.diagnostics()
+        if steps and steps[-1]["phase"] in ("settle", "ping"):
+            return PlaneStatus(
+                connected=False,
+                detail="The FLMCP controller announced itself but the live connection check did not finish.",
+                fix="Close any FL Studio dialogs, let the project load, then check the connection again.",
+                **liveness,
+            )
         return PlaneStatus(
             connected=False,
             detail="FL Studio is running but the controller script has not said hello",
@@ -361,9 +411,12 @@ def _control_plane_status(session: FLSession, liveness: dict[str, int | bool | N
     )
 
 
-def _note_plane_status(*, bridge_installed: bool, clock: Callable[[], float] = time.time) -> PlaneStatus:
-    scripts_dir = piano_roll_scripts_dir()
-    script_installed = scripts_dir is not None and (scripts_dir / PYSCRIPT_NAME).is_file()
+def _note_plane_status(
+    *, bridge_installed: bool, clock: Callable[[], float] = time.time,
+    bind_project: Callable[[str], None] | None = None,
+) -> PlaneStatus:
+    # The native Bridge consumes the spool directly. The optional manual
+    # piano-roll script cannot establish or invalidate a live connection.
     roots = spool_roots()
     if not roots:
         return PlaneStatus(
@@ -371,64 +424,98 @@ def _note_plane_status(*, bridge_installed: bool, clock: Callable[[], float] = t
             detail="FL Studio's settings folder was not found, so there is no spool",
             fix=f"Install FL Studio (or run it once) so {fl_user_data_dir() / 'FL Studio' / 'Settings'} exists.",
         )
-    if not script_installed:
+    # Use one heartbeat for freshness, PID, instance count and project identity.
+    now = clock()
+    heartbeat, root = min(
+        ((read_heartbeat(root / BRIDGE_HEARTBEAT_FILE, clock=lambda: now), root) for root in roots),
+        key=lambda pair: pair[0].age,
+    )
+    if heartbeat.age > BRIDGE_HEARTBEAT_FRESH_SECONDS:
+        if heartbeat.at is not None and pid_alive(bridge_pid(root)):
+            # A failed constructor handshake writes once, before requesting idle ticks.
+            if heartbeat.abi == "mismatch" or heartbeat.proto not in (None, BRIDGE_PROTO):
+                return _handshake_failure()
+            detail = (
+                f"The FL MCP Bridge is loaded but has not ticked for {int(heartbeat.age)} s: "
+                "FL's GUI thread is not pumping."
+            )
+            return PlaneStatus(
+                connected=False,
+                fault="bridge_stalled",
+                detail=detail,
+                fix=(
+                    f"{detail} On macOS this happens while the screen is locked; "
+                    "unlock the Mac, or bring FL out of a modal dialog."
+                ),
+            )
+        if not bridge_installed:
+            return PlaneStatus(
+                connected=False, fault="bridge_missing", detail=NOT_INSTALLED_DETAIL, fix=NOT_INSTALLED_FIX,
+            )
+        if fl_process_running():
+            return PlaneStatus(connected=False, fault="bridge_unloaded", detail=NO_BRIDGE_DETAIL, fix=NO_BRIDGE_FIX)
         return PlaneStatus(
             connected=False,
-            detail=f"the '{PYSCRIPT_NAME}' piano-roll script is not installed",
-            fix="Run `python -m fl_mcp.fl.install`, then restart FL Studio.",
+            detail="FL MCP Bridge is installed but is not receiving a heartbeat.",
+            fix="Open FL Studio and check the Bridge connection.",
         )
-    for root in roots:
-        pid = bridge_pid(root)
-        if pid_alive(pid):
-            heartbeat = read_heartbeat(root / BRIDGE_HEARTBEAT_FILE, clock=clock)
-            if heartbeat.abi == "mismatch":
-                detail = "The FL MCP Bridge ABI handshake failed; host dispatch is disabled."
-                return PlaneStatus(
-                    connected=False,
-                    detail=detail,
-                    fix=f"{detail} Capture a profile for this FL build and install the rebuilt Bridge.",
-                )
-            if heartbeat.at is not None and heartbeat.age > BRIDGE_HEARTBEAT_FRESH_SECONDS:
-                age = int(heartbeat.age)
-                detail = (
-                    f"The FL MCP Bridge is loaded but has not ticked for {age} s: "
-                    "FL's GUI thread is not pumping."
-                )
-                return PlaneStatus(
-                    connected=False,
-                    detail=detail,
-                    fix=(
-                        f"{detail} On macOS this happens while the screen is locked; "
-                        "unlock the Mac, or bring FL out of a modal dialog."
-                    ),
-                )
-            if heartbeat.abi == "ok" and heartbeat.render_rate == 0:
-                detail = "FL's audio engine is not running (no output device?)."
-                return PlaneStatus(
-                    connected=False,
-                    detail=detail,
-                    fix=f"{detail} Select a persistent audio output device in FL Studio, then confirm render_rate is above zero.",
-                )
-            stream = _stream_detail(heartbeat)
-            if stream is not None:
-                return PlaneStatus(connected=True, detail=f"spool at {root}; {stream}")
-    ticking = any(_ticking(root, clock) for root in roots)
-    if not ticking and not bridge_installed:
-        # The engine needs the Bridge for notes and render; with FL open or closed,
-        # nothing works until it is installed.
-        return PlaneStatus(connected=False, detail=NOT_INSTALLED_DETAIL, fix=NOT_INSTALLED_FIX)
-    if fl_process_running() and not ticking:
-        # FL is open and no Bridge ticks: the open project is not the agent
-        # project. Writes would go nowhere and render refuses, yet this said
-        # "connected" (2026-10-26, a new Windows user who opened FL as the README said).
-        # The heartbeat, not bridge_udp.json, is the test: outside a session the
-        # Bridge writes only the heartbeat.
-        return PlaneStatus(connected=False, detail=NO_BRIDGE_DETAIL, fix=NO_BRIDGE_FIX)
-    return PlaneStatus(connected=True, detail=f"spool at {roots[0]}")
+
+    pid = bridge_pid(root)
+    if pid is not None and not pid_alive(pid):
+        return PlaneStatus(
+            connected=False,
+            detail="The FL Studio process that reported this Bridge has stopped.",
+            fix="Check that FL Studio is open and the Bridge is loaded, then re-check the connection.",
+        )
+    if heartbeat.abi == "probing" and heartbeat.proto == BRIDGE_PROTO:
+        return PlaneStatus(
+            connected=False,
+            fault="bridge_starting",
+            detail="The FL MCP Bridge is starting.",
+            fix="Wait for FL Studio to finish loading, then re-check the connection.",
+        )
+    # A fresh file alone does not establish protocol compatibility or audio.
+    if heartbeat.abi != "ok" or heartbeat.proto != BRIDGE_PROTO:
+        return _handshake_failure()
+    if heartbeat.render_rate is None:
+        return PlaneStatus(
+            connected=False,
+            fault="heartbeat_incomplete",
+            detail="The FL MCP Bridge did not report its audio render rate.",
+            fix="Re-check the connection. If the rate is still missing, update the FL MCP Bridge.",
+        )
+    if heartbeat.render_rate <= 0:
+        return PlaneStatus(
+            connected=False,
+            fault="audio_offline",
+            detail="FL's audio engine is not running (no output device?).",
+            fix="Select an output device in FL Studio, check that it plays sound, then re-check the connection.",
+        )
+    if not heartbeat_live(heartbeat) or heartbeat.pid != pid:
+        return PlaneStatus(
+            connected=False,
+            fault="song_unverified",
+            detail="The Bridge did not identify a single current project.",
+            fix="Update the Bridge, restart FL Studio and keep one Bridge instance loaded in the song.",
+        )
+    if bind_project is not None:
+        assert heartbeat.project_epoch is not None
+        bind_project(heartbeat.project_epoch)
+    stream = _stream_detail(heartbeat)
+    return PlaneStatus(
+        connected=True,
+        detail=f"spool at {root}" + (f"; {stream}" if stream else ""),
+        fl_pid=pid,
+    )
 
 
-def _ticking(root: Path, clock: Callable[[], float]) -> bool:
-    return read_heartbeat(root / BRIDGE_HEARTBEAT_FILE, clock=clock).age <= BRIDGE_HEARTBEAT_FRESH_SECONDS
+def _handshake_failure() -> PlaneStatus:
+    return PlaneStatus(
+        connected=False,
+        fault="bridge_abi",
+        detail="The FL MCP Bridge ABI or protocol handshake failed.",
+        fix="Update FL Studio Agent. If the error persists, report your FL Studio version and build.",
+    )
 
 
 NOT_INSTALLED_DETAIL = "the FL MCP Bridge is not installed in FL Studio, and the engine needs it for notes and render"
@@ -436,11 +523,11 @@ NOT_INSTALLED_FIX = (
     "Close FL Studio and run `uvx --python 3.12 --from fl-studio-agent fl-mcp-install` "
     "(on Windows from a terminal opened as administrator), then open FLMCP Agent.flp in FL Studio."
 )
-NO_BRIDGE_DETAIL = "FL Studio is open, but no FL MCP Bridge is running: the open project does not carry it"
+NO_BRIDGE_DETAIL = "FL Studio is open but the installed Bridge has not answered for this song."
 NO_BRIDGE_FIX = (
-    "Open FLMCP Agent.flp (FL Studio's Projects folder, created by fl-mcp-install) in FL Studio; "
-    "it carries the Bridge on its Master insert. To use your own project, add FL MCP Bridge "
-    "to the last free Master insert slot and reopen it."
+    "In the Mixer (F9), check the Master and other inserts for FL MCP Bridge. "
+    "Only if it is absent, add it in the last free Master effect slot. "
+    "Keep one instance in the song and check the connection again."
 )
 
 

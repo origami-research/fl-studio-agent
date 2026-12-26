@@ -25,8 +25,8 @@ from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION
 from fl_mcp.core.carriers.wire import MidiControl
 from fl_mcp.core.transport import Transport
 from fl_mcp.platform import Platform
+from fl_mcp.profile import CapabilityProfile
 from fl_mcp.schemas import (
-    OP_ARGS,
     ControlResponse,
     HelloEvent,
     Note,
@@ -39,7 +39,6 @@ from fl_mcp.schemas import (
 )
 from fl_mcp.session import FLSession
 from fl_mcp.session import detect as detect_mod
-from fl_mcp.session.detect import CapabilityProfileLike
 from fl_mcp.store import Store
 
 
@@ -72,7 +71,10 @@ RENDER_SPAN = RenderSpan(
     tempo_bpm=130.0,
     seconds=16 * 60 / 130,
 )
-HELLO = HelloEvent(script_ver=CONTROLLER_PROTOCOL_VERSION, fl_ver="2026", ppq=96)
+HELLO = HelloEvent(
+    script_ver=CONTROLLER_PROTOCOL_VERSION, fl_ver="2026", ppq=96,
+    fl_version=(26, 1, 5, 5384), controller_id="1" * 32, fl_pid=413,
+)
 TEMPLATE_CHANNELS = ("808 Kick", "808 Clap", "808 HiHat", "808 Snare", "FLEX Bass")
 
 
@@ -97,6 +99,9 @@ NOTES = [Note(key=60, start=0, length=1)]
 class FakeControl:
     """The MidiControl surface the session consumes, with scripted answers."""
 
+    announces_hello = False
+
+
     def __init__(
         self,
         hello: HelloEvent | None = None,
@@ -107,6 +112,7 @@ class FakeControl:
         self.handlers = handlers or {}
         self.dropped_frames = dropped
         self.calls: list[tuple[str, list[Any]]] = []
+        self.frames: list[str] = []
         self.closed = False
 
     def close(self) -> None:
@@ -117,6 +123,9 @@ class FakeControl:
             raise errors.control_plane_unavailable("hello", timeout)
         return self.hello
 
+    def target_pid(self) -> int:
+        return 413
+
     def send_request(
         self,
         op: str,
@@ -124,6 +133,14 @@ class FakeControl:
         kwargs: dict[str, Any] | None = None,
         timeout: float = 2.0,
     ) -> ControlResponse:
+        self.frames.append(op)
+        if op == "ctl.hello" and op not in self.handlers:
+            return ControlResponse(id=0, ok=True, ret=self.await_hello().model_dump(mode="json"))
+        if op == "ctl.bound":
+            assert args
+            if self.hello is None or args[0] != self.hello.controller_id:
+                raise errors.control_plane_unavailable(op, timeout)
+            _, op, args = args
         if op != "state.undo_probe":  # read around every write; not one of the calls under test
             self.calls.append((op, args or []))
         if op == "ping" and "ping" not in self.handlers:
@@ -179,19 +196,18 @@ class FakePlatform:
         return lambda: self._control
 
 
-class FakeSpool:
+class FakeSpool(Transport):
     """Session<->spool contract without the filesystem: scripted responses."""
 
     def __init__(self, responses: dict[str, SpoolResponse | Exception | list] | None = None) -> None:
+        super().__init__([], roots=[])
         self.responses = responses or {}
         self.sent: list[tuple[str, dict[str, Any]]] = []
-        self._id = 0
 
     def send(self, op: str, **args: Any) -> SpoolCommand:
-        OP_ARGS[op](**args)  # the real Transport validates every send the same way
-        self._id += 1
+        command = self.command(op, **args)
         self.sent.append((op, args))
-        return SpoolCommand(id=self._id, op=op, args={})
+        return command
 
     def await_response(self, command: SpoolCommand, timeout: float) -> SpoolResponse:
         outcome = self.responses.get(command.op)
@@ -224,7 +240,7 @@ def make_session(
     store: FakeStore | None = None,
     project: Path | None = None,
     session_spool_root: Path | None = None,
-    profile: CapabilityProfileLike | None = None,
+    profile: CapabilityProfile | None = None,
     plugin_param_models: tuple[PluginParamModel, ...] = (),
     platform: FakePlatform | None = None,
     fl_license: FLLicense = FLLicense.LICENSED,
@@ -257,6 +273,13 @@ def make_session(
     return session, store
 
 
+BRIDGE_EPOCH = "a" * 32
+
+
+def bridge_identity(pid: int = 413, epoch: str = BRIDGE_EPOCH) -> str:
+    return f"pid={pid}\ninstances=1\nproject_epoch={epoch}\n"
+
+
 def live_untargeted_bridge(monkeypatch, root: Path) -> int:
     """A live Bridge (fresh, compatible heartbeat under ``root``) whose target channel
     the wire cannot verify, so note writes meet the Bridge requirement and the file
@@ -265,7 +288,7 @@ def live_untargeted_bridge(monkeypatch, root: Path) -> int:
     see it fresh through a slow step (numba compiling a stretch) runs on this clock."""
     monkeypatch.setattr(detect_mod, "spool_roots", lambda: [root])
     stamp = int(time.time())
-    heartbeat = f"unix_time={stamp}\nproto={detect_mod.BRIDGE_PROTO}\nabi=ok\npat=-1\nchan=-1\n"
+    heartbeat = bridge_identity() + f"unix_time={stamp}\nproto={detect_mod.BRIDGE_PROTO}\nabi=ok\npat=-1\nchan=-1\nrender_rate=1\n"
     (root / detect_mod.BRIDGE_HEARTBEAT_FILE).write_text(heartbeat, encoding="utf-8")
     return stamp
 

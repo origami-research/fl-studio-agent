@@ -610,7 +610,7 @@ def test_no_clients_flag_skips_client_step(tmp_path, monkeypatch, capsys):
     (settings / "Piano roll scripts").mkdir(parents=True)
     monkeypatch.setattr(install, "fl_settings_dirs", lambda: [settings])
     monkeypatch.setattr(install, "piano_roll_scripts_dir", lambda: settings / "Piano roll scripts")
-    monkeypatch.setattr(install, "reg_xml_path", lambda: tmp_path / "missing-reg.xml")
+    monkeypatch.setattr(install, "configure_midi", lambda: install.InstallStep(status="OK", detail="configured"))
     monkeypatch.setattr(install, "fl_process_running", lambda: False)
     from fl_mcp import make_agent_project
 

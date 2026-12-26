@@ -24,7 +24,6 @@ import json
 import os
 import re
 import shutil
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -32,17 +31,23 @@ from typing import Any
 import pytest
 from mcp.types import CallToolResult
 from pydantic import BaseModel
-from session_fakes import FIVE_CHANNEL_PROJECT, HELLO, FakeControl, FakeSpool, make_session
+from session_fakes import (
+    FIVE_CHANNEL_PROJECT,
+    HELLO,
+    FakeControl,
+    FakeSpool,
+    live_untargeted_bridge,
+    make_session,
+)
 
 from fl_mcp import actions, schemas, sdk, server
 from fl_mcp.contract import FLLicense, build_contract
 from fl_mcp.kernel.host import KernelHost
 from fl_mcp.kernel.launch import PosixLauncher, Workspace
 from fl_mcp.schemas import Note, SpoolResponse, Target
-from fl_mcp.session import detect as detect_mod
-from fl_mcp.session import facade as facade_mod
-from fl_mcp.session.detect import BRIDGE_HEARTBEAT_FILE
 from fl_mcp.store import Store
+
+pytestmark = pytest.mark.usefixtures("reviewed_install")
 
 # The engine's internals, as the models in those runs quoted them back.
 INTERNAL_WORDS = re.compile(
@@ -50,7 +55,6 @@ INTERNAL_WORDS = re.compile(
     re.IGNORECASE,
 )
 TEMPLATE_CHANNELS = ["808 Kick", "808 Clap", "808 HiHat", "808 Snare", "FLEX Bass"]
-LIVE_PROFILE = SimpleNamespace(capabilities=SimpleNamespace(channel_targeting_live=True))
 ACK = {
     "ping": SpoolResponse(id=0, ok=True, op="ping"),
     "add_notes": SpoolResponse(id=0, ok=True, op="add_notes", notes_written=999),  # an echo, never trusted
@@ -81,6 +85,7 @@ def trial_fl() -> FakeControl:
         handlers={
             "mixer.setCurrentTempo": lambda args: state.update(tempo=round(args[0] * 1000)),
             "mixer.getCurrentTempo": lambda args: state["tempo"],
+            "channels.getChannelName": lambda args: TEMPLATE_CHANNELS[args[0]],
             "channels.selectedChannel": lambda args: state["selected"],
             "select_channels": lambda args: state.update(selected=args[0][0]),
             "state.snapshot": snapshot,
@@ -121,17 +126,14 @@ class TrialClock:
 @pytest.fixture
 def box(tmp_path, monkeypatch):
     """A trial session in session mode on a fresh template, with a live Bridge."""
-    monkeypatch.setattr(detect_mod, "spool_roots", lambda: [tmp_path])
-    monkeypatch.setattr(facade_mod, "profile_gate", lambda: (True, "FL Trial v26.1.6 [build 5639]"))
-    (tmp_path / BRIDGE_HEARTBEAT_FILE).write_text(
-        f"tick=1\napplied=0\npid=1\nunix_time={int(time.time())}\nproto=2\nabi=ok\npat=-1\nchan=-1\n",
-        encoding="utf-8",
-    )
+    # The fake Bridge cannot refresh its heartbeat while the real kernel boots.
+    stamp = live_untargeted_bridge(monkeypatch, tmp_path)
     project = tmp_path / "FLMCP Agent.flp"
     shutil.copyfile(FIVE_CHANNEL_PROJECT, project)
     control = trial_fl()
     clock = TrialClock()
     session, _ = make_session(
+        clock=lambda: stamp,
         monotonic=clock,
         sleep=clock.sleep,
         control=control,
@@ -139,12 +141,12 @@ def box(tmp_path, monkeypatch):
         store=Store("trial", root=tmp_path / "store"),
         project=project,
         session_spool_root=tmp_path,
-        profile=LIVE_PROFILE,
         fl_license=FLLicense.TRIAL,
     )
     kernel = KernelHost(session, Workspace.create(tmp_path / "kernel"), PosixLauncher(), os.environ)
     ctx = SimpleNamespace(
         request_context=SimpleNamespace(
+            params=None,
             lifespan_context={"fl": sdk.connect(session), "session": session, "kernel": kernel}
         )
     )
@@ -221,6 +223,20 @@ def test_write_then_read_on_a_trial_fl_is_definitive_and_plain(box):
     assert ("ctl.save", []) not in box.control.calls, "a trial FL is never asked to save"
     for payload in box.payloads:
         assert not INTERNAL_WORDS.search(payload), payload
+
+
+def test_trial_rejects_a_stale_roll_and_can_reselect_it_in_the_next_cell(box, monkeypatch):
+    run(box, 'kick = fl.pattern().track("808 Kick")')
+    monkeypatch.setattr(__name__ + ".TEMPLATE_CHANNELS", ["New kick", *TEMPLATE_CHANNELS[1:]])
+    refused = call(box, server.run, code="kick.write([Note(36, 0, 1)])")
+    assert refused.outcome == "error" and not refused.actions
+    assert "New kick" in refused.traceback and "fl.channels" in refused.traceback
+    sent = box.ctx.request_context.lifespan_context["session"].transport.sent
+    assert not any(op == "add_notes" for op, _ in sent)
+    fixed = run(box, 'fl.pattern().track("New kick").write([Note(36, 0, 1)])')
+    assert len(fixed.actions) == 1 and "New kick" in fixed.actions[0]
+    assert [op for op, _ in sent].count("add_notes") == 1
+    assert not any(op == "ctl.save" for op, _ in box.control.calls)
 
 
 def test_meters_prove_what_sounds_in_plain_words(box):

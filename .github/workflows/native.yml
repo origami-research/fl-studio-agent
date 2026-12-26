@@ -43,7 +43,7 @@ jobs:
       - name: Configure MSVC build
         run: cmake -S native -B native/build-windows -G "Visual Studio 17 2022" -A x64
       - name: Build Bridge and mock-host tests
-        run: cmake --build native/build-windows --config Release --target bridge bridge_core_test bridge_abi_test bridge_events_test bridge_gui_test
+        run: cmake --build native/build-windows --config Release --target bridge bridge_core_test bridge_files_test bridge_abi_test bridge_events_test bridge_gui_test
       - name: Run mock-host tests and Windows ABI check
         run: ctest --test-dir native/build-windows -C Release --output-on-failure
       - name: Upload Bridge DLL

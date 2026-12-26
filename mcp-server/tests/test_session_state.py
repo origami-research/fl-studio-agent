@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from itertools import product
 from pathlib import Path
 
 import pytest
-from session_fakes import HELLO, FakeControl, make_session, snapshot_answer
+from session_fakes import BRIDGE_EPOCH, HELLO, FakeControl, bridge_identity, make_session, snapshot_answer
 
-from fl_mcp import errors, flp
+from fl_mcp import errors, flp, profile
+from fl_mcp.contract import FLLicense
 from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION
 from fl_mcp.core.carriers.broker_client import BrokerControl
-from fl_mcp.schemas import BridgeInstall
+from fl_mcp.schemas import BridgeInstall, PlaneStatus
 from fl_mcp.session import state as state_mod
+from fl_mcp.session.detect import BRIDGE_PROTO
+
+pytestmark = pytest.mark.usefixtures("reviewed_install")
 
 
 @pytest.fixture(autouse=True)
@@ -158,19 +163,64 @@ def test_doctor_not_ready_names_a_fix_per_plane(tmp_path, monkeypatch):
     assert "make_agent_project" in report.project_file.fix
 
 
-def test_doctor_names_an_unknown_fl_build_and_capture_command(tmp_path, monkeypatch):
+def test_doctor_names_an_unknown_fl_build_and_update_path(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    monkeypatch.setattr(
-        state_mod,
-        "profile_gate",
-        lambda: (False, "unsupported FL 99.0.0 build 1 (arm64)"),
-    )
-    report = make_session()[0].doctor()
+    session, _ = make_session()
+    monkeypatch.setattr(profile, "detect_fl_version", lambda: profile.FLBuild("99.0.0", 1, "arm64"))
+    report = session.doctor()
     assert report.status == "not_ready"
+    assert report.fl_build_supported is False and report.fl_build == 1
     assert report.note_plane.detail.startswith("unsupported FL 99.0.0")
     assert "Update FL Studio Agent" in report.note_plane.fix
     assert "MIDI" in report.note_plane.fix
     assert "fl_re.discover" not in report.note_plane.fix
+
+
+def test_doctor_rejects_a_different_supported_build(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    session, _ = make_session()
+    assert session.profile.meta.fl_build == 5384
+    monkeypatch.setattr(profile, "detect_fl_version", lambda: profile.FLBuild("26.2.2", 5735, "arm64"))
+    report = session.doctor()
+    assert report.status == "not_ready"
+    assert report.fl_build_supported is False and report.fl_build == 5735
+    assert report.note_plane.detail.startswith("unsupported FL build for this session")
+    assert not report.note_plane.connected
+
+
+def test_doctor_readiness_for_every_probe_outcome(monkeypatch, tmp_path):
+    """Exhaust the finite decision table against doctor(), including both PID probe failures."""
+    session, _ = make_session()
+
+    def probe(value):
+        if value == "error":
+            raise ValueError("probe failed")
+        return value
+
+    monkeypatch.setattr(state_mod, "_sound_search", lambda: "ready")
+    monkeypatch.setattr(state_mod, "_stem_split", lambda: "ready")
+    monkeypatch.setattr(state_mod, "bridge_pid", lambda _: probe("error" if pid == "unreadable" else 123))
+    monkeypatch.setattr(state_mod, "pid_alive", lambda _: probe(pid))
+    monkeypatch.setattr(state_mod, "_control_plane_status", lambda *_: PlaneStatus(connected=probe(control)))
+    monkeypatch.setattr(state_mod, "_note_plane_status", lambda **_: PlaneStatus(connected=probe(notes), fl_pid=123))
+    monkeypatch.setattr(session.link, "project_session", lambda *_: "a" * 64)
+    monkeypatch.setattr(state_mod, "_project_file_status", lambda _: PlaneStatus(connected=probe(project)))
+    monkeypatch.setattr(session, "_current_build", lambda: profile.BuildCheck(supported, detail))
+    monkeypatch.setattr(state_mod, "installed_bridge_build", lambda: record)
+    outcomes = (True, False, "error")
+    builds = ((True, "known"), (False, "unsupported build"), (False, "unknown identity"))
+    cases = product(
+        outcomes, outcomes, outcomes, (*outcomes, None, "unreadable"), builds, (None, "known", "other")
+    )
+    for case in cases:
+        control, notes, project, pid, (supported, detail), record = case
+        session.session_spool_root = None if pid is None else tmp_path
+        report = session.doctor()
+        bridge_ok = notes is True and supported and record != "other"
+        ready = control is True and project is True and pid in (True, None) and bridge_ok
+        assert report.fl_build_supported is supported, case
+        assert report.note_plane.connected is bridge_ok, case
+        assert report.status == ("ok" if ready else "not_ready"), case
 
 
 def test_doctor_reports_probe_failures_instead_of_raising(tmp_path):
@@ -201,18 +251,26 @@ def test_doctor_reports_probe_failures_instead_of_raising(tmp_path):
     assert "does not exist" in report.project_file.detail
 
 
-def test_doctor_all_connected(tmp_path, monkeypatch):
+@pytest.mark.parametrize("manual_script", [False, True])
+def test_doctor_all_connected(tmp_path, monkeypatch, manual_script):
     settings = tmp_path / "Documents" / "Image-Line" / "FL Studio" / "Settings"
     scripts = settings / "Piano roll scripts"
     scripts.mkdir(parents=True)
-    (scripts / "MCP Write Notes.pyscript").write_text("# installed", encoding="utf-8")
+    if manual_script:
+        (scripts / "MCP Write Notes.pyscript").write_text("# installed", encoding="utf-8")
     project = tmp_path / "agent.flp"
     project.write_bytes(b"FLhd")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(state_mod, "fl_process_running", lambda: False)
 
     session, _ = make_session(control=FakeControl(hello=HELLO, dropped=3), project=project)
-    report = session.doctor()
+    monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
+    assert session.doctor().status == "not_ready"  # MIDI alone is insufficient, even with a saved project.
+    (tmp_path / "bridge_heartbeat.txt").write_text(
+        bridge_identity() + f"unix_time=100\nproto={BRIDGE_PROTO}\nabi=ok\nrender_rate=1\n"
+    )
+    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == 413)
+    report = state_mod.doctor(session, clock=lambda: 101.0)
 
     assert report.status == "ok"
     assert report.control_plane.connected is True
@@ -227,20 +285,77 @@ def _install_note_script(tmp_path: Path) -> None:
     (scripts / "MCP Write Notes.pyscript").write_text("# installed", encoding="utf-8")
 
 
-def test_note_plane_is_connected_with_a_fresh_bridge_heartbeat(tmp_path, monkeypatch):
-    """A live bridge's fresh tick proves its note lane can answer."""
+@pytest.mark.parametrize("owner", ["live", "dead", "missing"])
+@pytest.mark.parametrize(
+    "abi,rate,proto",
+    [
+        ("ok", 1, BRIDGE_PROTO),
+        ("ok", 0, BRIDGE_PROTO),
+        ("ok", 1, BRIDGE_PROTO + 1),
+        ("mismatch", 1, BRIDGE_PROTO),
+        ("unknown", 1, BRIDGE_PROTO),
+        ("probing", 0, BRIDGE_PROTO),
+        ("probing", 0, BRIDGE_PROTO + 1),
+    ],
+)
+def test_fresh_bridge_heartbeat_checks_owner_abi_and_audio(tmp_path, monkeypatch, owner, abi, rate, proto):
+    """A recent timestamp cannot override direct evidence that the Bridge cannot answer."""
     _install_note_script(tmp_path)
     heartbeat = tmp_path / "bridge_heartbeat.txt"
-    heartbeat.write_text("unix_time=100\nproto=2\nabi=ok\nrender_rate=1\n", encoding="utf-8")
-    (tmp_path / "bridge_udp.json").write_text('{"pid": 123}', encoding="utf-8")
+    heartbeat.write_text(
+        bridge_identity(123) + f"unix_time=100\nproto={proto}\nabi={abi}\nrender_rate={rate}\n", encoding="utf-8",
+    )
+    if owner != "missing":
+        (tmp_path / "bridge_udp.json").write_text('{"pid": 123}', encoding="utf-8")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
-    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == 123)
+    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == 123 and owner != "dead")
+    monkeypatch.setattr(state_mod, "fl_process_running", lambda: True)
 
+    monkeypatch.setattr(state_mod, "installed_bridge_build", lambda: None)
     session, _ = make_session()
     status = state_mod.doctor(session, clock=lambda: 105.0).note_plane
+    assert status.connected is (owner != "dead" and abi == "ok" and rate > 0 and proto == BRIDGE_PROTO)
+    if not status.connected:
+        assert status.fix
+    if owner != "dead" and (abi in {"mismatch", "unknown"} or proto != BRIDGE_PROTO):
+        assert "ABI" in status.detail
+    if owner != "dead" and abi == "probing" and proto == BRIDGE_PROTO:
+        assert "starting" in status.detail
+    if owner != "dead" and abi == "ok" and rate == 0:
+        assert "audio" in status.detail
 
-    assert status.connected is True
+
+def test_doctor_uses_the_freshest_spool_for_bridge_health(tmp_path, monkeypatch):
+    _install_note_script(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "bridge_heartbeat.txt").write_text(bridge_identity(123) + "unix_time=105\nproto=2\nabi=ok\nrender_rate=1\n")
+    (tmp_path / "bridge_heartbeat.txt").write_text("unix_time=100\nproto=2\nabi=mismatch\npid=123\n")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == 123)
+    for roots in ([tmp_path, other], [other, tmp_path]):
+        monkeypatch.setattr(state_mod, "spool_roots", lambda roots=roots: roots)
+        status = state_mod._note_plane_status(bridge_installed=True, clock=lambda: 106.0)
+        assert status.connected and status.detail == f"spool at {other}"
+
+
+@pytest.mark.parametrize("abi,proto", [("mismatch", BRIDGE_PROTO), ("ok", BRIDGE_PROTO + 1)])
+def test_stale_incompatible_heartbeat_is_not_a_stalled_gui(tmp_path, monkeypatch, abi, proto):
+    """A failed constructor handshake can publish only the first heartbeat."""
+    _install_note_script(tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
+    monkeypatch.setattr(state_mod, "fl_process_running", lambda: True)
+    (tmp_path / "bridge_heartbeat.txt").write_text(f"pid=123\nunix_time=100\nproto={proto}\nabi={abi}\n")
+    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == 123)
+    status = state_mod._note_plane_status(bridge_installed=True, clock=lambda: 111.0)
+    assert not status.connected
+    assert status.fault == "bridge_abi"
+    assert "handshake failed" in status.detail
+    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: False)
+    status = state_mod._note_plane_status(bridge_installed=True, clock=lambda: 111.0)
+    assert status.detail == state_mod.NO_BRIDGE_DETAIL
 
 
 def test_note_plane_reports_a_live_bridge_with_a_stale_heartbeat(tmp_path, monkeypatch):
@@ -259,6 +374,7 @@ def test_note_plane_reports_a_live_bridge_with_a_stale_heartbeat(tmp_path, monke
 
     assert status.connected is False
     assert report.status == "not_ready"
+    assert status.fault == "bridge_stalled"
     assert status.detail == "The FL MCP Bridge is loaded but has not ticked for 11 s: FL's GUI thread is not pumping."
     assert status.fix == (
         "The FL MCP Bridge is loaded but has not ticked for 11 s: FL's GUI thread is not pumping. "
@@ -266,7 +382,7 @@ def test_note_plane_reports_a_live_bridge_with_a_stale_heartbeat(tmp_path, monke
     )
 
 
-def test_fl_open_without_a_live_bridge_says_to_open_the_agent_project(tmp_path, monkeypatch):
+def test_fl_open_without_a_live_bridge_explains_attachment_in_this_song(tmp_path, monkeypatch):
     """A new user opened FL as the README said; FL showed its default song, which has no
     Bridge, and the doctor still reported "ok" (2026-10-26 box run). Writes and render
     need the Bridge, so FL running with none live is not ready, with the fix."""
@@ -283,10 +399,12 @@ def test_fl_open_without_a_live_bridge_says_to_open_the_agent_project(tmp_path, 
     assert report.status == "not_ready"
     assert report.note_plane.connected is False
     assert report.note_plane.detail == state_mod.NO_BRIDGE_DETAIL
-    assert "Open FLMCP Agent.flp" in report.note_plane.fix
+    assert report.note_plane.fault == "bridge_unloaded"
+    assert "last free Master effect slot" in report.note_plane.fix
+    assert "Agent.flp" not in report.note_plane.fix
 
-    monkeypatch.setattr(state_mod, "fl_process_running", lambda: False)  # FL closed: the control plane says so
-    assert state_mod.doctor(session, clock=lambda: 111.0).note_plane.connected is True
+    monkeypatch.setattr(state_mod, "fl_process_running", lambda: False)  # FL closed: installed is not live
+    assert state_mod.doctor(session, clock=lambda: 111.0).note_plane.connected is False
 
 
 def test_a_missing_bridge_is_not_ready_with_the_install_command(tmp_path, monkeypatch):
@@ -295,7 +413,9 @@ def test_a_missing_bridge_is_not_ready_with_the_install_command(tmp_path, monkey
     _install_note_script(tmp_path)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
-    monkeypatch.setattr(state_mod, "_bridge_install", lambda: BridgeInstall(installed=False, path="FL MCP Bridge"))
+    monkeypatch.setattr(
+        state_mod, "_bridge_install", lambda: BridgeInstall(installed=False, path="FL MCP Bridge")
+    )
     session, _ = make_session()
 
     for fl_open in (True, False):
@@ -308,43 +428,164 @@ def test_a_missing_bridge_is_not_ready_with_the_install_command(tmp_path, monkey
         assert report.bridge.installed is False
 
     # A ticking Bridge proves it is installed, whatever the plugin-folder probe says.
-    (tmp_path / "bridge_heartbeat.txt").write_text("tick=1\npid=1\nunix_time=110\n", encoding="utf-8")
+    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == 1)
+    (tmp_path / "bridge_heartbeat.txt").write_text(
+        bridge_identity(1) + f"tick=1\nunix_time=110\nproto={BRIDGE_PROTO}\nabi=ok\nrender_rate=1\n", encoding="utf-8"
+    )
     assert state_mod.doctor(session, clock=lambda: 111.0).note_plane.connected is True
+
+
+@pytest.mark.parametrize("state", [
+    "ok", "new-song", "stale-controller", "trial", "configured-trial", "unsupported", "ambiguous",
+    "missing-instances", "two-bridges", "different-pid", "stale-heartbeat", "dead",
+])
+def test_project_session_requires_one_live_matching_load(tmp_path, monkeypatch, state):
+    """File selection can follow doctor; stale evidence must never restore it."""
+    _install_note_script(tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
+    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: state != "dead")
+    pid = 414 if state == "different-pid" else 413
+    instances = {"missing-instances": "", "two-bridges": "instances=2"}.get(state, "instances=1")
+    (tmp_path / "bridge_heartbeat.txt").write_text(
+        f"pid={pid}\n{instances}\nproject_epoch={BRIDGE_EPOCH}\n"
+        f"unix_time=100\nproto={BRIDGE_PROTO}\nabi=ok\nrender_rate=1\n",
+        encoding="utf-8",
+    )
+    control = FakeControl(hello=HELLO)
+    session, _ = make_session(
+        control=control, fl_license=FLLicense.TRIAL if state == "configured-trial" else FLLicense.LICENSED,
+    )
+
+    def report():
+        return state_mod.doctor(session, clock=lambda: 500 if state == "stale-heartbeat" else 101)
+
+    first = report()
+    assert not first.project_file.connected
+    if state == "ok":
+        assert first.project_session is not None
+        assert report().project_session == first.project_session
+        return
+    if state == "new-song":
+        assert first.project_session is not None
+        control.hello = HELLO.model_copy(update={"controller_id": "1" * 31 + "2"})
+        fresh, _ = make_session(control=control)
+        other = state_mod.doctor(fresh, clock=lambda: 101).project_session
+        assert other is not None and other != first.project_session
+    elif state == "trial":
+        control.hello = HELLO.model_copy(update={"fl_ver": "Trial v26.1.5 [build 5384]"})
+    elif state == "ambiguous":
+        monkeypatch.setattr(control, "target_pid", lambda: None)
+    elif state == "unsupported":
+        monkeypatch.setattr(session, "_current_build", lambda: profile.BuildCheck(False, "unsupported"))
+    elif state == "stale-controller":
+        control.hello = HELLO.model_copy(update={"script_ver": "0.2.12"})
+    assert report().project_session is None
+
+
+@pytest.mark.parametrize("epoch_line", [
+    "", "project_epoch=", "project_epoch=bad", "project_epoch=" + "F" * 32,
+    "project_epoch=" + BRIDGE_EPOCH + "\nproject_epoch=" + "b" * 32,
+])
+def test_missing_or_malformed_project_epoch_never_proves_ready(tmp_path, monkeypatch, epoch_line):
+    monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
+    monkeypatch.setattr(state_mod, "fl_process_running", lambda: True)
+    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == HELLO.fl_pid)
+    monkeypatch.setattr(state_mod, "installed_bridge_build", lambda: None)
+    (tmp_path / "bridge_heartbeat.txt").write_text(
+        f"pid=413\ninstances=1\n{epoch_line}\nunix_time=100\nproto=2\nabi=ok\nrender_rate=1\n"
+    )
+    project = tmp_path / "song.flp"
+    project.write_bytes(b"FLhd")
+    session, _ = make_session(control=FakeControl(hello=HELLO), project=project, clock=lambda: 101)
+    report = session.doctor()
+    assert report.status == "not_ready" and report.project_session is None
+    assert report.note_plane.fix and not report.note_plane.connected
+    assert session.transport.project_epoch is None
+
+
+def test_same_controller_new_bridge_epoch_requires_a_new_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
+    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == HELLO.fl_pid)
+    monkeypatch.setattr(state_mod, "installed_bridge_build", lambda: None)
+    heartbeat = tmp_path / "bridge_heartbeat.txt"
+    running = "unix_time=100\nproto=2\nabi=ok\nrender_rate=1\n"
+
+    def new_session():
+        return make_session(control=FakeControl(hello=HELLO), clock=lambda: 101)[0]
+
+    heartbeat.write_text(bridge_identity() + running)
+    held = new_session()
+    original = held.doctor().project_session
+    assert original is not None and new_session().doctor().project_session == original
+    heartbeat.write_text(bridge_identity(epoch="b" * 32) + running)
+    stale = held.doctor()
+    assert stale.status == "not_ready" and stale.project_session is None and not stale.note_plane.connected
+    assert held.transport.project_epoch == BRIDGE_EPOCH
+    replacement = new_session().doctor().project_session
+    assert replacement is not None and replacement != original
 
 
 def test_a_ticking_bridge_outside_a_session_is_connected(tmp_path, monkeypatch):
     """A user's own FL writes only the heartbeat (no bridge_udp.json); its fresh tick
     is what proves the agent project is open (box run, 2026-10-26)."""
     _install_note_script(tmp_path)
-    (tmp_path / "bridge_heartbeat.txt").write_text("tick=474\npid=1456\nunix_time=100\n", encoding="utf-8")
+    (tmp_path / "bridge_heartbeat.txt").write_text(
+        bridge_identity(1456) + f"tick=474\nunix_time=100\nproto={BRIDGE_PROTO}\nabi=ok\nrender_rate=1\n", encoding="utf-8"
+    )
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
+    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == 1456)
     monkeypatch.setattr(state_mod, "fl_process_running", lambda: True)
 
     session, _ = make_session()
     assert state_mod.doctor(session, clock=lambda: 102.0).note_plane.connected is True
+    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: False)
     assert state_mod.doctor(session, clock=lambda: 200.0).note_plane.detail == state_mod.NO_BRIDGE_DETAIL
 
 
-def test_note_plane_without_a_heartbeat_keeps_existing_script_behavior(tmp_path, monkeypatch):
+@pytest.mark.parametrize("heartbeat", [None, "", "tick=1", "render_rate=1"])
+def test_pid_and_install_do_not_make_incomplete_heartbeats_live(tmp_path, monkeypatch, heartbeat):
     _install_note_script(tmp_path)
     (tmp_path / "bridge_udp.json").write_text('{"pid": 123}', encoding="utf-8")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
     monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == 123)
 
+    if heartbeat is not None:
+        (tmp_path / "bridge_heartbeat.txt").write_text("unix_time=110\n" + heartbeat)
     session, _ = make_session()
-    assert state_mod.doctor(session, clock=lambda: 111.0).note_plane.connected is True
+    assert state_mod.doctor(session, clock=lambda: 111.0).note_plane.connected is False
+
+
+@pytest.mark.parametrize("rate", ["", "render_rate=bad"])
+def test_missing_render_rate_does_not_diagnose_a_stopped_device(tmp_path, monkeypatch, rate):
+    _install_note_script(tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
+    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == 123)
+    (tmp_path / "bridge_heartbeat.txt").write_text(
+        f"pid=123\nunix_time=100\nproto={BRIDGE_PROTO}\nabi=ok\n{rate}"
+    )
+    status = state_mod._note_plane_status(bridge_installed=True, clock=lambda: 105.0)
+    assert not status.connected
+    assert "did not report" in status.detail
+    assert "Bridge" in status.fix
 
 
 def test_doctor_reports_a_stale_controller(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     stale_hello = HELLO.model_copy(update={"script_ver": "0.0.0"})
-    session, _ = make_session(control=FakeControl(hello=stale_hello))
+    project = tmp_path / "song.flp"
+    project.write_bytes(b"FLhd")
+    monkeypatch.setattr(state_mod, "_note_plane_status", lambda **_: PlaneStatus(connected=True))
+    session, _ = make_session(control=FakeControl(hello=stale_hello), project=project)
 
     report = session.doctor()
 
-    assert report.control_plane.connected is True
+    assert report.note_plane.connected and report.project_file.connected
+    assert report.status == "not_ready"
+    assert report.control_plane.connected is False
     assert CONTROLLER_PROTOCOL_VERSION in report.control_plane.detail
     assert report.control_plane.fix == (
         "installed controller is stale vs this server - run fl-mcp-install and restart FL"

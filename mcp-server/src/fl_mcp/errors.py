@@ -4,8 +4,8 @@ Every tool-facing failure is structured and names the fix, so the model can
 act on it instead of retrying blindly:
 
     { "error": "note_plane_unavailable",
-      "message": "FL Studio did not take the note edit within 10s.",
-      "fix": "FL may be busy. Retry the write...",
+      "message": "FL Studio did not confirm the edit within 10s.",
+      "fix": "Check what changed before repeating an edit.",
       "retryable": true }
 
 An error raised in a run cell reaches the model as the traceback's last lines,
@@ -21,6 +21,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from typing import Literal
+
+from fl_mcp.fl_scripts.flmcp_codec import is_unsafe_guard
 
 log = logging.getLogger(__name__)
 
@@ -104,9 +106,8 @@ class ConcurrentWrite(ToolError):
 def note_plane_unavailable(command_id: int, timeout: float) -> ToolError:
     return ToolError(
         "note_plane_unavailable",
-        f"FL Studio did not take note edit {command_id} within {timeout:g}s.",
-        "FL may be busy (a dialog or a long operation). Retry the write, preferably with "
-        "mode='replace' so an edit that lands late cannot duplicate notes.",
+        f"FL Studio did not confirm command {command_id} within {timeout:g}s. It may still take effect.",
+        "Wait for FL to respond. Check what changed before repeating an edit.",
         retryable=True,
     )
 
@@ -116,8 +117,17 @@ def control_plane_unavailable(op: str, timeout: float) -> ToolError:
     return ToolError(
         "control_plane_unavailable",
         "FL Studio did not answer in time.",
-        "FL may be busy, still starting, or held by an open dialog: close any dialog in FL, then retry.",
+        "Wait for FL to finish starting or close any dialog in FL. Retry reads. Check what changed before repeating an edit.",
         retryable=True,
+    )
+
+
+def control_outcome_unknown() -> ToolError:
+    """Delivery began but no trustworthy reply arrived. Never repeat a change blindly."""
+    return ToolError(
+        "control_plane_unavailable",
+        "FL Studio did not confirm the result. A change may still take effect.",
+        "Wait for FL Studio to respond. Retry reads. Check the song before repeating any edit.",
     )
 
 
@@ -175,14 +185,15 @@ def concurrent_write_wait_expired(action: str, remaining_action: str, retry_seco
     )
 
 
+def candidate_preview(candidates: list[str]) -> str:
+    return ", ".join(candidates[:8]) + ("…" if len(candidates) > 8 else "") or "(none)"
+
+
 def unknown_target(kind: str, name: str | int, candidates: list[str]) -> ToolError:
-    listed = ", ".join(candidates[:8]) + ("…" if len(candidates) > 8 else "")
     return ToolError(
         "unknown_target",
-        f"No {kind} {name!r}.",
-        f"Available: {listed or '(none)'}. "
-        f"{kind.capitalize()}s are fixed by the template - pick one or ask the "
-        "user to add it.",
+        f"No unique match for {kind} {name!r}.",
+        f"Use an exact name or number from the current {kind}s. Available: {candidate_preview(candidates)}.",
         candidates=candidates,
     )
 
@@ -191,7 +202,7 @@ def fl_api_error(op: str, detail: str) -> ToolError:
     return ToolError(
         "fl_api_error",
         f"'{op}' failed inside FL Studio: {detail}",
-        "This is FL Studio's own error message. Check the arguments (track name or index) and retry.",
+        "Check the target and arguments. If editing, inspect what changed before trying again.",
     )
 
 
@@ -264,13 +275,8 @@ def kernel_unavailable(detail: str) -> ToolError:
     )
 
 
-_UNSAFE_MARKER = "operation unsafe at current time"
-
-
 def is_operation_unsafe(detail: str) -> bool:
-    """Whether an FL error string is the mid-cycle scripting-thread-safety guard
-    (docs/14), rather than a real API failure - worth a plain retry, not a bug report."""
-    return _UNSAFE_MARKER in detail.lower()
+    return is_unsafe_guard(detail.lower().removeprefix("runtimeerror: "))
 
 
 def operation_unsafe(op: str) -> ToolError:

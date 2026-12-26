@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -38,13 +40,23 @@ def test_unsupported_platform_names_the_platform_and_remedy():
         platform_for("linux").fl_install()
 
 
+def test_kernel_child_does_not_import_host_only_dependencies():
+    # A fresh interpreter matters: the parent has already imported the launcher.
+    subprocess.run(
+        [sys.executable, "-I", "-B", "-c",
+         "import sys, fl_mcp.kernel.child; "
+         "assert not {'fl_mcp.kernel.windows', 'fl_mcp.catalog'}.intersection(sys.modules)"],
+        check=True,
+    )
+
+
 def test_kernel_launcher_confines_model_code_on_every_supported_platform(monkeypatch):
     """Windows is AppContainer and macOS is Seatbelt (docs/38); Linux runs no model code."""
     monkeypatch.delenv(ENV_KERNEL_UNCONFINED, raising=False)
     assert isinstance(MacPlatform().kernel_launcher(), SeatbeltLauncher)
     assert MacPlatform().kernel_launcher().confined is True
     monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
-    monkeypatch.setattr("fl_mcp.platform.runtime.CtypesWin32", lambda icacls: ("win32-api", icacls.name))
+    monkeypatch.setattr("fl_mcp.kernel.windows.CtypesWin32", lambda icacls: ("win32-api", icacls.name))
     launcher = WindowsPlatform().kernel_launcher()
     assert isinstance(launcher, AppContainerLauncher)
     assert launcher.confined is True

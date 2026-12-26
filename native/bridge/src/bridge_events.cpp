@@ -1,9 +1,8 @@
 #include "bridge_events.h"
 
-#include <sys/stat.h>
-
 #include <cstdio>
 
+#include "bridge_files.h"
 #include "minijson.h"
 
 namespace bridge_events {
@@ -113,9 +112,9 @@ std::string FormatEventLine(const BridgeEvent &event) {
 namespace {
 
 long FileSize(const std::string &path) {
-  struct stat st;
-  if (stat(path.c_str(), &st) != 0) return -1;
-  return static_cast<long>(st.st_size);
+  std::error_code ec;
+  const auto bytes = std::filesystem::file_size(bridge_files::Native(path), ec);
+  return ec ? -1 : static_cast<long>(bytes);
 }
 
 }  // namespace
@@ -126,7 +125,7 @@ EventLog::EventLog(std::vector<std::string> paths, long cap_bytes) : paths_(std:
   // closing empties the file; smaller files are left untouched (appended to).
   for (const std::string &path : paths_) {
     if (FileSize(path) > cap_bytes) {
-      FILE *f = fopen(path.c_str(), "wb");
+      FILE *f = bridge_files::Open(path, "wb");
       if (f != nullptr) fclose(f);
     }
   }
@@ -137,7 +136,7 @@ void EventLog::AppendBatch(const std::vector<BridgeEvent> &events) {
   std::string batch;
   for (const BridgeEvent &e : events) batch += FormatEventLine(e);
   for (const std::string &path : paths_) {
-    FILE *f = fopen(path.c_str(), "ab");
+    FILE *f = bridge_files::Open(path, "ab");
     if (f == nullptr) continue;
     fwrite(batch.data(), 1, batch.size(), f);
     fclose(f);

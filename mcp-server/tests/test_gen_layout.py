@@ -13,8 +13,9 @@ from pathlib import Path
 import pytest
 from fl_re import gen_layout
 from fl_re.gen_layout import GenError, generate
+from fl_re.native_delta import compare
 
-from fl_mcp.profile import packaged_profiles
+from fl_mcp.profile import BUILTIN_FALLBACK, packaged_profiles, parse_profile
 
 PACKAGED_NAME = "fl-26.1.5-5384-arm64.json"
 GENERATED_HEADER = Path(__file__).resolve().parents[2] / "native" / "generated" / "fl_profile_generated.h"
@@ -167,7 +168,104 @@ def test_wall_refuses_shifted_vol(tmp_path, doc):
         if field["name"] == "Vol":
             field["offset"] = 16
     assert not _compiles(
-        tmp_path, generate(shifted), ASSERTING_TU, f"-I{SDK_HEADER.parent}",
+        tmp_path,
+        generate(shifted),
+        ASSERTING_TU,
+        f"-I{SDK_HEADER.parent}",
         '-DFL_MCP_PLUGIN_API_HEADER="fp_' + 'plugclass.h"',
-        "-Wno-ignored-attributes", "-Wno-macro-redefined", "-Wno-deprecated-declarations",
+        "-Wno-ignored-attributes",
+        "-Wno-macro-redefined",
+        "-Wno-deprecated-declarations",
     )
+
+
+def test_native_actions_distinguish_observation_from_reuse(doc):
+    profiles = packaged_profiles()
+    base = parse_profile(doc)
+    current = parse_profile(profiles["fl-26.2.2-5735-arm64.json"])
+    windows = parse_profile(profiles["fl-26.1.6-5639-x86_64.json"])
+    assert base.structs == current.structs == windows.structs
+    result = compare(base, current)
+    assert result["action"] == "review"
+    assert result["changed"] == sorted(
+        ["capabilities", "dispatcher.handled_max_id", "dispatcher.inert_in_range", "getters", "push_events"]
+    )
+    assert result["reasons"] == sorted([*result["changed"], "candidate.live-probe"])
+    assert compare(current, current)["action"] == "review"
+    assert compare(base, windows)["action"] == compare(windows, base)["action"] == "unverified"
+    assert compare(windows, windows)["action"] == "unverified"
+    assert compare(BUILTIN_FALLBACK, base)["action"] == "unverified"
+
+
+def test_native_delta_excludes_addresses_timing_order_and_build_identity(doc):
+    before = parse_profile(doc)
+    doc["meta"].update(fl_build=12000, engine_dylib_sha256="a" * 64)
+    doc["dispatcher"].update(host_dispatcher_addr="0x2000", jump_table_addr="0x2100")
+    doc["dispatcher"]["inert_in_range"].reverse()
+    doc["dispatcher"]["unsafe"].reverse()
+    doc["getters"][0]["median_ns"] += 10
+    doc["getters"].reverse()
+    assert compare(before, parse_profile(doc)) == {"action": "validate", "reasons": [], "changed": []}
+
+
+def test_native_delta_accounts_for_new_and_removed_hazards(doc):
+    base = parse_profile(doc)
+    doc["dispatcher"]["unsafe"].append({"id": 105, "hazard": "hangs_host", "evidence": "record"})
+    observed = parse_profile(doc)
+    assert compare(base, observed)["action"] == "rebuild"
+    assert compare(observed, base)["action"] == "unverified"
+
+
+@pytest.mark.parametrize(
+    ("change", "key"),
+    [
+        (lambda d: d["structs"]["TNoteParams"]["fields"][3].update(type="LongInt"), "structs.TNoteParams"),
+        (lambda d: d["structs"]["TNotesParams"].update(size=64), "structs.TNotesParams"),
+        (lambda d: d["dispatcher"].update(vmt_first_method_offset=208), "dispatcher.vmt_first_method_offset"),
+        (lambda d: d["ppq"].update(default=48), "ppq.default"),
+    ],
+)
+def test_native_changes_require_rebuild(doc, change, key):
+    base = parse_profile(doc)
+    change(doc)
+    assert compare(base, parse_profile(doc)) == {"action": "rebuild", "changed": [key], "reasons": [key]}
+
+
+@pytest.mark.parametrize(
+    "break_evidence",
+    [
+        lambda d: d["dispatcher"]["unsafe"].pop(),
+        lambda d: d["dispatcher"]["unsafe"][0].update(evidence="record\n#unexpected"),
+        lambda d: d["dispatcher"].update(inert_in_range=[94]),
+        lambda d: d["structs"]["TNoteParams"].update(size=30),
+        lambda d: d["dispatcher"].update(jump_table_addr=0),
+        lambda d: d["dispatcher"].update(handled_max_id=-1),
+        lambda d: d["structs"]["TNoteParams"]["fields"].pop(),
+        lambda d: d["structs"]["TNotesParams"]["fields"][1].update(type="unknown"),
+        lambda d: d["meta"].update(engine_dylib_sha256="missing"),
+        lambda d: d["meta"].update(sources=["rtti"]),
+        lambda d: d["meta"].update(arch="x86_64"),
+    ],
+)
+def test_missing_native_evidence_blocks_generation_and_comparison(doc, break_evidence):
+    base = parse_profile(doc)
+    break_evidence(doc)
+    assert compare(base, parse_profile(doc))["action"] == "unverified"
+    with pytest.raises(GenError):
+        generate(doc)
+
+
+def test_empty_dispatcher_history_compiles_with_strict_cpp17(tmp_path):
+    import shutil
+
+    if shutil.which("clang++") is None:
+        pytest.skip("needs clang++")
+    text = generate(packaged_profiles()["fl-26.2.2-5735-arm64.json"])
+    assert _compiles(tmp_path, text, '#include "fl_profile_generated.h"\n', "-pedantic-errors")
+
+
+def test_duplicate_unsafe_id_cannot_be_hidden_by_parsing(doc):
+    ledger = doc["dispatcher"]["unsafe"]
+    ledger.append(ledger[0].copy())
+    with pytest.raises(GenError, match=r"dispatcher\.unsafe"):
+        generate(doc)

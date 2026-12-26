@@ -17,11 +17,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from fl_mcp import errors
 from fl_mcp.core.carriers.spool import spool_roots
 from fl_mcp.profile import load_profile as load_profile  # re-export: facade's one profile seam
-
-from .link import LIVE_ANSWER_SECONDS, global_index_args
+from fl_mcp.schemas import valid_project_epoch
 
 if TYPE_CHECKING:
     from fl_mcp.core.transport import Transport
@@ -80,6 +78,9 @@ class Heartbeat:
     stream_chunks_sent: int | None = None
     stream_chunks_dropped: int | None = None
     stream_sample_rate: int | None = None
+    pid: int | None = None
+    instances: int | None = None
+    project_epoch: str | None = None
 
 
 _NO_HEARTBEAT = Heartbeat(age=math.inf, at=None, proto=None, pattern=None, channel=None, abi=None, render_rate=None)
@@ -89,13 +90,21 @@ def read_heartbeat(path: Path, *, clock: Callable[[], float] = time.time) -> Hea
     """Parse one heartbeat file, failing closed on any missing/garbled field."""
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeError):
         return _NO_HEARTBEAT
     fields: dict[str, int] = {}
     abi: str | None = None
+    project_epoch = None
+    seen: set[str] = set()
     for line in text.splitlines():
         key, sep, value = line.partition("=")
         if not sep:
+            continue
+        if key in seen:
+            return _NO_HEARTBEAT
+        seen.add(key)
+        if key == "project_epoch":
+            project_epoch = value if valid_project_epoch(value) else None
             continue
         if key == "abi":
             abi = value if value in {"ok", "probing", "mismatch"} else None
@@ -113,6 +122,12 @@ def read_heartbeat(path: Path, *, clock: Callable[[], float] = time.time) -> Hea
         except OSError:
             return _NO_HEARTBEAT
 
+    # A corrupt clock must not keep a dead Bridge fresh indefinitely. Use
+    # the same freshness window in either direction to tolerate small skew.
+    now = clock()
+    if at < 0 or at > now + BRIDGE_HEARTBEAT_FRESH_SECONDS:
+        return _NO_HEARTBEAT
+
     def context(key: str) -> int | None:
         # The bridge stamps -1 for "unknown": chan= ALWAYS (no FL getter for
         # the selected channel exists - CI_ ids are mixer-track only, VERDICT
@@ -121,7 +136,7 @@ def read_heartbeat(path: Path, *, clock: Callable[[], float] = time.time) -> Hea
         return value if value is not None and value >= 0 else None
 
     return Heartbeat(
-        age=max(0.0, clock() - at),
+        age=max(0.0, now - at),
         at=float(at) if at is not None else None,
         proto=fields.get("proto"),
         pattern=context("pat"),
@@ -132,6 +147,9 @@ def read_heartbeat(path: Path, *, clock: Callable[[], float] = time.time) -> Hea
         stream_chunks_sent=fields.get("stream_chunks_sent"),
         stream_chunks_dropped=fields.get("stream_chunks_dropped"),
         stream_sample_rate=fields.get("stream_sample_rate"),
+        pid=context("pid"),
+        instances=context("instances"),
+        project_epoch=project_epoch,
     )
 
 
@@ -162,6 +180,9 @@ def heartbeat_live(heartbeat: Heartbeat) -> bool:
         heartbeat.age <= BRIDGE_HEARTBEAT_FRESH_SECONDS
         and heartbeat.proto == BRIDGE_PROTO
         and heartbeat.abi == "ok"
+        and heartbeat.instances == 1
+        and bool(heartbeat.pid)
+        and heartbeat.project_epoch is not None
     )
 
 
@@ -196,25 +217,10 @@ def _selected_channel(link: ControlLink) -> int | None:
     one ``channels.selectedChannel()`` round trip is the only channel-match
     evidence. Wire down or read refused -> None -> the file lane (correctness
     beats liveness). A controller the link refuses (``stale_controller``) is sent nothing."""
-    if link.hello() is None or link.control is None or link.stale_controller is not None:
+    reply = link.probe("channels.selectedChannel", [0, 0])
+    if reply is None or type(reply.ret) is not int or reply.ret < 0:
         return None
-    try:
-        # A probe, read on every capability check: one attempt, never the
-        # link's retries (a busy wire would multiply into every op's latency).
-        resp = link.control.send_request(
-            "channels.selectedChannel",
-            global_index_args("channels.selectedChannel", [0, 0]),
-            timeout=LIVE_ANSWER_SECONDS,
-        )
-    except errors.ToolError:
-        return None
-    if not resp.ok:
-        return None
-    try:
-        channel = int(resp.ret)
-    except (TypeError, ValueError):
-        return None
-    return channel if channel >= 0 else None
+    return reply.ret
 
 
 class BridgeBreaker:

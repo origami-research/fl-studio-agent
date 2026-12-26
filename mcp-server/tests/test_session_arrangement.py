@@ -11,6 +11,7 @@ known good, and automation is accepted only when FL plays it back as asked.
 from __future__ import annotations
 
 import itertools
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,6 +22,8 @@ from fl_mcp.actions import ActionLog
 from fl_mcp.schemas import AutomationPoint, PatternInfo, PlacedClip
 from fl_mcp.session import WriteRejected
 from fl_mcp.session import arrangement as arrangement_mod
+
+pytestmark = pytest.mark.usefixtures("reviewed_install")
 
 PPQ = 96
 CHANNELS = ["Kick", "Bass", "Lead", "Pad"]
@@ -36,6 +39,7 @@ class FakeSong:
         self.selected = 1
         self.jobs: list[dict[str, Any]] = []
         self.active: dict[int, list[int]] = {}  # start tick -> tracks FL reports playing there
+        self.new_tracks: tuple[int, ...] = ()
         self.events = 3
         self.playback_offset = 0.0
         self.playback_lag = 0  # ticks: FL plays the value it recorded this much earlier
@@ -51,6 +55,7 @@ class FakeSong:
         spec = self.jobs[-1]
         status = {"id": len(self.jobs), "phase": "failed" if self.fail else "done", "error": self.fail}
         if spec["mode"] == "record":
+            self.active.setdefault(spec["start"], []).extend(self.new_tracks)
             status["events"] = self.events
             status["gaps"] = list(self.gaps)
             return status
@@ -98,6 +103,8 @@ class FakeSong:
             "patterns.clonePattern": clone,
             "plugins.getParamCount": lambda args: len(LEAD_PARAMS) if args[0] == 2 else 0,
             "plugins.getParamName": lambda args: LEAD_PARAMS[args[0]],
+            "plugins.getParamValue": lambda args: 0.5,
+            "channels.getChannelName": lambda args: CHANNELS[args[0]],
             "mixer.trackCount": lambda args: 8,
             "mixer.isTrackPluginValid": lambda args: tuple(args) == (3, 0),
             "plugins.getPluginName": lambda args: "Fruity Filter",
@@ -192,25 +199,77 @@ def test_a_bar_after_the_patterns_first_clip_is_refused_before_anything_records(
 
 
 def test_a_clips_track_is_the_one_fl_newly_reports_playing(song):
-    fake, session, control = song
+    fake, session, _ = song
     fake.names[2], fake.lengths[2] = "Chorus", 32
     start = 8 * 4 * PPQ
     fake.active[start] = [1]  # FL already plays track 1 at bar 9
 
-    real_status = fake.status
-
-    def status(args):
-        spec = fake.jobs[-1]
-        if spec["mode"] == "record":
-            fake.active[start] = [1, 5]
-        return real_status(args)
-
-    control.handlers["ctl.job"] = status
+    fake.new_tracks = (5,)
 
     (clip,) = session.place("Chorus", [9])
 
     assert clip == PlacedClip(pattern=2, name="Chorus", bar=9, beats=8.0, track=5)
     assert session._placed == [clip], "the playlist read adds what FL added this session"
+
+
+def test_a_partial_placement_identifies_earlier_bars_and_does_not_invite_replay(song):
+    fake, session, control = song
+    fake.new_tracks = (6,)
+
+    def status(args):
+        if len(records(fake)) == 2:
+            fake.events = 0
+        return fake.status(args)
+
+    control.handlers["ctl.job"] = status
+    with pytest.raises(errors.ToolError) as refused:
+        session.place(1, [3, 5, 9])
+    assert not refused.value.retryable and "fl.playlist" in refused.value.fix
+    assert "bar 5" in refused.value.message and "9" in refused.value.message
+    assert [c.bar for c in session._placed] == [9]
+    assert len(records(fake)) == 2
+
+
+def test_lost_playback_after_recording_keeps_a_tentative_clip(song):
+    fake, session, control = song
+
+    def status(args):
+        if records(fake) and fake.jobs[-1]["mode"] == "play":
+            raise errors.control_plane_unavailable("ctl.job", 1)
+        return fake.status(args)
+
+    control.handlers["ctl.job"] = status
+    control.handlers["ctl.cancel"] = lambda args: None
+    with pytest.raises(WriteRejected) as refused:
+        session.place(1, [9])
+    assert not refused.value.retryable
+    assert [(c.bar, c.track) for c in session._placed] == [(9, None)]
+    with pytest.raises(errors.ToolError, match="first clip"):
+        session.place(1, [9])
+    assert len(records(fake)) == 1
+
+
+@pytest.mark.parametrize(("stage", "value"), [
+    ("before", None), ("before", "1"), ("after", [True]), ("after", [0]),
+    ("record", False), ("record", -1), ("record", "1"),
+])
+def test_placement_needs_valid_playback_and_event_evidence(song, stage, value):
+    fake, session, control = song
+    fake.new_tracks = (3,)
+
+    def status(args):
+        actual = fake.status(args)
+        phase = "record" if fake.jobs[-1]["mode"] == "record" else "after" if records(fake) else "before"
+        if stage == phase:
+            actual["events" if phase == "record" else "tracks"] = value
+        return actual
+
+    control.handlers["ctl.job"] = status
+    with pytest.raises(WriteRejected) as refused:
+        session.place(1, [5])
+    assert not refused.value.retryable
+    assert len(records(fake)) == int(stage != "before")
+    assert all(clip.track is None for clip in session._placed)
 
 
 def test_a_placement_fl_recorded_nothing_for_raises(song):
@@ -231,6 +290,18 @@ def test_a_job_fl_stops_raises_its_reason(song):
         session.place("Chorus", [5])
 
 
+@pytest.mark.parametrize("job", [None, True, 0])
+def test_recording_cannot_succeed_with_a_missing_or_invalid_receipt(song, job):
+    _, session, control = song
+    control.handlers["ctl.record"] = lambda _: {"job": job}
+    control.handlers["ctl.job"] = lambda _: {"id": job, "phase": "done", "events": 1}
+    control.handlers["ctl.cancel"] = lambda _: None
+    with pytest.raises(WriteRejected, match="job number") as refused:
+        session.place(1, [1])
+    assert not refused.value.retryable and session.first_clip_beat(1) is None
+    assert [op for op, _ in control.calls].count("ctl.cancel") == 1
+
+
 def test_a_job_whose_status_fl_stops_answering_is_cancelled(song):
     """The engine gives up on a job it can no longer follow and asks the controller to stop
     it, so FL is not left recording after the call failed (#328 review)."""
@@ -243,17 +314,19 @@ def test_a_job_whose_status_fl_stops_answering_is_cancelled(song):
     control.handlers["ctl.job"] = silent
     control.handlers["ctl.cancel"] = lambda args: None
 
-    with pytest.raises(WriteRejected, match="stopped answering during"):
+    with pytest.raises(WriteRejected, match="stopped answering during") as failure:
         session.place("Chorus", [5])
+    assert not failure.value.retryable and "partial changes" in failure.value.fix
     assert [op for op, _ in control.calls].count("ctl.cancel") == 1
 
 
 @pytest.mark.parametrize("platform", ["win32", "darwin"])
 def test_placing_refuses_while_fl_would_ask_what_to_record(monkeypatch, platform):
     # The question is modal: a recording started under it waits for a person.
-    import fl_mcp.fl.install as install  # before the platform is faked: it imports winreg on win32
+    import fl_mcp.fl.install as install
 
-    monkeypatch.setattr(arrangement_mod.sys, "platform", platform)
+    # Exercise the record-question path without changing the installation under the session.
+    monkeypatch.setattr(arrangement_mod, "sys", SimpleNamespace(platform=platform))
     monkeypatch.setattr(install, "fl_settings", lambda section: {})
     fake = FakeSong()
     fake.names[2], fake.lengths[2] = "Chorus", 32
@@ -356,6 +429,71 @@ def test_one_slow_tick_widens_the_check_only_where_it_happened(song):
         session.automate(PUMP, bar=1, pattern=session.new_pattern("Take").number, param="volume", mixer_track=3)
 
 
+def test_automation_batches_the_parameter_search_on_a_large_instrument(song):
+    fake, session, control = song
+    control.handlers["plugins.getParamCount"] = lambda _: 597
+    control.handlers["plugins.getParamName"] = lambda args: f"Band {args[0]}"
+    session.automate(SWEEP, bar=1, pattern=session.new_pattern("Take").number, param="Band 596", channel=2)
+    assert records(fake)[0]["target"]["param"] == 596
+    ops = [op for op, _ in control.calls]
+    assert ops.count("state.plugin_params") == 1
+    assert ops.count("plugins.getParamName") <= 1
+
+
+def test_automation_rejects_an_effect_swapped_during_lookup(song):
+    fake, session, control = song
+    number = session.new_pattern("Take").number
+    control.handlers["plugins.getParamCount"] = lambda _: 3
+
+    def swap(args):
+        control.handlers["plugins.getPluginName"] = lambda _: "Another plugin"
+        return LEAD_PARAMS[args[0]]
+
+    control.handlers["plugins.getParamName"] = swap
+    with pytest.raises(errors.ToolError, match="Another plugin"):
+        session.automate(SWEEP, bar=1, pattern=number, param="cutoff", mixer_track=3, slot=0)
+    assert not records(fake)
+
+
+@pytest.mark.parametrize("action", ["place", "automate", "rename", "copy", "resolve", "clear"])
+def test_an_old_pattern_handle_cannot_target_another_pattern(song, action):
+    fake, session, control = song
+    fl = sdk.FL(session)
+    pattern = fl.new_pattern("Verse")
+    fake.names[pattern.number] = "Chorus"
+    with pytest.raises(ValueError, match="frozen"):
+        pattern.name = "Chorus"
+    with pytest.raises(errors.ToolError, match="Chorus"):
+        if action == "place":
+            pattern.place(1)
+        elif action == "automate":
+            pattern.automate(SWEEP, bar=1, channel=1)
+        elif action == "copy":
+            fl.new_pattern("Extra", copy_of=pattern)
+        elif action == "resolve":
+            fl.pattern(pattern)
+        elif action == "clear":
+            pattern.clear()
+        else:
+            pattern.rename("Intro")
+    assert not any(op == "patterns.clonePattern" for op, _ in control.calls)
+    assert not fake.jobs and fake.names[pattern.number] == "Chorus"
+
+
+def test_automation_rechecks_the_bound_pattern_after_lookup(song):
+    fake, session, control = song
+    pattern = sdk.FL(session).new_pattern("Verse")
+
+    def switch(_):
+        fake.names[pattern.number] = "Chorus"
+        return PPQ
+
+    control.handlers["general.getRecPPQ"] = switch
+    with pytest.raises(errors.ToolError, match="Chorus") as refused:
+        pattern.automate(SWEEP, bar=1, channel=1)
+    assert refused.value.category == "unknown_target" and not fake.jobs
+
+
 def test_an_effect_parameter_is_found_on_its_mixer_slot(song):
     fake, session, control = song
     filter_params = ["Mix", "Cutoff freq", "Resonance"]
@@ -396,8 +534,20 @@ def test_a_new_pattern_automates_itself_and_again_over_the_same_bar(song):
     assert again.pattern.number == first.pattern.number
 
 
+@pytest.mark.parametrize("tracks", [(), (2, 5)])
+def test_recorded_events_alone_cannot_confirm_a_placement(song, tracks):
+    fake, session, _ = song
+    fake.new_tracks = tracks
+    clips = session.place(1, [9])
+    assert clips[0].track is None
+    log = ActionLog()
+    log.called("place", {}, clips)
+    assert log.sentences() == ["FL did not confirm the placement of Pattern 1 at bar 9"]
+
+
 def test_the_action_sentences_say_what_fl_now_has(song):
     fake, session, _ = song
+    fake.new_tracks = (5,)
     fake.names[2], fake.lengths[2] = "Chorus", 32
     log = ActionLog(track_name=session.track_name)
 

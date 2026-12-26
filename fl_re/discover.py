@@ -56,10 +56,10 @@ def scrape_into(profile: CapabilityProfile, dylib: Path) -> CapabilityProfile:
     result = scrape_rtti.scrape(dylib)
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     merged = scrape_rtti.merge_scrape(profile_to_dict(profile), result, generated)
-    if result.dylib_sha256 != profile.meta.engine_dylib_sha256:
-        build = build_from_plist(dylib.parent.parent / "Info.plist", "arm64")
-        if not build or result.handled_max_id is None or result.jump_table_addr is None:
-            raise scrape_rtti.ScrapeError("new engine requires its bundle Info.plist and complete dispatcher facts")
+    build = build_from_plist(dylib.parent.parent / "Info.plist", "arm64")
+    if not build or result.handled_max_id is None or result.jump_table_addr is None:
+        raise scrape_rtti.ScrapeError("discovery requires its bundle Info.plist and complete dispatcher facts")
+    if result.dylib_sha256 != profile.meta.engine_dylib_sha256 or not build.matches(profile.meta):
         merged["meta"].update(
             fl_version=build.version, fl_build=build.build, os=f"macOS {platform.mac_ver()[0]}", sources=["rtti", "vmt"]
         )

@@ -41,7 +41,10 @@ except ImportError:
     arrangement = channels = device = general = midi = None
     mixer = patterns = playlist = plugins = transport = ui = None
 
-SCRIPT_VER = "0.2.11"
+SCRIPT_VER = "0.2.13"
+# Address one loaded song in one controller lifetime, even on PID reuse.
+# This is a routing label on the shared wire, never a credential.
+_INSTANCE = os.urandom(16).hex()
 
 # ---------------------------------------------------------------------------
 # Wire codec (framing, chunking/reassembly) - flmcp_codec.py beside this file is the single
@@ -82,6 +85,12 @@ MAX_FRAME_BYTES = 512
 # added back on: (300 + ~40 envelope chars) * 4/3 (base64) + 7 (frame header)
 # ~= 460 bytes, verified empirically in tests/test_framing.py.
 CHUNK_DATA_CHARS = 300
+
+
+def is_unsafe_guard(message):
+    """Only FL's exact refusal guarantees the operation never started."""
+    guard = "operation unsafe at current time"
+    return message.lower() in (guard, guard + ": mid-cycle", guard + " (mid-cycle)")
 
 
 class FrameError(Exception):
@@ -756,12 +765,10 @@ COMPOSITE_NAMESPACES = ("state.", "ctl.")
 # mutating op lives); composite/read ops are unaffected.
 # ---------------------------------------------------------------------------
 
-UNSAFE_AT_CURRENT_TIME = "unsafe at current time"
-# ~50 OnIdle ticks (~1s at the ~20ms cadence docs/14 observed FL run OnIdle
-# at) before giving up and replying with the error instead of waiting forever.
-DEFER_MAX_TICKS = 200  # ~4s at FL's ~20ms OnIdle cadence; FL can stay unsafe for seconds right after a project load (measured live 2026-08-27)
+# FL can remain busy for about 4s after loading a song at ~20ms per tick.
+DEFER_MAX_TICKS = 200
+_deferred_ops = []
 
-_deferred_ops = []  # [{"message": dict, "req_id": int, "ticks": int}, ...]
 
 
 def _resolve_fn(op):
@@ -780,37 +787,15 @@ def _error_response(req_id, exc):
 
 
 def _retry_deferred_ops():
-    """Called once per OnIdle tick. Retries every parked op; ops that land or
-    give up are removed and get their (delayed) response sent now."""
-    if not _deferred_ops:
-        return
-    still_pending = []
-    for entry in _deferred_ops:
-        message, req_id = entry["message"], entry["req_id"]
-        arrived = entry.get("arrived")
-        if arrived is not None and _expired(message, arrived):
-            continue
-        fn = _resolve_fn(message.get("op", ""))
-        try:
-            ret = fn(*message.get("args", []), **message.get("kwargs", {}))
-        except RuntimeError as exc:
-            if UNSAFE_AT_CURRENT_TIME in str(exc):
-                entry["ticks"] += 1
-                if entry["ticks"] < DEFER_MAX_TICKS:
-                    still_pending.append(entry)
-                    continue
-                _send_response(_error_response(req_id, exc))
-                continue
-            _send_response(_error_response(req_id, exc))
-            continue
-        except Exception as exc:
-            _send_response(_error_response(req_id, exc))
-            continue
-        _send_response({"id": req_id, "ok": True, "ret": ret})
-    _deferred_ops[:] = still_pending
+    """Consume once before dispatch. A failed reply cannot requeue a completed edit."""
+    for _ in range(len(_deferred_ops)):
+        if not _deferred_ops:  # OnProjectLoad may have retired this batch
+            break
+        entry = _deferred_ops.pop(0)
+        _serve("run", entry["message"], entry.get("arrived"), entry["ticks"] + 1)
 
 
-def _dispatch(message, arrived=None):
+def _dispatch(message, arrived=None, ticks=0):
     # Per-session addressing (#150): the shared MIDI wire broadcasts to every
     # FL instance; a request tagged for another FL's process id is not ours.
     # Returning None sends no response, so the addressed FL is the only voice.
@@ -818,11 +803,25 @@ def _dispatch(message, arrived=None):
     if target_pid is not None and target_pid != os.getpid():
         return None
     req_id = message.get("id")
-    if not isinstance(req_id, int) or isinstance(req_id, bool):
-        req_id = UNKNOWN_ID  # ControlResponse.id is a required int - never echo back None/non-int
+    if type(req_id) is not int or req_id < 0:
+        return {"id": UNKNOWN_ID, "ok": False, "err": "invalid request id"}
     op = message.get("op", "")
     args = message.get("args", [])
     kwargs = message.get("kwargs", {})
+
+    # A failed or incomplete load has no write recipient. Never accept a
+    # broadcast save, even if it happened to arrive at the intended PID.
+    if op == "ctl.save" or (_INSTANCE is None and op not in ("ping", "ctl.hello")):
+        return None
+    if op == "ctl.bound":
+        # Old controllers don't know this operation and cannot execute its
+        # payload. Other current controllers must not answer for the recipient.
+        if not isinstance(args, list) or len(args) != 3 or args[0] != _INSTANCE:
+            return None
+        _, op, args = args
+        if not isinstance(op, str) or not isinstance(args, list):
+            return {"id": req_id, "ok": False, "err": "invalid bound request"}
+        # Keep the original envelope so a deferred retry rechecks the recipient.
 
     if op == "ping":
         return {"id": req_id, "ok": True, "ret": "pong"}
@@ -839,11 +838,13 @@ def _dispatch(message, arrived=None):
     fn = _resolve_fn(op)
     if fn is None or not callable(fn):
         return {"id": req_id, "ok": False, "err": f"unknown op {op!r}"}
+    owner = _INSTANCE
     try:
         ret = fn(*args, **kwargs)
     except RuntimeError as exc:
-        if UNSAFE_AT_CURRENT_TIME in str(exc):
-            _deferred_ops.append({"message": message, "req_id": req_id, "ticks": 0, "arrived": arrived})
+        # A nested error can quote the guard after an edit already took effect.
+        if owner == _INSTANCE and ticks < DEFER_MAX_TICKS and is_unsafe_guard(str(exc)):
+            _deferred_ops.append({"message": message, "req_id": req_id, "ticks": ticks, "arrived": arrived})
             return None  # no response yet - OnIdle retries and replies when it lands or gives up
         return _error_response(req_id, exc)
     except Exception as exc:
@@ -885,6 +886,9 @@ def _hello_fields():
         # returns the *API* version (an int) - docs/05's draft table conflated the
         # two; corrected here.
         "fl_ver": ui.getVersion(),
+        "fl_version": [ui.getVersion(mode) for mode in range(4)],
+        "fl_pid": os.getpid(),
+        "controller_id": _INSTANCE,
         "ppq": general.getRecPPQ(),
         "tempo": mixer.getCurrentTempo(),
     }
@@ -937,21 +941,24 @@ def _expired(message, arrived):
     return isinstance(wait, (int, float)) and _now() - arrived > wait
 
 
+def _serve(kind, item, arrived, ticks=0):
+    try:
+        if kind == "run":
+            if not isinstance(item, dict) or (arrived is not None and _expired(item, arrived)):
+                return
+            response = _dispatch(item, arrived, ticks)
+        else:
+            response = item
+        if response is not None:
+            _send_response(response)
+    except Exception:  # Keep serving the rest even if the output port failed.
+        traceback.print_exc()
+
+
 def _serve_inbox():
     """Run the requests OnSysEx queued and send their responses, on FL's main thread."""
     while _inbox:
-        kind, item, arrived = _inbox.pop(0)
-        try:
-            if kind == "run":
-                if not isinstance(item, dict) or _expired(item, arrived):
-                    continue
-                response = _dispatch(item, arrived)
-            else:
-                response = item
-            if response is not None:  # None: deferred (unsafe at current time); it replies when it lands
-                _send_response(response)
-        except Exception:  # one bad request must not stop the rest, the deferred ops or the job
-            traceback.print_exc()
+        _serve(*_inbox.pop(0))
 
 
 def OnIdle():
@@ -962,10 +969,19 @@ def OnIdle():
 
 
 def OnProjectLoad(status):
-    """Re-announce hello on project switch so the server invalidates its live-
-    state cache (docs/05). status values: midi.PL_Start/PL_LoadOk/PL_LoadError."""
-    _send_event("project_load", {"status": status})
+    """Retire the previous song before any queued work can reach the next."""
+    global _INSTANCE, _reassembler
+    _INSTANCE = None
+    _inbox.clear()
+    _reassembler = Reassembler()
+    # These have already passed ctl.bound. Even job cleanup can stop the
+    # new song's transport, so discard it without making another FL call.
+    _deferred_ops.clear()
+    _jobs["current"] = _jobs["last"] = None
     if midi is not None and status == midi.PL_LoadOk:
+        _INSTANCE = os.urandom(16).hex()
+    _send_event("project_load", {"status": status})
+    if _INSTANCE is not None:
         _send_event("hello", _hello_fields())
 
 

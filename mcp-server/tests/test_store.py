@@ -157,6 +157,15 @@ def test_returned_note_lists_are_copies(tmp_path):
     assert len(store.notes_at(target())) == 1
 
 
+def test_direct_lookup_has_the_same_strict_save_boundary_as_a_full_read(tmp_path):
+    store = Store("proj", root=tmp_path)
+    saved = now()
+    store.restore({(1, 0): (saved, [])})
+    assert store.notes_at(target()) == []
+    assert store.notes_at(target(), saved) is None
+    assert store.written(saved) == {}
+
+
 def test_a_later_save_supersedes_the_records_it_postdates(tmp_path):
     """A save of FL's live state holds everything FL had then, so for a record
     older than that save the saved project is the newer evidence."""

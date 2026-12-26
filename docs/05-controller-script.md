@@ -25,8 +25,29 @@ encode the result. All intelligence lives in the MCP server.
   twice when the engine retries.
   Slow handlers delay the whole app. Budget: <1 ms typical, hard-decompose anything larger.
 - **No note read/write** - by design this plane never touches note data (see 01).
-- The script survives project switches (`OnProjectLoad`) - it re-announces `hello` so
-  the server can invalidate its live-state cache.
+- The script survives project switches. Starting with controller 0.2.13, each
+  `OnProjectLoad` invalidates the current controller ID, pending frames, deferred
+  calls and recording jobs. Only `PL_LoadOk` assigns a fresh ID and announces
+  `hello`. An old session cannot address the next song through `ctl.bound`,
+  even when FL keeps its PID. Saving requires a bound request.
+
+## Desktop checkpoint continuity
+
+With a fresh matching numeric controller reply and one healthy Bridge on the
+same PID, doctor can supply an opaque local `project_session` before a file is
+chosen. A detected or configured Trial, failed load or uncertain match yields
+`null`. The value identifies one loaded song in one controller lifetime. It
+cannot prove a path, distinguish Save As without a load event or authenticate
+the Bridge receiving a separate native request.
+
+Desktop sends `fl.save()` with the 64 lowercase hex value in
+`params._meta["origamiresearch.co/project_session"]` on `tools/call`. The host
+checks it before and after the bound save. Only success returns the value in
+`result._meta` under the same key. Never supply a missing key, expose the key
+to a model or log it. Calls without that metadata keep ordinary kernel semantics.
+FL acknowledging a save does not prove that a particular file reached disk.
+Desktop must verify a new stable revision of the selected file before recording
+a local association.
 
 ## Structure
 

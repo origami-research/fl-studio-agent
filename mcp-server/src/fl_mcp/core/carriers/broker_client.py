@@ -10,14 +10,14 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, TextIO
 
-from fl_mcp.contract import BRIDGE_PORT_FILE
 from fl_mcp.core.carriers.control_broker import (
-    _makefile_utf8,
+    MAX_BROKER_LINE_BYTES,
     _read_endpoint,
+    authenticate,
     broker_version,
     default_endpoint,
 )
-from fl_mcp.errors import ToolError, control_plane_unavailable
+from fl_mcp.errors import ToolError, control_outcome_unknown, control_plane_unavailable
 from fl_mcp.fl.process import bridge_pid
 from fl_mcp.platform.runtime import BrokerEndpoint
 from fl_mcp.schemas import ControlResponse, HelloEvent
@@ -26,30 +26,16 @@ _BROKER_START_TIMEOUT = 10.0
 
 
 class BrokerControl:
-    def __init__(
-        self,
-        session_spool_root: Path,
-        endpoint: BrokerEndpoint | Path | None = None,
-        *,
-        socket_path: Path | None = None,
-    ) -> None:
-        endpoint = socket_path or endpoint
-        if isinstance(endpoint, Path):
-            endpoint = BrokerEndpoint("127.0.0.1", 0, "", endpoint)
-        self._session_spool_root, self._endpoint, self._hello, self._broker_spawned = (
-            session_spool_root,
-            endpoint or default_endpoint(),
-            None,
-            False,
-        )
+
+    announces_hello = False
+
+    def __init__(self, session_spool_root: Path, endpoint: BrokerEndpoint | Path | None = None) -> None:
+        self._session_spool_root = session_spool_root
+        self._endpoint = default_endpoint(endpoint)
+        self._hello: HelloEvent | None = None
+        self._broker_spawned = False
 
     def target_pid(self) -> int | None:
-        try:
-            pid = json.loads((self._session_spool_root / BRIDGE_PORT_FILE).read_text(encoding="utf-8")).get("pid")
-            if isinstance(pid, int) and pid > 0:
-                return pid
-        except (OSError, ValueError):
-            pass
         return bridge_pid(self._session_spool_root)
 
     def is_live(self) -> bool:
@@ -76,27 +62,21 @@ class BrokerControl:
             )
         conn, reader = self._connect()
         try:
-            conn.sendall(
-                (
-                    json.dumps(
-                        {"pid": pid, "op": op, "args": args or [], "kwargs": kwargs or {}, "timeout": timeout}
-                    )
-                    + "\n"
-                ).encode("utf-8")
-            )
-            conn.settimeout(timeout + 5)
-            payload = reader.readline()
-        finally:
-            reader.close()
-            conn.close()
-        if not payload:
-            raise control_plane_unavailable(op, timeout)
-        data = json.loads(payload)
-        if data.get("kind") == "error":
-            raise ToolError(
-                data["category"], data["message"], data.get("fix", ""), retryable=data.get("retryable", True)
-            )
-        return ControlResponse.model_validate(data["response"])
+            with conn, reader:
+                request = {"pid": pid, "op": op, "args": args or [], "kwargs": kwargs or {}, "timeout": timeout}
+                conn.sendall((json.dumps(request) + "\n").encode("utf-8"))
+                conn.settimeout(timeout + 5)
+                data = json.loads(reader.readline())
+            if isinstance(data, dict) and data.get("kind") == "response":
+                return ControlResponse.model_validate(data["response"])
+            if (isinstance(data, dict) and data.get("kind") == "error"
+                    and type(data.get("retryable")) is bool
+                    and all(isinstance(data.get(k), str) for k in ("category", "message", "fix"))):
+                raise ToolError(data["category"], data["message"], data["fix"], retryable=data["retryable"])
+        except (OSError, ValueError, KeyError, RecursionError) as exc:
+            # No reconnect after sendall. The broker may have applied the edit.
+            raise control_outcome_unknown() from exc
+        raise control_outcome_unknown()
 
     def _connect(self) -> tuple[socket.socket, TextIO]:
         deadline = monotonic() + _BROKER_START_TIMEOUT
@@ -104,17 +84,17 @@ class BrokerControl:
             endpoint = _read_endpoint(self._endpoint.port_file) or (
                 self._endpoint if self._endpoint.port else None
             )
+            authenticated = False
             if endpoint:
                 conn: socket.socket | None = None
                 reader: TextIO | None = None
                 try:
                     conn = socket.create_connection((endpoint.host, endpoint.port), timeout=0.5)
                     conn.settimeout(1.0)
-                    reader = _makefile_utf8(conn)
-                    conn.sendall(
-                        (json.dumps({"kind": "broker_auth", "token": endpoint.token}) + "\n").encode("utf-8")
-                    )
-                    if json.loads(reader.readline()).get("ok") and self._matches_broker_version(conn, reader):
+                    reader = conn.makefile("r", encoding="utf-8")
+                    authenticated = authenticate(conn, reader, endpoint)
+                    if authenticated and self._matches_broker_version(conn, reader):
+                        self._broker_spawned = False
                         return conn, reader
                 except (OSError, ValueError):
                     pass
@@ -122,9 +102,12 @@ class BrokerControl:
                     reader.close()
                 if conn is not None:
                     conn.close()
-            if not self._broker_spawned:
+            # A mismatched owner retires after the handshake. Wait for it
+            # to release the port before starting its replacement.
+            if not authenticated:
                 self._start_broker()
             sleep(0.1)
+        self._broker_spawned = False
         raise ToolError(
             "control_plane_unavailable",
             f"The control broker did not come up from {self._endpoint.port_file} within {_BROKER_START_TIMEOUT:g}s.",
@@ -134,20 +117,19 @@ class BrokerControl:
 
     def _start_broker(self) -> None:
         if not self._broker_spawned:
-            self._broker_spawned = True
             subprocess.Popen(
                 [sys.executable, "-m", "fl_mcp.core.carriers.control_broker"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
+            self._broker_spawned = True
 
     @staticmethod
-    def _matches_broker_version(conn: Any, reader: TextIO | None = None) -> bool:
+    def _matches_broker_version(conn: Any, reader: TextIO) -> bool:
         conn.sendall((json.dumps({"kind": "broker_hello", "version": broker_version()}) + "\n").encode("utf-8"))
-        active_reader = reader if reader is not None else _makefile_utf8(conn)
         try:
-            data = json.loads(active_reader.readline())
+            data = json.loads(reader.readline(MAX_BROKER_LINE_BYTES))
         except ValueError:
             return False
         return data == {"kind": "broker_hello", "version": broker_version()}

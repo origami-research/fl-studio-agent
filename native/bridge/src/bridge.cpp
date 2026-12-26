@@ -40,9 +40,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
-#include <sys/stat.h>
 #else
-#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -63,6 +61,7 @@
 #include "bridge_capture.h"
 #include "fl_host_abi.h"
 #include "bridge_events.h"
+#include "bridge_files.h"
 #include "bridge_gui.h"
 #include "bridge_udp.h"
 #include FL_MCP_PLUGIN_API_HEADER
@@ -80,42 +79,14 @@ namespace {
 // extended-slot discovery log is capped per slot. All under the spool dir so a
 // human retest can read the plugin's state without a debugger.
 
-char gSpoolDir[512] = {0};
 std::vector<std::string> gSpoolRoots;
 
 void BuildSpoolState() {
-  const char *home = getenv("HOME");
-#if defined(_WIN32)
-  if (home == nullptr || home[0] == '\0') home = getenv("USERPROFILE");
-#endif
-  const char *root = getenv("FLMCP_SPOOL_ROOT");
-  gSpoolRoots = bridge_core::SpoolRoots(home, root);
-  if (gSpoolRoots.empty()) return;
-  snprintf(gSpoolDir, sizeof(gSpoolDir), "%s", gSpoolRoots.front().c_str());
+  gSpoolRoots = bridge_core::LiveSpoolRoots();
 }
 
 void WriteSmall(const char *name, const char *text) {
-  if (gSpoolDir[0] == '\0') return;
-  const std::string target = std::string(gSpoolDir) + "/" + name;
-  const std::string tmp = target + ".tmp";
-  FILE *f = fopen(tmp.c_str(), "wb");
-  if (f == nullptr) return;
-  const size_t len = strlen(text);
-  const size_t written = fwrite(text, 1, len, f);
-  fclose(f);
-  if (written != len) {
-    remove(tmp.c_str());
-    return;
-  }
-#if defined(_WIN32)
-  if (!MoveFileExA(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-    remove(tmp.c_str());
-  }
-#else
-  if (rename(tmp.c_str(), target.c_str()) != 0) {
-    remove(tmp.c_str());
-  }
-#endif
+  if (!gSpoolRoots.empty()) bridge_files::Replace(gSpoolRoots.front() + "/" + name, text);
 }
 
 void WriteStatus(const char *status) {
@@ -138,9 +109,8 @@ void LogExtSlot(int slot, intptr_t a, intptr_t b, intptr_t c) {
   if (!bridge_gui::OnGuiThread()) return;
   const int prev = gExtSlotHits[slot].fetch_add(1, std::memory_order_relaxed);
   if (prev >= kExtLogCapPerSlot) return;
-  if (gSpoolDir[0] == '\0') return;
-  const std::string path = std::string(gSpoolDir) + "/bridge_ext_slots.txt";
-  FILE *f = fopen(path.c_str(), "a");
+  if (gSpoolRoots.empty()) return;
+  FILE *f = bridge_files::Open(gSpoolRoots.front() + "/bridge_ext_slots.txt", "a");
   if (f == nullptr) return;
   fprintf(f, "ext slot=%d a=%lld b=%lld c=%lld gui=%d\n", slot, (long long)a, (long long)b,
           (long long)c, 1);
@@ -230,7 +200,10 @@ struct TickState : std::enable_shared_from_this<TickState> {
   TFruityPlugHost *host = nullptr;
   std::intptr_t host_tag = 0;
   std::unique_ptr<bridge_udp::UdpTransport> udp;
-  bridge_core::ResultCache cache;  // GUI thread only, so unsynchronised
+  bridge_core::ProjectEpoch project;
+  // Only a datagram can request a repeat acknowledgment. Do not retain large
+  // file-only note payloads on the GUI thread.
+  bridge_core::ResultCache cache{bridge_core::kMaxConsumedIds, bridge_udp::kMaxDatagramBytes};
 
   // FL push events -> bridge_events.jsonl. The ring is filled from the
   // Dispatcher callback (any thread; some FPD_* are (GM)) and drained by the
@@ -268,7 +241,7 @@ struct TickState : std::enable_shared_from_this<TickState> {
   // ExecuteCommand, inside Pump, so a request that is dropped (FL quits, the
   // instance goes away) has claimed no id and owes no response. The command is
   // still queued and still absent from the ledger, so the next pump - this
-  // session or the next - picks it up unchanged. The marshal therefore adds no
+  // session or the next - claims it, rejecting stale project epochs. This adds no
   // claimed-but-lost window; claim and response remain the same two
   // back-to-back statements on one thread they always were.
   void RequestPump();
@@ -295,6 +268,7 @@ void WriteHeartbeat(TickState &state, long long tick) {
   hb.tick_on_gui = bridge_gui::OnGuiThread() ? 1 : 0;
   hb.instances = gLiveInstances.load();
   hb.proto = bridge_core::kProtoVersion;
+  hb.project_epoch = state.project.Publish();
   hb.pattern = state.current_pattern.load();
   hb.channel = -1;  // no FL selected-channel getter exists (VERDICT Q2); always unknown
   hb.event_seq = (long long)state.events.last_seq();
@@ -325,11 +299,9 @@ void WriteHostCallTrace(const char *phase, int id, int notes) {
 }
 
 bool DebugEnabled() {
-  if (gSpoolDir[0] == '\0') return false;
-  char path[600];
-  snprintf(path, sizeof(path), "%s/%s", gSpoolDir, kDebugFlagName);
-  struct stat unused;
-  return stat(path, &unused) == 0;
+  if (gSpoolRoots.empty()) return false;
+  std::error_code ec;
+  return std::filesystem::exists(bridge_files::Native(gSpoolRoots.front() + "/" + kDebugFlagName), ec);
 }
 
 // What the poll actually sees, from inside the plugin: the roots it resolved,
@@ -337,10 +309,10 @@ bool DebugEnabled() {
 // process identity behind all of it. Answers "the spool looks right from
 // outside, so why is nothing consumed?" without a debugger.
 void WriteDebugDump(const TickState &state) {
-  const char *home = getenv("HOME");
+  const auto home = bridge_files::Environment("HOME");
   std::string text = "pid=" + std::to_string(ProcessId());
   text += "\nexe=" + ExecutablePath();
-  text += std::string("\nHOME=") + (home != nullptr ? home : "(null)");
+  text += std::string("\nHOME=") + (home.empty() ? "(null)" : home);
   text += "\ninstances=" + std::to_string(gLiveInstances.load());
   text += "\ngui_thread=" + std::to_string(bridge_gui::OnGuiThread() ? 1 : 0);
   text += "\nudp_port=" + std::to_string(state.udp != nullptr ? state.udp->port() : 0);
@@ -379,12 +351,12 @@ void TickState::Pump() {
     if (udp != nullptr) {
       for (bridge_core::InboundDatagram &datagram : udp->queue().Drain(kMaxUdpCommandsPerPump)) {
         bridge_core::ExecResult result = bridge_core::ExecuteCommand(
-            host, host_tag, gSpoolRoots, bridge_core::kDefaultPPQ, datagram.payload, &cache, &capture);
+            host, host_tag, gSpoolRoots, project, bridge_core::kDefaultPPQ, datagram.payload, &cache, &capture);
         udp->SendAck(datagram.reply_to, result.ack_json);
         Count(result.outcome);
       }
     }
-    Count(bridge_core::PollOnce(host, host_tag, gSpoolRoots, bridge_core::kDefaultPPQ, &cache, &capture));
+    Count(bridge_core::PollOnce(host, host_tag, gSpoolRoots, project, bridge_core::kDefaultPPQ, &cache, &capture));
     // Drain forwarded FL events after the command drain (same thread discipline
     // as the transport: the ring is the only cross-thread surface, the write is
     // GUI-thread only). A null log means the roots never resolved; events then
@@ -653,6 +625,7 @@ void Bridge::Tick() {
 }
 
 void _stdcall Bridge::DestroyObject() {
+  state_->project.Invalidate();
   WriteStatus("destroyed");
   // A pump already queued on the GUI thread co-owns TickState and re-checks
   // `alive`, so it degrades to a no-op instead of a use-after-free - and a
@@ -676,6 +649,10 @@ intptr_t _stdcall Bridge::Dispatcher(intptr_t id, intptr_t index, intptr_t value
   // VMT +208. Live, FL sends the ordinary FPD_* setup messages here
   // (FPD_SetBlockSize with 128, FPD_SetSampleRate with 44100). Some FPD_* run
   // on the real-time mixing thread (GM), so Dispatcher never performs file I/O.
+  if (id == FPD_ProjLoaded) {
+    state_->project.Invalidate();
+    state_->current_pattern.store(-1);
+  }
   state_->abi.ObserveDispatcher(id, value);
   // Forward the subscribed push events to the ring (docs/27 s5-6). This runs on
   // whatever thread FL sends the message on - some FPD_* are (GM), i.e. the
@@ -686,9 +663,6 @@ intptr_t _stdcall Bridge::Dispatcher(intptr_t id, intptr_t index, intptr_t value
     state_->events.Push(msg, static_cast<int>(index), static_cast<int>(value),
                         bridge_gui::OnGuiThread() ? 1 : 0, MonotonicNanos(), UnixMillis());
   }
-  // A new project invalidates the tracked current pattern: FL's selection is
-  // whatever the loaded project had, which our writes have not set yet.
-  if (id == FPD_ProjLoaded) state_->current_pattern.store(-1);
   if (id == FPD_SetSampleRate) state_->capture.SetSampleRate(static_cast<int>(value));
   if (id == FPD_SetPlaying) state_->capture.SetPlaying(value != 0);
   return id == FPD_UseIncreasedMIDIResolution ? 1 : 0;

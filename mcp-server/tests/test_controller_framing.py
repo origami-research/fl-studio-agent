@@ -4,6 +4,7 @@ This is the only part of the controller script we can verify without a
 running FL Studio.
 """
 
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -166,7 +167,9 @@ def test_dispatch_save_uses_documented_global_transport_command(monkeypatch):
     monkeypatch.setattr(flmcp, "midi", fake_midi)
     monkeypatch.setattr(flmcp, "transport", fake_transport)
 
-    assert flmcp._dispatch({"id": 6, "op": "ctl.save"}) == {"id": 6, "ok": True, "ret": 8}
+    assert flmcp._dispatch({"id": 5, "op": "ctl.save"}) is None
+    bound = {"id": 6, "op": "ctl.bound", "args": [flmcp._INSTANCE, "ctl.save", []]}
+    assert flmcp._dispatch(bound) == {"id": 6, "ok": True, "ret": 8}
     assert calls == [(fake_midi.FPT_Save, 1, fake_midi.PME_System, fake_midi.GT_All)]
 
 
@@ -203,6 +206,13 @@ def test_dispatch_never_echoes_a_non_int_id():
     assert flmcp._dispatch({"op": "ping"})["id"] == flmcp.UNKNOWN_ID
     assert flmcp._dispatch({"id": "421", "op": "ping"})["id"] == flmcp.UNKNOWN_ID
     assert flmcp._dispatch({"id": 421, "op": "ping"})["id"] == 421
+
+
+@pytest.mark.parametrize("bad_id", [None, True, 1.0, "1", [], {}, -1, -2])
+def test_uncorrelatable_request_cannot_edit_the_song(monkeypatch, bad_id):
+    monkeypatch.setitem(flmcp.COMPOSITE_OPS, "ctl.save", lambda *_: pytest.fail("unexpected save"))
+    reply = flmcp._dispatch({"id": bad_id, "op": "ctl.bound", "args": [flmcp._INSTANCE, "ctl.save", []]})
+    assert reply == {"id": flmcp.UNKNOWN_ID, "ok": False, "err": "invalid request id"}
 
 
 def test_onsysex_reports_unknown_id_for_a_frame_error(monkeypatch):
@@ -631,9 +641,145 @@ def test_plugin_params_reads_a_plugins_parameters_in_one_round_trip(monkeypatch)
 
 
 def test_ctl_hello_answers_the_same_fields_the_wire_pushes(monkeypatch):
-    monkeypatch.setattr(flmcp, "ui", SimpleNamespace(getVersion=lambda: "26.1.5"))
+    versions = (26, 1, 5, 5384, "Producer Edition")
+    monkeypatch.setattr(flmcp, "ui", SimpleNamespace(getVersion=lambda mode=4: versions[mode]))
     monkeypatch.setattr(flmcp, "general", SimpleNamespace(getRecPPQ=lambda: 96))
     monkeypatch.setattr(flmcp, "mixer", SimpleNamespace(getCurrentTempo=lambda: 120.0))
     response = flmcp._dispatch({"id": 904, "op": "ctl.hello"})
     assert response["ok"] is True
     assert set(response["ret"]) >= {"script_ver", "fl_ver", "ppq"}
+    assert response["ret"]["fl_version"] == [26, 1, 5, 5384]
+    assert response["ret"]["controller_id"] == flmcp._INSTANCE
+
+
+def test_bound_request_only_reaches_the_controller_that_answered(monkeypatch):
+    called = []
+    monkeypatch.setitem(flmcp.COMPOSITE_OPS, "ctl.save", lambda *_: called.append("save"))
+    request = {"id": 122, "op": "ctl.bound", "args": [flmcp._INSTANCE, "ctl.save", []]}
+    assert flmcp._dispatch(request)["ok"]
+    # Same version and PID, new controller. A pending command cannot follow it.
+    monkeypatch.setattr(flmcp, "_INSTANCE", "another-instance")
+    assert flmcp._dispatch(request) is None
+    assert called == ["save"]
+
+
+def test_saves_only_reach_the_load_that_accepted_them(monkeypatch):
+    """Compare real dispatch with a small queue model for all 7**6 event histories."""
+    actual = []
+    monkeypatch.setattr(flmcp, "_INSTANCE", None)
+    monkeypatch.setattr(flmcp, "_inbox", [])
+    monkeypatch.setattr(flmcp, "_deferred_ops", [])
+    monkeypatch.setattr(flmcp, "_reassembler", None)
+    monkeypatch.setattr(flmcp, "_jobs", {"current": None, "last": None, "seq": 1})
+    monkeypatch.setattr(flmcp, "midi", SimpleNamespace(PL_LoadOk=100))
+    monkeypatch.setattr(flmcp, "_hello_fields", lambda: {})
+    monkeypatch.setattr(flmcp, "_send_event", lambda *_: None)
+    monkeypatch.setattr(flmcp, "_send_response", lambda *_: None)
+    monkeypatch.setattr(flmcp, "os", SimpleNamespace(urandom=lambda n: generation.to_bytes(n, "big")))
+    monkeypatch.setitem(flmcp.COMPOSITE_OPS, "ctl.save", lambda args, _: actual.append(args[0]))
+
+    loads = {"start": 0, "loaded": 100, "failed": 101}
+    for trace in product((*loads, "original", "current", "unbound", "idle"), repeat=6):
+        generation, active = 1, True
+        flmcp._INSTANCE = f"{generation:032x}"
+        expected, pending = [], []
+        actual.clear()
+        for index, event in enumerate((*trace, "idle")):
+            if event in loads:
+                pending.clear()
+                active = event == "loaded"
+                generation += active
+                flmcp.OnProjectLoad(loads[event])
+                assert (f"{generation:032x}" if active else None) == flmcp._INSTANCE
+            elif event == "idle":
+                expected.extend(pending)
+                pending.clear()
+                flmcp.OnIdle()
+                assert actual == expected, trace
+            else:
+                request = {"id": index, "op": "ctl.save", "args": [index]}
+                if event != "unbound":
+                    target = 1 if event == "original" else generation
+                    if active and target == generation:
+                        pending.append(index)
+                    request.update(op="ctl.bound", args=[f"{target:032x}", "ctl.save", [index]])
+                flmcp._inbox.append(("run", request, 0))
+
+
+@pytest.mark.parametrize("status", [0, 100, 101])
+def test_project_change_discards_old_saves_deferred_writes_and_jobs(monkeypatch, status):
+    calls = []
+    monkeypatch.setattr(flmcp, "_INSTANCE", "1" * 32)
+    monkeypatch.setattr(flmcp, "_inbox", [])
+    monkeypatch.setattr(flmcp, "_deferred_ops", [])
+    monkeypatch.setattr(flmcp, "_jobs", {"current": None, "last": None, "seq": 1})
+    monkeypatch.setattr(flmcp, "midi", SimpleNamespace(PL_LoadOk=100))
+    monkeypatch.setattr(flmcp, "_hello_fields", lambda: {})
+    monkeypatch.setitem(flmcp.COMPOSITE_OPS, "ctl.save", lambda *_: calls.append("save"))
+    monkeypatch.setattr(flmcp, "_job_step", lambda *_: calls.append("job"))
+
+    def assign():
+        calls.append("edit")
+        raise RuntimeError("operation unsafe at current time")
+
+    monkeypatch.setitem(flmcp.ALLOWED, "mixer", SimpleNamespace(setTrackVolume=assign))
+    edit = {"id": 42, "op": "ctl.bound", "args": [flmcp._INSTANCE, "mixer.setTrackVolume", []]}
+    save = {"id": 43, "op": "ctl.bound", "args": [flmcp._INSTANCE, "ctl.save", []]}
+    assert flmcp._dispatch(edit) is None and flmcp._deferred_ops
+    flmcp._jobs["current"] = {"phase": "prepare"}
+    for event in _request_frames(save):
+        flmcp.OnSysEx(event)
+    flmcp.OnProjectLoad(status)
+    flmcp.OnIdle()
+    assert calls == ["edit"]
+    assert not flmcp._deferred_ops and not flmcp._jobs["current"]
+    assert flmcp._dispatch(save) is None
+    assert calls == ["edit"]
+    assert bool(flmcp._INSTANCE) == (status == 100)
+    fresh = {**save, "args": [flmcp._INSTANCE, "ctl.save", []]}
+    flmcp._dispatch(fresh)
+    assert calls == (["edit", "save"] if status == 100 else ["edit"])
+
+
+@pytest.mark.parametrize("lost_id", [1, 2])
+def test_deferred_reply_loss_does_not_requeue_any_completed_edit(monkeypatch, lost_id):
+    calls, replies, ticks = [], [], []
+    monkeypatch.setattr(flmcp, "_deferred_ops", [])
+    monkeypatch.setattr(flmcp, "_inbox", [])
+    monkeypatch.setattr(flmcp, "_job_tick", lambda: ticks.append(1))
+
+    def reply(response):
+        replies.append(response["id"])
+        if response["id"] == lost_id:
+            raise RuntimeError("MIDI out disconnected")
+
+    def edit(index):
+        if not ticks:
+            raise RuntimeError("Operation unsafe at current time")
+        calls.append(index)
+
+    monkeypatch.setitem(flmcp.ALLOWED, "mixer", SimpleNamespace(setTrackVolume=edit))
+    monkeypatch.setattr(flmcp, "_send_response", reply)
+    for index in (1, 2):
+        assert flmcp._dispatch({"id": index, "op": "mixer.setTrackVolume", "args": [index]}) is None
+    for _ in range(4):
+        flmcp.OnIdle()
+    assert calls == replies == [1, 2]
+    assert len(ticks) == 4 and not flmcp._deferred_ops
+
+
+def test_deferred_retry_revalidates_original_bound_recipient(monkeypatch):
+    monkeypatch.setattr(flmcp, "_deferred_ops", [])
+    monkeypatch.setattr(flmcp, "_INSTANCE", "a" * 32)
+    calls = []
+
+    def edit():
+        calls.append(flmcp._INSTANCE)
+        raise RuntimeError("Operation unsafe at current time")
+
+    monkeypatch.setitem(flmcp.ALLOWED, "mixer", SimpleNamespace(setTrackVolume=edit))
+    assert flmcp._dispatch({"id": 1, "op": "ctl.bound", "args": ["a" * 32, "mixer.setTrackVolume", []]}) is None
+    monkeypatch.setattr(flmcp, "_INSTANCE", "b" * 32)
+    flmcp._retry_deferred_ops()
+    assert calls == ["a" * 32]
+    assert not flmcp._deferred_ops

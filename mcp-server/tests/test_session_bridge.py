@@ -20,16 +20,18 @@ from types import SimpleNamespace
 import pytest
 from flpkit import FlpNote
 from session_fakes import (
+    BRIDGE_EPOCH,
     FIVE_CHANNEL_PROJECT,
     HELLO,
     NOTES,
     TARGET,
     FakeControl,
     FakeSpool,
+    bridge_identity,
     make_session,
 )
 
-from fl_mcp import errors, flp
+from fl_mcp import errors, flp, sdk
 from fl_mcp.actions import ActionLog
 from fl_mcp.contract import FLLicense
 from fl_mcp.core.router import route
@@ -48,6 +50,8 @@ from fl_mcp.session.detect import (
 )
 from fl_mcp.session.notes import BridgeLane, FileLane
 
+pytestmark = pytest.mark.usefixtures("reviewed_install")
+
 PING_OK = SpoolResponse(id=0, ok=True, op="ping")
 BRIDGE_OK = SpoolResponse(id=0, ok=True, op="add_notes", notes_written=999)  # 999: a lying echo
 
@@ -57,7 +61,7 @@ LIVE_PROFILE = SimpleNamespace(capabilities=SimpleNamespace(channel_targeting_li
 def write_heartbeat(path: Path, *, unix_time: int | None = None, proto: int | None = 2, abi: str | None = "ok") -> None:
     """A heartbeat as L4's bridge writes it (docs/27 §6): chan=-1 always (no
     FL getter for the selected channel exists), pat=-1 until a first write."""
-    lines = ["tick=12", "applied=0", "pid=1", "backend=bridge"]
+    lines = ["tick=12", "applied=0", bridge_identity().rstrip(), "backend=bridge"]
     lines.append(f"unix_time={int(time.time()) if unix_time is None else unix_time}")
     if proto is not None:
         lines.append(f"proto={proto}")
@@ -145,20 +149,103 @@ def project_flp(monkeypatch, tmp_path, *, ppq=192, file_notes=2):
 # -- eligibility: evidence in, lane out ---------------------------------------
 
 
-def test_fresh_heartbeat_and_matching_channel_routes_bridge(monkeypatch, tmp_path, bridge_env, no_reload):
-    project = project_flp(monkeypatch, tmp_path, ppq=192, file_notes=2)
+def test_stale_read_stops_before_sending_a_bridge_replacement(monkeypatch, tmp_path, bridge_env, no_reload):
+    project = project_flp(monkeypatch, tmp_path, file_notes=1)
     spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK})
-    control = fl_saves_to(selected_channel_control(0), project)
+    session, store = make_session(control=selected_channel_control(0), transport=spool, project=project)
+    track = sdk.Track(sdk.FL(session), TARGET.channel, TARGET.pattern)
+    old = track.notes()
+    project_flp(monkeypatch, tmp_path, file_notes=2)
+    with pytest.raises(WriteRejected, match="roll changed"):
+        track.write(old, mode="replace")
+    assert all(op == "ping" for op, _ in spool.sent)
+    assert not store.writes
+    assert len(track.notes()) == 2
+
+
+@pytest.mark.parametrize(("mode", "before", "sent", "saved"), [
+    ("replace", [], [64], []),
+    ("replace", [60], [64], [60]),
+    ("replace", [], [64, 64], [64]),
+    ("merge", [60], [64], [64]),
+    ("merge", [60], [64], [60, 63]),
+    ("merge", [60], [60], [60]),
+])
+def test_saved_roll_must_contain_the_requested_edit(monkeypatch, tmp_path, bridge_env, no_reload,
+                                                    mode, before, sent, saved):
+    project = project_flp(monkeypatch, tmp_path)
+    keys = list(before)
+
+    def read(_):
+        return fake_project(notes=[FlpNote(position=0, length=96, key=k, channel=0, velocity=100,
+                                           pan=64, pattern=1) for k in keys])
+
+    def save(_):
+        keys[:] = saved
+        rewrite(project)
+
+    monkeypatch.setattr(flp, "read", read)
+    control = selected_channel_control()
+    control.handlers["ctl.save"] = save
+    spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK})
+    session, store = make_session(control=control, transport=spool, project=project)
+    with pytest.raises(WriteRejected) as refused:
+        session.write_notes(TARGET, [Note(k, 0, 1) for k in sent], mode)
+    assert not refused.value.retryable and "notes()" in refused.value.fix
+    assert not store.writes and [n.key for n in session.read_notes(TARGET)] == saved
+    assert [op for op, _ in spool.sent] == ["ping", "add_notes"] and not no_reload
+
+
+@pytest.mark.parametrize(("position", "length"), [(1, 1), (0, 1), (1, 2)])
+def test_merge_compares_ticks_but_allows_reordering_and_other_edits(
+    monkeypatch, tmp_path, bridge_env, no_reload, position, length
+):
+    project = project_flp(monkeypatch, tmp_path)
+
+    def hit(key, start, ticks):
+        return FlpNote(position=start, length=ticks, key=key, channel=0, velocity=100, pan=64, pattern=1)
+
+    rows = [hit(36, 0, 0)]  # FL's existing zero-length step
+    monkeypatch.setattr(flp, "read", lambda _: fake_project(notes=rows))
+
+    def save(_):
+        rows[:0] = [hit(64, position, length), hit(67, 0, 12)]
+        rewrite(project)
+
+    control = selected_channel_control()
+    control.handlers["ctl.save"] = save
+    spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK})
+    session, store = make_session(control=control, transport=spool, project=project)
+    sent = [Note(64, 0.5 / 96, 0)]  # Half a tick rounds up, zero length writes one tick.
+    if (position, length) == (1, 1):
+        assert session.write_notes(TARGET, sent, "merge").total == 3
+    else:
+        with pytest.raises(WriteRejected):
+            session.write_notes(TARGET, sent, "merge")
+        assert not store.writes
+
+
+def test_fresh_heartbeat_and_matching_channel_routes_bridge(monkeypatch, tmp_path, bridge_env, no_reload):
+    project = project_flp(monkeypatch, tmp_path, ppq=192, file_notes=1)
+    spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK})
+    control = selected_channel_control()
+
+    def save(_):
+        project_flp(monkeypatch, tmp_path, ppq=192, file_notes=2)
+        rewrite(project)
+
+    control.handlers["ctl.save"] = save
     session, store = make_session(control=control, transport=spool, project=project)
 
-    result = session.write_notes(TARGET, NOTES, "merge")
+    added = [Note(60, 0, 0.5)]
+    result = session.write_notes(TARGET, added, "merge")
 
     assert routed(session) == "bridge"
     # Ping-gated first use, then the spooled command carries FL's live ppq (the
     # hello's), not the saved song's 192; the consumer never guesses.
     assert spool.sent == [
         ("ping", {}),
-        ("add_notes", {"target": TARGET, "notes": NOTES, "mode": "merge", "ppq": HELLO.ppq}),
+        ("add_notes", {"target": TARGET, "notes": added, "mode": "merge", "ppq": HELLO.ppq}),
     ]
     # A licensed FL saved, so the total is the saved file's readback, NEVER the echo (999).
     assert result.total == 2
@@ -166,6 +253,59 @@ def test_fresh_heartbeat_and_matching_channel_routes_bridge(monkeypatch, tmp_pat
     # write landed live; a reload would destroy it).
     assert store.writes[0][3:] == ("merge", "bridge", 2)
     assert no_reload == []
+
+
+@pytest.mark.parametrize("wrong", ["other-process", "other-load"])
+def test_changed_bridge_cannot_retarget_a_session(bridge_env, wrong):
+    spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK})
+    control = selected_channel_control()
+    session, _ = make_session(control=control, transport=spool)
+    if wrong == "other-load":
+        session._require_write_host("write_notes")
+        assert spool.project_epoch == BRIDGE_EPOCH
+        bridge_env.write_text(bridge_env.read_text().replace(BRIDGE_EPOCH, "b" * 32))
+    else:
+        bridge_env.write_text(bridge_env.read_text().replace("pid=413", "pid=414"))
+    with pytest.raises(errors.ToolError) as refused:
+        session.write_notes(TARGET, NOTES, "merge")
+    assert refused.value.category == ("operation_unsafe" if wrong == "other-load" else "note_plane_unavailable")
+    assert spool.sent == [] and control.calls == []
+    assert spool.project_epoch == BRIDGE_EPOCH
+
+
+@pytest.mark.parametrize("lost", ["missing", "stale", "legacy", "two-instances"])
+def test_bound_session_cannot_downgrade_to_controller_only(bridge_env, lost):
+    control = selected_channel_control()
+    session, _ = make_session(control=control)
+    session._require_write_host("save_project")
+    if lost == "missing":
+        bridge_env.unlink()
+    elif lost == "stale":
+        write_heartbeat(bridge_env, unix_time=int(time.time()) - 600)
+    elif lost == "legacy":
+        bridge_env.write_text(bridge_env.read_text().replace(f"project_epoch={BRIDGE_EPOCH}", ""))
+    else:
+        bridge_env.write_text(bridge_env.read_text().replace("instances=1", "instances=2"))
+    with pytest.raises(errors.ToolError) as refused:
+        session.save_project()
+    assert refused.value.category == "note_plane_unavailable"
+    assert not control.calls and session.transport.project_epoch == BRIDGE_EPOCH
+
+
+def test_write_binds_epoch_before_controller_confirmation(bridge_env):
+    control = selected_channel_control()
+    session, _ = make_session(control=control)
+
+    def switch(_):
+        assert session.transport.project_epoch == BRIDGE_EPOCH
+        bridge_env.write_text(bridge_env.read_text().replace(BRIDGE_EPOCH, "b" * 32))
+        return HELLO.model_dump(mode="json")
+
+    control.handlers["ctl.hello"] = switch
+    session._require_write_host("write_notes")
+    assert session.transport.project_epoch == BRIDGE_EPOCH
+    with pytest.raises(errors.ToolError, match="original project"):
+        session._require_write_host("write_notes")
 
 
 def test_ping_gates_only_the_first_use(monkeypatch, tmp_path, bridge_env, no_reload):
@@ -180,20 +320,38 @@ def test_ping_gates_only_the_first_use(monkeypatch, tmp_path, bridge_env, no_rel
 
 
 def test_bridge_clear_spools_clear_notes(monkeypatch, tmp_path, bridge_env, no_reload):
-    project = project_flp(monkeypatch, tmp_path, file_notes=0)
+    project = project_flp(monkeypatch, tmp_path, file_notes=1)
     spool = FakeSpool(
         responses={
             "ping": PING_OK,
             "clear_notes": SpoolResponse(id=0, ok=True, op="clear_notes", notes_written=0),
         }
     )
-    session, store = make_session(control=selected_channel_control(0), transport=spool, project=project)
+    control = selected_channel_control(0)
+    control.handlers["patterns.patternMax"] = lambda args: 1
+    session, store = make_session(control=control, transport=spool, project=project)
 
-    result = session.clear_notes(TARGET)
+    (result,) = session.clear_pattern(TARGET.pattern)
 
     assert result.total == 0
     assert spool.sent == [("ping", {}), ("clear_notes", {"target": TARGET})]
     assert store.writes[0][2:] == ([], "replace", "bridge", 2)
+    assert no_reload == []
+
+
+def test_clear_refuses_a_positive_ack_when_the_saved_roll_still_has_notes(monkeypatch, tmp_path, bridge_env, no_reload):
+    project = project_flp(monkeypatch, tmp_path, file_notes=1)
+    control = fl_saves_to(selected_channel_control(0), project)
+    spool = FakeSpool(responses={
+        "ping": PING_OK,
+        "clear_notes": SpoolResponse(id=0, ok=True, op="clear_notes", notes_written=0),
+    })
+    session, _ = make_session(control=control, transport=spool, project=project)
+    with pytest.raises(WriteRejected, match="empty") as failure:
+        session.write_notes(TARGET, [], "replace")
+    assert not failure.value.retryable
+    assert len(session.read_notes(TARGET)) == 1
+    assert [op for op, _ in spool.sent] == ["ping", "clear_notes"]
     assert no_reload == []
 
 
@@ -419,18 +577,19 @@ def test_channel_selection_readback_mismatch_refuses_before_bridge_command(
     assert spool.sent == [("ping", {})]
 
 
-def test_wire_down_cannot_prove_the_channel_routes_project_write(
+def test_wire_down_cannot_authorize_a_project_write(
     monkeypatch, tmp_path, bridge_env, no_reload
 ):
     """R2 §3.2: the bridge cannot see its own channel (heartbeat chan=-1) and
     with the wire down nobody can - correctness beats liveness."""
-    monkeypatch.setattr(flp, "write_notes", lambda path, notes, *, pattern, channel, mode: list(notes))
+    monkeypatch.setattr(flp, "write_notes", lambda *a, **kw: pytest.fail("touched the song"))
     spool = FakeSpool(responses={"ping": PING_OK})
     session, _ = make_session(control=None, transport=spool, project=template_copy(tmp_path))
 
-    session.write_notes(TARGET, NOTES, "merge")
-    assert routed(session) == "project-write"
-    assert spool.sent == []
+    with pytest.raises(errors.ToolError) as refusal:
+        session.write_notes(TARGET, NOTES, "merge")
+    assert refusal.value.category == "control_plane_unavailable"
+    assert spool.sent == no_reload == []
 
 
 def test_profile_live_channel_targeting_widens_eligibility(monkeypatch, tmp_path, bridge_env, no_reload):
@@ -448,9 +607,9 @@ def test_profile_live_channel_targeting_widens_eligibility(monkeypatch, tmp_path
         ),
         transport=spool,
         project=project,
-        profile=LIVE_PROFILE,
     )
 
+    assert session.profile.capabilities.channel_targeting_live
     session.write_notes(TARGET, NOTES, "merge")
     assert routed(session) == "bridge"
 
@@ -463,9 +622,11 @@ def test_prewarm_closes_the_breaker_before_the_first_bridge_write(
 ):
     project = project_flp(monkeypatch, tmp_path)
     spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK})
-    session, _ = make_session(control=selected_channel_control(0), transport=spool, project=project)
+    control = selected_channel_control(0)
+    session, _ = make_session(control=control, transport=spool, project=project)
 
     session.prewarm()
+    assert control.frames == []  # prewarm only needs the Bridge, never the MIDI ports
 
     assert session.breaker.closed is True
     session.write_notes(TARGET, NOTES, "merge")
@@ -773,6 +934,14 @@ def test_heartbeat_garbage_fails_closed(tmp_path):
     junk.write_text("unix_time=not-a-number\nproto=soon\nnoise\n", encoding="utf-8")
     hb = read_heartbeat(junk)
     assert hb.age == math.inf and hb.proto is None
+
+
+@pytest.mark.parametrize("stamp", [b"-1", b"99999999", b"7" * 400, b"\xff"])
+def test_corrupt_heartbeat_cannot_stay_live_forever(tmp_path, stamp):
+    path = tmp_path / "hb.txt"
+    path.write_bytes(b"proto=2\nabi=ok\nrender_rate=1\nunix_time=" + stamp + b"\n")
+    hb = read_heartbeat(path, clock=lambda: 100.0)
+    assert hb.age == math.inf and hb.at is None
 
 
 def test_heartbeat_minus_one_context_means_unknown(tmp_path):

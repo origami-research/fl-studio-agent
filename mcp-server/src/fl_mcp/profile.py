@@ -6,29 +6,31 @@ from FL's own RTTI, the dispatcher surface, the live-probe verdicts, the file
 format facts. This module is the runtime loader for that document, and the
 single home the hardcoded constants migrate into (docs/27 §4).
 
-Loader precedence (each step logged when it loses):
+Offline loader precedence (live sessions prefer a matched package over the spool):
 
     FLMCP_PROFILE env var           - explicit override, fails loudly if bad
     <spool>/profile.json            - the per-install profile discovery wrote
     packaged profiles/ matching     - the checked-in baseline for the detected
       the installed FL version        FL version
-    BUILTIN_FALLBACK                - the constants compiled into this tree
-                                      (gathered from bridge_core.h,
-                                      probe_safety.h, flpaths.py, make_fst.py,
-                                      flpkit), with a logged warning naming
-                                      every fact that fell back
+    BUILTIN_FALLBACK                - offline facts from the original packaged
+                                      profile, with separate provenance and a
+                                      warning naming each fact
 
 Everything is a frozen dataclass: a profile is evidence, not state.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import platform
 import plistlib
-from dataclasses import dataclass, field
+import stat
+import sys
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field, replace
 from importlib import resources
 from pathlib import Path
 from xml.parsers.expat import ExpatError
@@ -53,6 +55,7 @@ class ProfileMeta:
     generated: str  # ISO-8601 timestamp of the discovery run
     engine_dylib_sha256: str  # of the shipped (fat) FLEngine_x64.dylib
     sources: tuple[str, ...]  # e.g. ("rtti", "vmt", "live-probe")
+    launcher_sha256: str | None = None  # Windows also has a distinct FL64.exe
 
 
 @dataclass(frozen=True)
@@ -159,12 +162,15 @@ class FLBuild:
     version: str
     build: int
     arch: str
+    system: str = "macOS"
 
     def label(self) -> str:
         return f"FL {self.version} build {self.build} ({self.arch})"
 
     def matches(self, meta: ProfileMeta) -> bool:
-        return (self.version, self.build, self.arch) == (meta.fl_version, meta.fl_build, meta.arch)
+        return (self.version, self.build, self.arch, self.system) == (
+            meta.fl_version, meta.fl_build, meta.arch, meta.os.partition(" ")[0],
+        )
 
 
 def _arch() -> str:
@@ -181,6 +187,10 @@ def _addr(value: object) -> int:
     raise ProfileError(f"not an address: {value!r}")
 
 
+def _wrapper_field(raw: dict) -> FstFieldFact:
+    return FstFieldFact(offset=int(raw["offset"]), value=int(raw["value"]))
+
+
 def parse_profile(doc: dict) -> CapabilityProfile:
     """Validate + freeze one profile document (the §A1 schema)."""
     version = doc.get("profile_version") if isinstance(doc, dict) else None
@@ -195,6 +205,7 @@ def parse_profile(doc: dict) -> CapabilityProfile:
             generated=str(doc["meta"]["generated"]),
             engine_dylib_sha256=str(doc["meta"]["engine_dylib_sha256"]),
             sources=tuple(doc["meta"]["sources"]),
+            launcher_sha256=doc["meta"].get("launcher_sha256"),
         )
         d = doc["dispatcher"]
         dispatcher = DispatcherFacts(
@@ -235,14 +246,8 @@ def parse_profile(doc: dict) -> CapabilityProfile:
         fst = FstFacts(
             version_string=str(doc["fst"]["version_string"]),
             wrapper_bytes=int(doc["fst"]["wrapper_bytes"]),
-            wrapper_kind=FstFieldFact(
-                offset=int(doc["fst"]["wrapper_kind"]["offset"]),
-                value=int(doc["fst"]["wrapper_kind"]["value"]),
-            ),
-            wrapper_generator=FstFieldFact(
-                offset=int(doc["fst"]["wrapper_generator"]["offset"]),
-                value=int(doc["fst"]["wrapper_generator"]["value"]),
-            ),
+            wrapper_kind=_wrapper_field(doc["fst"]["wrapper_kind"]),
+            wrapper_generator=_wrapper_field(doc["fst"]["wrapper_generator"]),
         )
         capabilities = ProfileCapabilities(
             note_readback_live=bool(doc["capabilities"]["note_readback_live"]),
@@ -275,82 +280,46 @@ def parse_profile(doc: dict) -> CapabilityProfile:
 
 
 def profile_to_dict(profile: CapabilityProfile) -> dict:
-    """The inverse of parse_profile: the §A1 JSON document (round-trip exact)."""
+    """Encode the §A1 document, converting only fields with a distinct wire shape."""
+    meta = asdict(profile.meta)
+    meta["sources"] = list(profile.meta.sources)
+    if not profile.meta.launcher_sha256:
+        del meta["launcher_sha256"]
+    dispatcher = asdict(profile.dispatcher)
+    for key in ("host_dispatcher_addr", "jump_table_addr"):
+        dispatcher[key] = hex(dispatcher[key])
+    dispatcher["inert_in_range"] = list(profile.dispatcher.inert_in_range)
+    dispatcher["unsafe"] = [{"id": uid, **fact} for uid, fact in sorted(dispatcher["unsafe"].items())]
+    flp = asdict(profile.flp)
+    flp["event_size_overrides"] = {str(k): v for k, v in profile.flp.event_size_overrides.items()}
     return {
         "profile_version": PROFILE_VERSION,
-        "meta": {
-            "fl_version": profile.meta.fl_version,
-            "fl_build": profile.meta.fl_build,
-            "arch": profile.meta.arch,
-            "os": profile.meta.os,
-            "generated": profile.meta.generated,
-            "engine_dylib_sha256": profile.meta.engine_dylib_sha256,
-            "sources": list(profile.meta.sources),
-        },
+        "meta": meta,
         "ppq": {"source": "flp_header_u16_at_4", "default": profile.ppq_default},
-        "dispatcher": {
-            "vmt_first_method_offset": profile.dispatcher.vmt_first_method_offset,
-            "host_dispatcher_addr": hex(profile.dispatcher.host_dispatcher_addr),
-            "jump_table_addr": hex(profile.dispatcher.jump_table_addr),
-            "handled_max_id": profile.dispatcher.handled_max_id,
-            "inert_in_range": list(profile.dispatcher.inert_in_range),
-            "unsafe": [
-                {"id": uid, "hazard": u.hazard, "evidence": u.evidence}
-                for uid, u in sorted(profile.dispatcher.unsafe.items())
-            ],
-        },
-        "getters": [
-            {"id": g.id, "name": g.name, "convention": g.convention, "median_ns": g.median_ns}
-            for g in profile.getters
-        ],
+        "dispatcher": dispatcher,
+        "getters": [asdict(g) for g in profile.getters],
         "push_events": sorted(profile.push_events),
-        "tick": {
-            "mean_ms": profile.tick.mean_ms,
-            "max_ms": profile.tick.max_ms,
-            "frontmost_required": profile.tick.frontmost_required,
-        },
+        "tick": asdict(profile.tick),
         "structs": {
-            name: {
-                "size": s.size,
-                "fields": [{"name": f.name, "offset": f.offset, "type": f.type} for f in s.fields],
-            }
-            for name, s in profile.structs.items()
+            name: {"size": layout.size, "fields": [asdict(f) for f in layout.fields]}
+            for name, layout in profile.structs.items()
         },
-        "flp": {
-            "event_size_overrides": {str(k): v for k, v in profile.flp.event_size_overrides.items()},
-            "playlist_stride": profile.flp.playlist_stride,
-            "note_flags_default": profile.flp.note_flags_default,
-        },
-        "fst": {
-            "version_string": profile.fst.version_string,
-            "wrapper_bytes": profile.fst.wrapper_bytes,
-            "wrapper_kind": {
-                "offset": profile.fst.wrapper_kind.offset,
-                "value": profile.fst.wrapper_kind.value,
-            },
-            "wrapper_generator": {
-                "offset": profile.fst.wrapper_generator.offset,
-                "value": profile.fst.wrapper_generator.value,
-            },
-        },
+        "flp": flp,
+        "fst": asdict(profile.fst),
         "spool_roots": list(profile.spool_roots),
-        "capabilities": {
-            "note_readback_live": profile.capabilities.note_readback_live,
-            "pattern_targeting_live": profile.capabilities.pattern_targeting_live,
-            "channel_targeting_live": profile.capabilities.channel_targeting_live,
-            "score_edit_push": profile.capabilities.score_edit_push,
-        },
+        "capabilities": asdict(profile.capabilities),
     }
 
 
-# --- BUILTIN_FALLBACK: the constants compiled into this tree -----------------
-#
-# Verbatim from where each fact is hardcoded today; the drift-alarm test
-# (test_profile.py::test_builtin_fallback_matches_packaged) pins this block
-# against the packaged FL 2026 profile until the source constants are deleted.
-# When load_profile() lands here, none of these facts were verified against the
-# INSTALLED FL - that is what the warning says.
+# Offline defaults must not acquire live evidence from the installation,
+# spool or signed catalog. Load only the reviewed package resource here.
+def _offline_profile() -> CapabilityProfile:
+    path = resources.files(__package__) / "profiles" / "fl-26.1.5-5384-arm64.json"
+    baseline = parse_profile(json.loads(path.read_text(encoding="utf-8")))
+    return replace(baseline, meta=replace(baseline.meta, sources=("builtin-fallback",)))
 
+
+BUILTIN_FALLBACK = _offline_profile()
 _FALLBACK_FACTS = {
     # fact name -> (value summary, where the constant lives today)
     "dispatcher.handled_max_id": ("109", "native/abi/fl_dispatch_ledger.h kHandledMaxId"),
@@ -365,120 +334,6 @@ _FALLBACK_FACTS = {
     "spool_roots": ("Piano roll scripts[/FLMCP]", "fl_mcp/fl/paths.py SPOOL_SUBDIRS"),
     "capabilities+tick": ("probe verdicts of 2026-08-30", "native/probe/PROBE_VERDICT_2026-08-30.md"),
 }
-
-_SDK_NOTE_FIELDS = (
-    # (name, offset, rtti type) - offsets/types as FL 2026's own record RTTI
-    # states them; names follow the licensed SDK declaration order.
-    ("Position", 0, "LongInt"),
-    ("Length", 4, "LongInt"),
-    ("Pan", 8, "LongInt"),
-    ("Vol", 12, "Single"),  # the header says int; FL's RTTI says Single (BRIDGE_FINDINGS.md)
-    ("Note", 16, "SmallInt"),
-    ("Color", 18, "SmallInt"),
-    ("Pitch", 20, "LongInt"),
-    ("FCut", 24, "Single"),
-    ("FRes", 28, "Single"),
-)
-
-_SDK_NOTES_FIELDS = (
-    ("Target", 0, "LongInt"),
-    ("Flags", 4, "LongInt"),
-    ("PatNum", 8, "LongInt"),
-    ("ChanNum", 12, "LongInt"),
-    ("Count", 16, "LongInt"),
-    ("NoteParams", 20, "array"),
-)
-
-_SDK_PLUGINFO_FIELDS = (
-    ("SDKVersion", 0, "LongInt"),
-    ("LongName", 4, "PChar"),
-    ("ShortName", 12, "PChar"),
-    ("Flags", 20, "LongInt"),
-    ("NumParams", 24, "LongInt"),
-    ("DefPoly", 28, "LongInt"),
-    ("NumOutCtrls", 32, "LongInt"),
-    ("NumOutVoices", 36, "LongInt"),
-    ("Reserved", 40, "array"),
-)
-
-
-def _layout(size: int, triples: tuple[tuple[str, int, str], ...]) -> StructLayout:
-    return StructLayout(size=size, fields=tuple(StructField(n, o, t) for n, o, t in triples))
-
-
-BUILTIN_FALLBACK = CapabilityProfile(
-    meta=ProfileMeta(
-        fl_version="26.1.5",
-        fl_build=5384,
-        arch="arm64",
-        os="macOS 26.5.1",
-        generated="2026-08-30T00:00:00Z",
-        engine_dylib_sha256="68f08f4b533ce2c9b74ba118e040f3c3ae7ec647fb3bb6835b89df9cd25377fb",
-        sources=("builtin-fallback",),
-    ),
-    dispatcher=DispatcherFacts(
-        vmt_first_method_offset=200,
-        host_dispatcher_addr=0x427BC0,
-        jump_table_addr=0x42DA00,
-        handled_max_id=109,
-        inert_in_range=(39, 62, 63, 64, 102),
-        unsafe={
-            94: UnsafeFact(
-                hazard="crashes_host",
-                evidence="native/probe/evidence-2026-08-30/crash-id94.log",
-            ),
-            99: UnsafeFact(
-                hazard="hangs_host",
-                evidence="native/probe/PROBE_VERDICT_2026-08-30.md",
-            ),
-        },
-    ),
-    structs={
-        "TNoteParams": _layout(32, _SDK_NOTE_FIELDS),
-        "TNotesParams": _layout(52, _SDK_NOTES_FIELDS),
-        "TFruityPlugInfo": _layout(160, _SDK_PLUGINFO_FIELDS),
-    },
-    getters=(
-        GetterFact(36, "FHD_GetMixingTime", "guarded_buffer", 0),
-        GetterFact(37, "FHD_GetPlaybackTime", "guarded_buffer", 0),
-        GetterFact(38, "FHD_GetSelTime", "guarded_buffer", 0),
-        GetterFact(39, "FHD_GetTimeMul", "index_only", 0),
-        GetterFact(61, "FHD_GetProjectInfo", "returns_pointer", 0),
-        GetterFact(76, "FHD_GetContextInfo", "index_only", 0),
-        GetterFact(84, "FHD_GetColorRGBValue", "index_only", 0),
-    ),
-    push_events=frozenset(
-        {
-            "FPD_SetPlaying",
-            "FPD_SongPosChanged",
-            "FPD_SetFocus",
-            "FPD_ContextInfoChanged",
-            "FPD_RoutingChanged",
-            "FPD_ProjLoaded",
-            "FPD_PluginLoaded",
-            "FPD_ColorsHaveChanged",
-            "FPD_SetTimeSig",
-            "FPD_SetSampleRate",
-            "FPD_SetBlockSize",
-        }
-    ),
-    flp=FlpFacts(event_size_overrides={172: 1}, playlist_stride=88, note_flags_default=0x4000),
-    fst=FstFacts(
-        version_string="11.5.5",
-        wrapper_bytes=52,
-        wrapper_kind=FstFieldFact(offset=8, value=2),
-        wrapper_generator=FstFieldFact(offset=16, value=16),
-    ),
-    ppq_default=96,
-    capabilities=ProfileCapabilities(
-        note_readback_live=False,
-        pattern_targeting_live=True,
-        channel_targeting_live=True,
-        score_edit_push=False,
-    ),
-    tick=TickFacts(mean_ms=8.7, max_ms=30.5, frontmost_required=True),
-    spool_roots=flpaths.SPOOL_SUBDIRS,
-)
 
 
 # --- the loader --------------------------------------------------------------
@@ -507,14 +362,81 @@ def _spool_profile_path() -> Path | None:
     return None
 
 
-def detect_fl_version() -> FLBuild | None:
-    """Installed FL version, build, and process architecture from Info.plist.
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
-    CFBundleShortVersionString is "26.1.5.5384": three version components and
-    the build number. Returns None when there is no readable FL install -
-    never guesses.
+
+def _windows_build(app: Path) -> FLBuild | None:
+    """Identify the reviewed x64 pair without executing or loading either binary.
+
+    The launcher can survive a partial update. Check the sibling engine too.
+    An unrecognized pair must never reach the offline or macOS fallback.
     """
-    return build_from_plist(flpaths.fl_app() / "Contents" / "Info.plist", _arch())
+    if app.name.lower() != "fl64.exe":
+        return None
+    engine = app.with_name("FLEngine_x64.dll")
+    try:
+        before = _file_stamp(app), _file_stamp(engine)
+        pair = _file_sha256(app), _file_sha256(engine)
+        if before != (_file_stamp(app), _file_stamp(engine)):
+            return None
+        return windows_pair_build(*pair, _approved_profiles())
+    except (OSError, ProfileError):
+        return None
+
+
+def windows_pair_build(launcher_hash: str, engine_hash: str, catalog: dict[str, dict]) -> FLBuild | None:
+    """An exact pair must identify a single reviewed Windows installation."""
+    matches = []
+    for doc in catalog.values():
+        meta = parse_profile(doc).meta
+        if (meta.os, meta.arch, meta.launcher_sha256, meta.engine_dylib_sha256) == (
+            "Windows", "x86_64", launcher_hash, engine_hash,
+        ):
+            matches.append(FLBuild(meta.fl_version, meta.fl_build, meta.arch, meta.os))
+    if len(matches) > 1:
+        raise ProfileError("Ambiguous Windows binary pair")
+    return matches[0] if matches else None
+
+
+def _file_stamp(path: Path) -> tuple[int, ...]:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        raise OSError("Expected an ordinary engine file")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _mac_digest(engine: Path) -> str:
+    """Read the bytes each time. An in-place rewrite can preserve every stamp field."""
+    stamp = _file_stamp(engine)
+    digest = _file_sha256(engine)
+    if _file_stamp(engine) != stamp:
+        raise OSError("Engine changed while reading")
+    return digest
+
+
+def detect_fl_version() -> FLBuild | None:
+    """Resolve a Windows binary pair or the requested slice of a Mac bundle."""
+    app = flpaths.fl_app()
+    if sys.platform == "win32":
+        return _windows_build(app)
+    contents = app / "Contents"
+    plist = contents / "Info.plist"
+    engine = contents / "Libs" / "FLEngine_x64.dylib"
+    try:
+        revision = _file_stamp(plist)
+        build = build_from_plist(plist, _arch())
+        if build is None:
+            return None
+        # Keep an unknown build number for diagnostics. A known version string
+        # cannot vouch for a missing, replaced or partially upgraded library.
+        approved = _approved_match(build)
+        if approved is not None and _mac_digest(engine) != approved.meta.engine_dylib_sha256:
+            return None
+        return build if revision == _file_stamp(plist) else None
+    except OSError:
+        return None
 
 
 def build_from_plist(plist: Path, arch: str) -> FLBuild | None:
@@ -542,22 +464,41 @@ def packaged_profiles() -> dict[str, dict]:
     return out
 
 
-def _packaged_match(build: FLBuild) -> CapabilityProfile | None:
-    for name, doc in sorted(packaged_profiles().items()):
+_pinned_profiles: ContextVar[dict | None] = ContextVar("pinned_profiles", default=None)
+
+
+def _approved_profiles() -> dict[str, dict]:
+    # Catalog verification belongs to the host. The confined SDK needs
+    # profile types without loading the host's native verifier at startup.
+    from fl_mcp import catalog
+
+    pinned = _pinned_profiles.get()
+    return pinned if pinned is not None else catalog.current(packaged_profiles())[1]
+
+
+def _approved_match(build: FLBuild) -> CapabilityProfile | None:
+    found = None
+    for name, doc in sorted(_approved_profiles().items()):
         try:
             profile = parse_profile(doc)
         except ProfileError as exc:
             log.warning("packaged profile %s is malformed, skipping: %s", name, exc)
             continue
         if build.matches(profile.meta):
-            log.info("capability profile: packaged %s (%s)", name, build.label())
-            return profile
-    return None
+            if profile.meta.sources == BUILTIN_FALLBACK.meta.sources:
+                return None
+            if found is not None:
+                log.warning("ambiguous packaged profiles for %s", build.label())
+                return None
+            found = profile
+    return found
 
 
-def load_profile() -> CapabilityProfile:
-    """FLMCP_PROFILE env > <spool>/profile.json > packaged profile matching the
-    installed FL version > BUILTIN_FALLBACK with a warning naming each fallback."""
+def load_profile(*, live: bool = False) -> CapabilityProfile:
+    """Load offline evidence, preferring a reviewed package over spool data when live.
+
+    A live caller must separately authorize the returned facts with check_build.
+    """
     override = os.environ.get("FLMCP_PROFILE")
     if override:
         # An explicit override that does not load is an error, never a fallback:
@@ -566,8 +507,12 @@ def load_profile() -> CapabilityProfile:
         log.info("capability profile: FLMCP_PROFILE=%s", override)
         return profile
 
-    detected = detect_fl_version()
-    build = _normalise_build(detected) if detected is not None else None
+    build = detect_fl_version()
+    # A stale local research profile must not strand a working installation.
+    # Explicit overrides remain visible and must independently pass check_build.
+    approved = _approved_match(build) if build else None
+    if live and approved is not None:
+        return approved
     spool_path = _spool_profile_path()
     if spool_path is not None:
         try:
@@ -580,10 +525,8 @@ def load_profile() -> CapabilityProfile:
                 return profile
             log.warning("ignoring spool profile %s for a different build than %s", spool_path, build.label())
 
-    if build is not None:
-        profile = _packaged_match(build)
-        if profile is not None:
-            return profile
+    if approved is not None:
+        return approved
 
     for fact, (value, home) in _FALLBACK_FACTS.items():
         log.warning("capability profile fallback: %s = %s (hardcoded in %s, unverified on this install)",
@@ -597,34 +540,66 @@ def load_profile() -> CapabilityProfile:
     return BUILTIN_FALLBACK
 
 
-def _normalise_build(value: FLBuild | tuple[str, int] | tuple[str, int, str]) -> FLBuild:
-    """Accept the former test seam while all production detection carries arch."""
-    if isinstance(value, FLBuild):
-        return value
-    if len(value) == 2:
-        return FLBuild(value[0], value[1], _arch())
-    return FLBuild(value[0], value[1], value[2])
+@dataclass(frozen=True)
+class BuildCheck:
+    supported: bool
+    detail: str
+    build: int | None = None
 
 
-def profile_gate() -> tuple[bool, str]:
-    """Whether the running install exactly matches a shipped profile.
+def profile_gate(active: CapabilityProfile | None = None) -> tuple[bool, str]:
+    check = check_build(active)
+    return check.supported, check.detail
 
-    Overrides and fallback profiles are useful for development research, but do
-    not prove a production session's ABI. Session mode therefore uses this
-    narrow gate before it can touch the live host.
+
+def check_build(active: CapabilityProfile | None = None) -> BuildCheck:
+    """Require a known installation and, for a session, its original profile.
+
+    Offline callers may still load profiles without an installation. Only
+    positive, matching evidence may authorize a live operation.
     """
-    detected = detect_fl_version()
-    if detected is None:
+    from fl_mcp import catalog
+
+    # Resolve both the on-disk identity and the original session against
+    # one view. An approval arriving during detection must not substitute
+    # for the digest check that an unknown Mac bundle would have skipped.
+    packaged = packaged_profiles()
+    generation, docs = catalog.current(packaged)
+    if generation == -1:
+        return BuildCheck(False, "FL compatibility data unavailable. Re-check the connection.")
+    token = _pinned_profiles.set(docs)
+    try:
+        check = _check_pinned(active)
+    finally:
+        _pinned_profiles.reset(token)
+    if check.supported and generation is not None and catalog.current(packaged) != (generation, docs):
+        return BuildCheck(False, "FL compatibility data changed. Re-check the connection.")
+    return check
+
+
+def _check_pinned(active: CapabilityProfile | None) -> BuildCheck:
+    build = detect_fl_version()
+    if build is None:
+        if sys.platform == "win32":
+            # An install outside Program Files can answer MIDI even when the
+            # default path is absent. Offline profile loading is independent.
+            return BuildCheck(
+                False, "unsupported FL build (cannot verify Windows FL64.exe and FLEngine_x64.dll together). "
+                "For a custom install, set FL_APP to the full path to FL64.exe."
+            )
         if (flpaths.fl_app() / "Contents").is_dir():
-            return False, "unsupported FL build (could not read the installed app version)"
-        # No install is not an unknown build. Offline development and test
-        # sessions have no host to protect; a running FL install always yields
-        # an identity before session mode can make a live call.
-        return True, "FL build not detected"
-    build = _normalise_build(detected)
-    if _packaged_match(build) is not None:
-        return True, build.label()
-    return False, f"unsupported {build.label()}"
+            return BuildCheck(False, "unsupported FL build (could not verify the installed app version and engine together)")
+        return BuildCheck(False, "unsupported FL build (no FL Studio application detected)")
+    approved = _approved_match(build)
+    if approved is None:
+        return BuildCheck(False, f"unsupported {build.label()}", build.build if build.build > 0 else None)
+    # A local profile may be studied offline. Copying a catalog identity onto
+    # new layouts or capabilities cannot authorize those facts for live use.
+    if active is not None and active != approved:
+        return BuildCheck(
+            False, f"unsupported FL build for this session ({build.label()} does not match its profile)", build.build
+        )
+    return BuildCheck(True, build.label(), build.build)
 
 
 # Written by fl-mcp-install --bridge beside the library; same text as profile_detail.
@@ -642,6 +617,7 @@ def installed_bridge_build() -> str | None:
 
 __all__ = [
     "BUILTIN_FALLBACK",
+    "BuildCheck",
     "CapabilityProfile",
     "DispatcherFacts",
     "FLBuild",
@@ -656,6 +632,7 @@ __all__ = [
     "StructLayout",
     "TickFacts",
     "UnsafeFact",
+    "check_build",
     "detect_fl_version",
     "installed_bridge_build",
     "load_profile",
@@ -663,4 +640,5 @@ __all__ = [
     "parse_profile",
     "profile_gate",
     "profile_to_dict",
+    "windows_pair_build",
 ]

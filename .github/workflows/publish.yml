@@ -4,8 +4,8 @@ name: publish
 # after the release commit is merged. It rebuilds the public mirror from a fresh
 # mirror clone of this repository and runs scripts/oss/publish-public-mirror.sh,
 # which verifies that mirror in the same run (the full suite, the macOS sandbox
-# tests and the Bridge build need macOS), uploads to PyPI, reads it back, pushes
-# the public main and tag, and waits for the public release workflow.
+# tests and the Bridge build need macOS), pushes main and the tag, verifies
+# both public Bridges, uploads to PyPI and waits for smoke and registration.
 #
 # Secrets (repository Actions secrets, never printed):
 #   PYPI_API_TOKEN       the PyPI token for fl-studio-agent
@@ -18,8 +18,14 @@ on:
       tag:
         description: version tag to publish, matching mcp-server/pyproject.toml, e.g. v0.1.5
         required: true
+      commit:
+        description: Full commit ID of the reviewed public mirror
+        required: true
+      wheel_sha256:
+        description: SHA-256 of the reviewed wheel pinned by Desktop
+        required: true
       resume:
-        description: finish a run that stopped after the PyPI upload
+        description: finish an interrupted publication of the same commit
         type: boolean
         default: false
 
@@ -32,18 +38,22 @@ concurrency:
 
 jobs:
   publish:
-    if: github.repository == 'origami-research/fl-studio-mcp'
+    if: github.repository == 'origami-research/fl-studio-mcp' && github.ref == 'refs/heads/main'
     runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@v5
+      - name: Rehearse interrupted publication offline
+        run: bash scripts/oss/test-publish.sh
       - name: Publish
         env:
           TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+          WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
           RESUME: ${{ inputs.resume && '--resume' || '' }}
           OSS_PRIVATE_REMOTE: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
           GH_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
@@ -54,4 +64,5 @@ jobs:
           [ -z "$GH_TOKEN" ] || gh auth setup-git
           scripts/oss/build-public-mirror.sh "$RUNNER_TEMP/mirror.git"
           scripts/oss/publish-public-mirror.sh --repo origami-research/fl-studio-agent --tag "$TAG" \
+            --commit "$COMMIT" --wheel-sha256 "$WHEEL_SHA256" \
             --mirror "$RUNNER_TEMP/mirror.git" --i-approve-publication $RESUME

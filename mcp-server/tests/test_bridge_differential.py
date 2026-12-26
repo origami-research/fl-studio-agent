@@ -6,8 +6,7 @@ mock host as the C++ unit test and prints what FL would have received).
 This is the seam where the two languages drift - field names, zero-padding,
 nesting, unit conversion - so nothing here is faked on either side.
 
-Skipped (not failed) when the shim is not built; local builds are the gate
-(GitHub Actions is dead):
+The release verifier builds and requires the shim. To run it locally:
 
     cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
     cmake --build native/build --target bridge_spool_cli
@@ -24,6 +23,7 @@ import pytest
 
 from fl_mcp.core.carriers.spool import SpoolCarrier, read_json
 from fl_mcp.core.transport import Transport
+from fl_mcp.errors import ToolError
 
 NPF_EMPTY_FIRST = 1  # licensed SDK note-parameter flags
 
@@ -54,6 +54,7 @@ def test_real_spool_is_consumed_by_bridge_core(tmp_path):
     root = tmp_path / "Documents/Image-Line/FL Studio/Settings/Piano roll scripts/FLMCP"
     spool = Transport([SpoolCarrier(root)], roots=[root])
 
+    spool.bind_project("a" * 32)
     # "C4" resolves server-side; the bridge must only ever see the int.
     add = spool.send(
         "add_notes",
@@ -117,14 +118,29 @@ def test_real_spool_is_consumed_by_bridge_core(tmp_path):
     assert drain(tmp_path) == []
 
 
-def test_cancelled_command_is_never_applied(tmp_path):
-    """A server-side timeout tombstones the command; the bridge must skip it
-    without claiming it, exactly like the pyscript."""
+@pytest.mark.parametrize("op", ["ping", "clear_notes"])
+@pytest.mark.parametrize("reply_lost", [False, True])
+def test_timeout_stops_queued_copies_without_claiming_the_edit_was_cancelled(tmp_path, op, reply_lost):
+    """Whether FL ran before timeout is unknowable to the client. Never replay either case."""
     root = tmp_path / "Documents/Image-Line/FL Studio/Settings/Piano roll scripts/FLMCP"
     spool = Transport([SpoolCarrier(root)], roots=[root])
-    cmd = spool.send("ping")
-    with pytest.raises(Exception, match="cancelled"):
+    spool.bind_project("a" * 32)
+    cmd = spool.send(op, target=TARGET) if op == "clear_notes" else spool.send(op)
+    filename = f"{cmd.id:06d}.json"
+    if reply_lost:
+        applied, = drain(tmp_path)
+        assert (applied["id"], applied["op"], applied["ok"]) == (cmd.id, op, True)
+        (root / "responses" / filename).unlink()
+
+    with pytest.raises(ToolError, match="may still take effect") as error:
         spool.await_response(cmd, timeout=0.01)
 
+    assert error.value.category == "note_plane_unavailable"
+    assert error.value.retryable is (op == "ping")
+    assert read_json(root / "commands" / filename) == {"consumed": True, "id": cmd.id}
     assert drain(tmp_path) == []
-    assert read_json(root / "consumed.json") is None
+    ledger = read_json(root / "consumed.json")
+    if reply_lost:
+        assert ledger["ids"] == [cmd.id]
+    else:
+        assert ledger is None

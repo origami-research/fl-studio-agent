@@ -1,7 +1,7 @@
 """Tests for install.configure_midi() reg.xml editing.
 
-Covers the safety contract: idempotent, normalizes both ports, never edits
-outside the FLMCP keys, and WARNs (never corrupts) on unexpected shapes -
+Covers the safety contract: idempotent, normalizes both ports, preserves unrelated
+settings, and WARNs (never corrupts) on unexpected shapes -
 including the reproduced cross-key overreach the audit flagged as CRITICAL.
 """
 
@@ -19,6 +19,9 @@ from fl_mcp.fl import install
 @pytest.fixture
 def reg(tmp_path, monkeypatch):
     p = tmp_path / "reg.xml"
+    # Exercise this XML fixture even on Windows or while the developer has FL open.
+    monkeypatch.setattr(install.sys, "platform", "darwin")
+    monkeypatch.setattr(install, "fl_process_running", lambda: False)
     monkeypatch.setattr(install, "reg_xml_path", lambda: p)
     return p
 
@@ -70,6 +73,32 @@ def test_fresh_insert(reg):
     assert f'<Value Name="Port" Type="2">{install.CONTROL_PORT}</Value>' in text
 
 
+def test_mac_setup_respects_disabled_global_midi(reg):
+    from fl_mcp.fl.device_plan import PlanError, _midi_xml
+
+    off = '<Value Name="Enable MIDI output" Type="2">0</Value>'
+    text = FRESH.replace('<Key Name="General">', '<Key Name="General">' + off)
+    reg.write_text(text, encoding="utf-8")
+    with pytest.raises(PlanError, match="MIDI") as problem:
+        _midi_xml(reg.read_bytes(), 26)
+    assert problem.value.code == "midi_disabled"
+    assert install.configure_midi().status != "OK"
+    assert reg.read_bytes() == text.encode()
+    assert not reg.with_name("reg.xml.bak").exists()
+
+
+def test_plan_initializes_missing_midi_output_idempotently(reg):
+    from fl_mcp.fl.device_plan import _midi_xml
+
+    original = FRESH.replace('<Key Name="General">', '<Key Name="General"><Value Name="Enable MIDI input" Type="2">0</Value>')
+    planned = _midi_xml(original.encode(), 26)
+    general = _values(planned, (*FL_26, "General"))
+    assert general["Enable MIDI input"] == "0"
+    assert general["Enable MIDI output"] == "1"
+    assert _midi_xml(planned, 26) == planned
+    assert not reg.exists()
+
+
 def test_turns_off_the_rack_filter_switch_that_hides_channels_after_a_placement(reg):
     """With it on, placing an audio clip leaves FL's rack on its "Audio clips"
     group, where no other channel can be selected for a note write."""
@@ -85,7 +114,9 @@ def test_creates_the_rack_option_key_fl_has_not_written(reg):
     assert install.configure_midi().status == "OK"
     text = reg.read_text()
     assert _values(text, (*FL_26, "General", "StepSeqForm")) == {"AutoSwitchChanFilter": "0"}
-    assert _values(text, (*FL_26, "General")) == {"Run counter": "122"}
+    assert _values(text, (*FL_26, "General")) == {
+        "Run counter": "122", "Enable MIDI output": "1",
+    }
     assert _values(text, (*FL_26, "General", "Unrelated")) == {}
 
 
@@ -165,8 +196,9 @@ def test_install_controller_copies_the_versioned_source(tmp_path, monkeypatch):
     settings.mkdir()
     monkeypatch.setattr(install, "fl_settings_dirs", lambda: [settings])
 
-    first = install.install_controller()
-    again = install.install_controller()
+    monkeypatch.setattr(install, "fl_process_running", lambda: False)
+    first = install.install_controller(install._controller_target(), defer=False)
+    again = install.install_controller(install._controller_target(), defer=False)
 
     installed = settings / "Hardware" / install.CONTROLLER_SUBDIR / install.CONTROLLER_FILENAME
     assert installed.read_bytes() == controller_script_bytes()
@@ -191,15 +223,16 @@ def test_rerun_leaves_an_assigned_reg_xml_and_its_backup_alone(reg):
     assert backup.read_text() == FRESH
 
 
-def _fake_fl(tmp_path, monkeypatch):
-    """An FL user-data tree under tmp_path with the Bridge step stubbed (it has its own tests)."""
+def _fake_fl(tmp_path, monkeypatch, *, stub_bridge=True):
+    """An isolated FL data tree. Only Bridge integration tests supply their own transport."""
     settings = tmp_path / "Image-Line" / "FL Studio" / "Settings"
     (settings / "Piano roll scripts").mkdir(parents=True)
     monkeypatch.setattr(install, "fl_settings_dirs", lambda: [settings])
     monkeypatch.setattr(install, "piano_roll_scripts_dir", lambda: settings / "Piano roll scripts")
     monkeypatch.setattr(install, "reg_xml_path", lambda: tmp_path / "missing-reg.xml")
     monkeypatch.setattr(install, "fl_process_running", lambda: False)
-    monkeypatch.setattr(install.bridge, "install_release", lambda: install.InstallStep(status="OK", detail="stub"))
+    if stub_bridge:
+        monkeypatch.setattr(install.bridge, "install_release", lambda: install.InstallStep(status="OK", detail="stub"))
     from fl_mcp import make_agent_project
 
     monkeypatch.setattr(make_agent_project.flpaths, "primary_settings_dir", lambda: settings)
@@ -219,7 +252,7 @@ def test_windows_install_checks_the_loopmidi_ports(tmp_path, monkeypatch):
 
     monkeypatch.setattr(wire, "windows_midi_control", missing)
 
-    step = install.install_all()["midi_ports"]
+    step = install.install_all(with_clients=False)["midi_ports"]
 
     assert step.status == "WARN"
     assert "FLMCP Req" in step.detail and "winget install TobiasErichsen.loopMIDI" in step.detail
@@ -233,21 +266,24 @@ def test_install_all_needs_only_the_installed_package(tmp_path, monkeypatch, cap
     (settings / "Piano roll scripts").mkdir(parents=True)
     monkeypatch.setattr(install, "fl_settings_dirs", lambda: [settings])
     monkeypatch.setattr(install, "piano_roll_scripts_dir", lambda: settings / "Piano roll scripts")
-    monkeypatch.setattr(install, "reg_xml_path", lambda: tmp_path / "missing-reg.xml")
+    (tmp_path / "reg.xml").write_text(FRESH, encoding="utf-8")
+    monkeypatch.setattr(install, "reg_xml_path", lambda: tmp_path / "reg.xml")
+    monkeypatch.setattr(install.sys, "platform", "darwin")
     monkeypatch.setattr(install, "fl_process_running", lambda: False)
 
     from fl_mcp import make_agent_project
 
     monkeypatch.setattr(make_agent_project.flpaths, "primary_settings_dir", lambda: settings)
     # The box pins its own Bridge DLL (provision.ps1), so session-install.ps1 passes --no-bridge.
-    install.main(["--json", "--no-bridge"])
+    install.main(["--json", "--no-bridge", "--no-clients"])
 
     steps = json.loads(capsys.readouterr().out)
     assert steps["agent_project"]["status"] == "OK"
     assert (tmp_path / "Projects" / "FLMCP Agent.flp").is_file()
     assert steps["note_script"]["status"] == "OK"
     assert steps["controller_script"]["status"] == "OK"
-    assert steps["midi_assignment"]["status"] == "WARN"
+    assert steps["midi_assignment"]["status"] == "OK"
+    assert (settings / "Hardware" / "FLMCP" / "device_FLMCP.py").read_bytes() == controller_script_bytes()
     packaged = files("fl_mcp.fl_scripts").joinpath(install.SCRIPT_FILENAME).read_bytes()
     assert (settings / "Piano roll scripts" / install.SCRIPT_FILENAME).read_bytes() == packaged
 
@@ -352,6 +388,7 @@ def test_upgrades_existing_generic_input_controller_and_verifies_full_midi_readb
 def test_session_provisioner_forwards_warm_failure_and_honors_installer_exit_code(tmp_path, monkeypatch, capsys):
     _fake_fl(tmp_path, monkeypatch)
     ok = install.InstallStep(status="OK", detail="verified")
+    monkeypatch.setattr(install, "configure_midi", lambda: ok)
     monkeypatch.setattr(install.sound_packs, "install", lambda: ok)
     monkeypatch.setattr(install.sound_search, "install", lambda: ok)
     monkeypatch.setattr(
@@ -365,14 +402,17 @@ def test_session_provisioner_forwards_warm_failure_and_honors_installer_exit_cod
     assert exc.value.code == 1
 
     report = json.loads(capsys.readouterr().out)
-    for name in ("note_script", "controller_script", "sound_packs", "sound_search"):
+    for name in ("note_script", "sound_packs", "sound_search"):
         assert report[name]["status"] == "OK"
+    assert report["controller_script"]["status"] == "WARN"
+    assert not (install.fl_settings_dirs()[0] / "Hardware").exists()
     assert report["warm"] == {"status": "FAIL", "detail": "a session's first calls failed: stretch boom"}
 
     repo_root = Path(__file__).resolve().parents[2]
     session_ps1 = (repo_root / "scripts" / "windows" / "session-install.ps1").read_text(encoding="utf-8")
     provision_ps1 = (repo_root / "scripts" / "windows" / "provision.ps1").read_text(encoding="utf-8")
     assert "$required = 'note_script', 'controller_script', 'sound_packs', 'sound_search', 'warm'" in session_ps1
+    assert session_ps1.index("Start-Process -FilePath $LoopMidiExe") < session_ps1.index("$install = Invoke-Native")
     assert "$prop.Value.status -eq 'FAIL'" in session_ps1
     assert "if ($install.Code -ne 0)" in session_ps1
     assert "Add-Step 'fl_mcp_install' 'failed'" in session_ps1
@@ -449,6 +489,59 @@ _FL_PERSISTED_DEVICES = {
 }
 
 
+def test_device_plan_only_targets_verified_host_even_with_newer_preferences():
+    from fl_mcp.fl.device_plan import PlanError, _midi_xml, registry_plan
+
+    reg = _FakeRegistry([rf"{IL}\FL Studio 26\General", rf"{IL}\FL Studio 27\General"])
+    plan = registry_plan(reg, 26)
+    assert plan and all(row["key"].startswith(rf"{IL}\FL Studio 26" + "\\") for row in plan)
+    with pytest.raises(PlanError):
+        registry_plan(reg, 25)
+
+    newer = '<Key Name="FL Studio 27"/>'
+    xml = FRESH.replace('<Key Name="FL Studio 26">', newer + '<Key Name="FL Studio 26">')
+    result = _midi_xml(xml.encode(), 26).decode()
+    assert newer in result
+    assert install._reg_xml_state(result, 26) == "ok"
+    with pytest.raises(PlanError):
+        _midi_xml(xml.encode(), 25)
+
+
+def test_windows_device_plan_records_exact_missing_ancestors_without_creating_them():
+    from fl_mcp.fl.device_plan import registry_plan
+
+    root = rf"{IL}\FL Studio 26"
+    reg = _FakeRegistry([root + r"\General"])
+    plans = {row["key"]: row for row in registry_plan(reg, 26)}
+    leaf = plans[root + r"\Devices\MIDI input\FLMCP Req"]
+    assert not leaf["existed"] and leaf["before"] == {}
+    assert leaf["parents"] == [root + r"\Devices\MIDI input", root + r"\Devices"]
+    assert leaf["after"]["Enabled"] == "1"
+    assert reg.keys == {root + r"\General": {}}
+    with pytest.raises(OSError, match="Start FL"):
+        registry_plan(_FakeRegistry(), 26)
+
+
+def test_windows_device_plan_preserves_unknown_settings_and_active_devices():
+    from fl_mcp.fl.device_plan import registry_plan
+
+    root = rf"{IL}\FL Studio 26"
+    reg = _FakeRegistry()
+    general = root + r"\General\StepSeqForm"
+    device = root + r"\Devices\MIDI output\My Keyboard"
+    reg.keys[general] = {"AutoSwitchChanFilter": "1", "Other": "unchanged"}
+    reg.keys[device] = {"Port": "4"}
+    for sub, values in _FL_PERSISTED_DEVICES.items():
+        reg.keys[rf"{root}\Devices\{sub}"] = dict(values)
+    snapshot = json.dumps(reg.keys)
+    plans = {row["key"]: row for row in registry_plan(reg, 26)}
+    assert device not in plans
+    assert plans[general]["before"] == {"AutoSwitchChanFilter": "1"}
+    stale = plans[root + r"\Devices\MIDI input\FLMCP Res"]
+    assert stale["before"] and stale["after"] is None and stale["existed"] and not stale["parents"]
+    assert json.dumps(reg.keys) == snapshot
+
+
 def test_windows_assignment_resets_the_newest_fl_settings_key_to_the_installer_set():
     """FL started from its own exit rewrite links no output to the controller;
     the installer's key set (the fields FL writes for a hand assignment) links."""
@@ -509,8 +602,7 @@ def test_fl_settings_reads_a_section_of_the_newest_fl_key():
     assert install.fl_settings("RMC", _FakeRegistry()) == {}
 
 
-def test_macos_reads_only_the_current_record_prompt_setting_without_changing_it(reg, monkeypatch):
-    monkeypatch.setattr(install.sys, "platform", "darwin")
+def test_macos_reads_only_the_current_record_prompt_setting_without_changing_it(reg):
     assert install.fl_settings("RMC") == {}
     reg.write_text("<XMLReg>")
     assert install.fl_settings("RMC") == {}
@@ -523,3 +615,19 @@ def test_macos_reads_only_the_current_record_prompt_setting_without_changing_it(
     reg.write_text(current)
     assert install.fl_settings("RMC") == {"PopupRec": "1"}
     assert reg.read_text() == current
+
+
+def test_windows_user_install_skips_bridge_and_clients(tmp_path, monkeypatch, capsys):
+    _fake_fl(tmp_path, monkeypatch)
+    monkeypatch.setattr(install.sys, "platform", "win32")
+    registry = _FakeRegistry([rf"{IL}\FL Studio 26\General"])
+    monkeypatch.setattr(install, "CurrentUserRegistry", lambda: registry)
+    monkeypatch.setattr(install, "check_midi_ports", lambda: install.InstallStep(status="OK", detail="open"))
+    monkeypatch.setattr(install.bridge, "install_release", lambda: pytest.fail("touched Program Files"))
+    monkeypatch.setattr(install, "install_mcp_clients", lambda: pytest.fail("changed clients"))
+    install.main(["--no-clients", "--no-bridge", "--json"])
+    steps = json.loads(capsys.readouterr().out)
+    assert "mcp_clients" not in steps and "bridge" not in steps
+    for name in ("controller_script", "note_script", "midi_assignment", "midi_ports"):
+        assert steps[name]["status"] == "OK"
+    assert registry.values(rf"{IL}\FL Studio 26\Devices\MIDI input\FLMCP Req")["Enabled"] == "1"

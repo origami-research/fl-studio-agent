@@ -27,6 +27,7 @@ the bridge.
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
@@ -43,6 +44,7 @@ from fl_mcp.core.router import (
 from fl_mcp.errors import NotePlaneUnavailable, WriteRejected
 from fl_mcp.fl.process import bridge_pid, fl_process_running, pid_alive
 from fl_mcp.schemas import Note, Target
+from fl_mcp.store import roll_revision
 
 from . import controls
 from .detect import (
@@ -117,20 +119,32 @@ def known_notes(session: FLSession, target: Target) -> list[Note] | None:
     if session.project is None or not session.project.is_file():
         return None
     try:
-        return _project_notes(session, target)
+        return _project_notes(session, target)[1]
     except (flp.FlpError, OSError):
         # A project caught mid-save by FL reads torn; that is "unknown", not a crash.
         log.exception("could not read pattern %d channel %d from %s", target.pattern, target.channel, session.project)
         return None
 
 
+def _before_write(session: FLSession, op: Operation) -> list[Note] | None:
+    """Use the lane's existing baseline read, after any required project save."""
+    before = known_notes(session, op.target)
+    if op.expected_revision is not None and (before is None or roll_revision(before) != op.expected_revision):
+        raise WriteRejected(
+            f"The original note roll changed or is unreadable in pattern {op.target.pattern}, "
+            f"channel {op.target.channel}. No replacement was sent.",
+            fix="Read the current notes and apply the change to that version.",
+            retryable=False,
+        )
+    return before
+
+
 def read_notes(session: FLSession, target: Target) -> list[Note]:
     notes = known_notes(session, target)
     if notes is None:
         raise NotePlaneUnavailable(
-            f"The notes on pattern {target.pattern}, channel {target.channel} cannot be read: "
-            "this session has no copy of the song FL opened.",
-            fix="Write this track with mode='replace'; reading it back afterwards works.",
+            f"The notes on pattern {target.pattern}, channel {target.channel} cannot be read.",
+            fix="Check that the session has the saved project. Read this track again before changing it.",
             retryable=False,
         )
     return notes
@@ -250,7 +264,7 @@ class FileLane:
                 fix="FL may be busy. Retry the write in a moment.",
             )
         session._prepare_file_write()
-        before = known_notes(session, target) or []
+        before = _before_write(session, op) or []
         try:
             flp.write_notes(session.project, list(data), pattern=target.pattern, channel=target.channel, mode=op.mode)
         except flp.FlpError as exc:
@@ -259,7 +273,10 @@ class FileLane:
                 f"The notes could not be written: {exc}",
                 fix="The song was left unchanged. Retry the write.",
             ) from exc
-        after = _commit(session, op, before, _project_notes(session, target), self.name, NO_COMMAND_ID)
+        ppq, after = _project_notes(session, target)
+        if op.mode == "replace" and not data:
+            _verify_roll(op, before, data, after, ppq)
+        _commit(session, op, before, after, self.name, NO_COMMAND_ID)
         session._reload_fl()
         return after
 
@@ -302,7 +319,7 @@ class BridgeLane:
     def apply(self, op: Operation, data: Sequence[Note]) -> list[Note] | None:
         session = self._session
         target, notes, mode = op.target, list(data), op.mode
-        before = known_notes(session, target)
+        before = _before_write(session, op)
         if not notes and mode == "merge":
             return before  # nothing to add: FL is not touched
         self._select_target_channel(target.channel)
@@ -313,15 +330,16 @@ class BridgeLane:
             command_id = self._send("add_notes", target=target, notes=notes, mode=mode, ppq=self._ppq())
         else:
             command_id = self._send("clear_notes", target=target)
-        # FL acknowledged the command, so it applied it: the acknowledged edit
-        # IS the confirmed state at this boundary (FHD_AddNotesToPR has no
-        # getter). Where FL can save, its re-read save is stronger evidence.
-        after = self._saved_state(target, command_id)
-        if after is None and mode == "replace":
+        # FHD_AddNotesToPR has no getter. A fresh FL save outranks the acknowledgement.
+        saved = self._saved_state(target, command_id)
+        if saved is not None:
+            ppq, after = saved
+            _verify_roll(op, before or [], notes, after, ppq)
+        elif mode == "replace":
             after = notes
-        elif after is None and before is not None:
+        elif before is not None:
             after = [*before, *notes]
-        if after is None:
+        else:
             # A merge onto a track this session never saw: FL has the notes,
             # but what else is on the track is unknown, so nothing is recorded.
             log.info("bridge command %d merged onto an unknown baseline; state not recorded", command_id)
@@ -384,7 +402,7 @@ class BridgeLane:
                 log.exception("could not read ppq from %s", session.project)
         return None
 
-    def _saved_state(self, target: Target, command_id: int) -> list[Note] | None:
+    def _saved_state(self, target: Target, command_id: int) -> tuple[int, list[Note]] | None:
         """FL's saved post-write state of the target, when FL can save.
 
         Saving through FL closes the live-to-file boundary without a reload,
@@ -435,7 +453,32 @@ def _tool_note(note: flp.FlpNote, ppq: int) -> Note:
     )
 
 
-def _project_notes(session: FLSession, target: Target) -> list[Note]:
+def _project_notes(session: FLSession, target: Target) -> tuple[int, list[Note]]:
     """Decode one target from the project file."""
     project = flp.read(session.project)
-    return [_tool_note(n, project.ppq) for n in project.notes_in(target.pattern, target.channel)]
+    return project.ppq, [_tool_note(n, project.ppq) for n in project.notes_in(target.pattern, target.channel)]
+
+
+def _verify_roll(op: Operation, before: list[Note], added: Sequence[Note], after: list[Note], ppq: int) -> None:
+    """Compare note multiplicities at FL tick precision. FL can requantize expression."""
+    def events(roll: Sequence[Note], minimum: int = 0) -> Counter[tuple[int, int, int]]:
+        return Counter(
+            (n.key, int(n.start * ppq + 0.5), max(minimum, int(n.length * ppq + 0.5))) for n in roll
+        )
+
+    # The Bridge writes at least one tick. Existing FL step notes can have zero length.
+    expected = events(added, 1)
+    actual = events(after)
+    if op.mode == "merge":
+        expected.update(events(before))
+        if expected <= actual:
+            return
+    elif expected == actual:
+        return
+    target = op.target
+    wanted = "the requested notes" if added else "an empty roll"
+    raise WriteRejected(
+        f"FL's save did not confirm {wanted} in pattern {target.pattern}, channel {target.channel}.",
+        fix=f"Check fl.pattern({target.pattern}).track({target.channel}).notes() before editing again.",
+        retryable=False,
+    )

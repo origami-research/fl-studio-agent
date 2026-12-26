@@ -31,6 +31,12 @@ MAX_FRAME_BYTES = 512
 CHUNK_DATA_CHARS = 300
 
 
+def is_unsafe_guard(message):
+    """Only FL's exact refusal guarantees the operation never started."""
+    guard = "operation unsafe at current time"
+    return message.lower() in (guard, guard + ": mid-cycle", guard + " (mid-cycle)")
+
+
 class FrameError(Exception):
     """Our traffic (magic matched), but malformed: bad version or payload."""
 

@@ -42,8 +42,9 @@ from fl_mcp.audio import decode_audio
 from fl_mcp.errors import WriteRejected
 from fl_mcp.fl.paths import app_data_root
 from fl_mcp.fl.process import fl_process_running
-from fl_mcp.schemas import ChannelSound, LoadKind, MixerEffect, PlaylistClip
+from fl_mcp.schemas import ChannelSound, ChannelTarget, LoadKind, MixerEffect, PlaylistClip
 
+from .arrangement import placement_failed
 from .controls import (
     BEATS_PER_BAR,
     FL_LOOP_MODE_SONG,
@@ -51,6 +52,7 @@ from .controls import (
     _live_int,
     _live_read,
     _live_write,
+    channel_index,
 )
 from .notes import select_only
 from .routing import MIXER_SLOTS
@@ -243,13 +245,13 @@ def _confirm(
     return loaded.model_copy(update={"effect": MixerEffect(mixer_track=track, slot=slot, plugin=str(effect))})
 
 
-def load_sound(session: FLSession, channel: int, sound: str, kind: LoadKind) -> ChannelSound:
+def load_sound(session: FLSession, channel: ChannelTarget, sound: str, kind: LoadKind) -> ChannelSound:
     """Load the library ``sound`` (a path from fl.sounds()) into ``channel``; return what FL now has."""
     path, role, plugin = _library_file(sound, kind)
     return _load(session, channel, path, sound, kind, role, plugin)
 
 
-def load_audio(session: FLSession, channel: int, name: str, audio: bytes) -> ChannelSound:
+def load_audio(session: FLSession, channel: ChannelTarget, name: str, audio: bytes) -> ChannelSound:
     """Load ``audio``, an audio file's bytes named ``name``, into the sampler ``channel``."""
     path = _imported_sample(name, audio)
     return _load(session, channel, path, name, "sample", "sample", None)
@@ -282,11 +284,13 @@ def _written_wav(folder: Path, stem: str, samples: np.ndarray, rate: int) -> Pat
 
 
 def _load(
-    session: FLSession, channel: int, path: Path, sound: str, kind: LoadKind, role: Role, plugin: str | None
+    session: FLSession, target: ChannelTarget, path: Path, sound: str, kind: LoadKind, role: Role, plugin: str | None
 ) -> ChannelSound:
     _require_bridge(session)
+    channel = channel_index(session, target)
     effect_track = _ready(session, channel, role)
     select_only(session, channel, unchanged=NOTHING_LOADED)
+    channel_index(session, target)
     _send_load(session, path, "load_in_channel", f"into channel {channel}")
     name, instrument, sampler = _instrument(session, channel)
     loaded = ChannelSound(channel=channel, kind=kind, sound=sound, name=name, plugin=instrument)
@@ -328,8 +332,10 @@ def _place(session: FLSession, path: Path, bars: list[int]) -> list[PlaylistClip
     beats = len(samples) / rate * session.tempo() / 60.0
     _stop_in_song_mode(session)
     clips = []
+    ordered = sorted(set(bars))
+    failed = cleanup = None
     try:
-        for bar in sorted(set(bars)):
+        for bar in ordered:
             start = (bar - 1) * BEATS_PER_BAR
             _select(session, start * ppq, (start + BEATS_PER_BAR) * ppq)
             if _live_int(session, "arrangement.selectionStart") != start * ppq:
@@ -338,17 +344,37 @@ def _place(session: FLSession, path: Path, bars: list[int]) -> list[PlaylistClip
             clip = PlaylistClip(track=None, start=start, length=beats, channel=channel, arrangement=None)
             session.record_audio_clip(clip)
             clips.append(clip)
+    except errors.ToolError as exc:
+        failed = exc
     finally:
         # A selection left behind confines playback to it, and FL keeps the song position inside it.
-        _select(session, 0, 0)
+        try:
+            _select(session, 0, 0)
+        except errors.ToolError as exc:
+            cleanup = exc
+    if failed and not clips and not cleanup:
+        raise failed
+    if failed or cleanup:
+        problem = f"Stopped at bar {bar}. {failed.message}" if failed else ""
+        if cleanup:
+            problem += f" Could not clear the playlist selection. {cleanup.message}"
+        raise placement_failed(ordered[:len(clips)], problem.strip()) from (failed or cleanup)
     return clips
 
 
 def _add_clip_channel(session: FLSession, path: Path, where: str) -> int:
     """FL adds an audio clip, and a channel of its own named after the file: the new channel is the readback."""
     before = {c.index for c in session.live_channels()}
-    _send_load(session, path, "load_audio_clip", where)
-    added = [c for c in session.live_channels() if c.index not in before]
+    try:
+        _send_load(session, path, "load_audio_clip", where)
+        added = [c for c in session.live_channels() if c.index not in before]
+    except WriteRejected:
+        raise  # Explicit refusal from the Bridge.
+    except errors.ToolError as exc:
+        raise WriteRejected(
+            f"FL Studio may have added a channel {where}. {exc.message}",
+            fix="Check fl.channels and fl.playlist before adding anything else.", retryable=False,
+        ) from exc
     if len(added) != 1 or not _named_after(added[0].name, path.stem):
         raise WriteRejected(
             f"FL Studio did not confirm an audio clip of {path.name} {where} (new channels: {[c.name for c in added]}).",
@@ -371,30 +397,35 @@ def add_channel(session: FLSession, sound: str, audio: bytes | None = None) -> C
     into that channel replaces its clip; a sample needs a sampler first, so FL's stock sampler preset goes in,
     then the sample."""
     instrument = "pass an instrument preset (a Sound of kind 'preset' from fl.sounds(), under Plugin presets/Generators/) or a sample"
+    sampler = plugin = None
     if audio is None and stock_sounds.is_preset_path(sound):
         path, role, plugin = _library_file(sound, "preset", "Channels.add")
         if role != "instrument":
             raise errors.invalid_argument("Channels.add", f"{sound} is an {role} preset; {instrument}")
-        _require_bridge(session)
-        channel = _add_clip_channel(session, _silence(), "to start a channel")
-        return _load(session, channel, path, sound, "preset", "instrument", plugin)
-    path = _imported_sample(sound, audio) if audio is not None else _library_file(sound, "sample", "Channels.add")[0]
-    lib = stock_sounds.library()
-    sampler = lib.stock / SAMPLER_PRESET
-    if not sampler.is_file():
-        raise errors.stock_sounds_missing(lib.stock)
+    else:
+        path = _imported_sample(sound, audio) if audio is not None else _library_file(sound, "sample", "Channels.add")[0]
+        stock = stock_sounds.library().stock
+        sampler = stock / SAMPLER_PRESET
+        if not sampler.is_file():
+            raise errors.stock_sounds_missing(stock)
     _require_bridge(session)
     channel = _add_clip_channel(session, _silence(), "to start a channel")
-    select_only(session, channel, unchanged=NOTHING_LOADED)
-    _send_load(session, sampler, "load_in_channel", f"into channel {channel}")
-    if not _instrument(session, channel)[2]:
+    try:
+        if sampler is None:
+            return _load(session, channel, path, sound, "preset", "instrument", plugin)
+        select_only(session, channel, unchanged=NOTHING_LOADED)
+        _send_load(session, sampler, "load_in_channel", f"into channel {channel}")
+        if _instrument(session, channel)[2]:
+            return _load(session, channel, path, sound, "sample", "sample", None)
+    except errors.ToolError as exc:
         raise WriteRejected(
-            f"FL Studio did not make channel {channel} a sampler, so {PurePosixPath(sound).name} is not on it; "
-            "the channel plays nothing.",
-            fix="Check fl.channels before adding it again.",
-            retryable=False,
-        )
-    return _load(session, channel, path, sound, "sample", "sample", None)
+            f"FL Studio added channel {channel} but did not confirm loading {PurePosixPath(sound).name}. {exc.message}",
+            fix="Check fl.channels and the new channel's sound before adding another.", retryable=False,
+        ) from exc
+    raise WriteRejected(
+        f"FL Studio did not make channel {channel} a sampler. The new channel plays nothing.",
+        fix="Check fl.channels before adding another.", retryable=False,
+    )
 
 
 def _stop_in_song_mode(session: FLSession) -> None:

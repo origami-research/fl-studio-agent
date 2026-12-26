@@ -58,6 +58,16 @@ try {
     $deadline = (Get-Date).AddSeconds(30)
     while ((Get-Process -Name FL64 -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
 
+    # The installer verifies both ports before replacing the controller.
+    if ($LoopMidiPortsReg) {
+        $imported = Invoke-Native 'reg.exe' @('import', $LoopMidiPortsReg)
+        Add-Step 'loopmidi_ports_reg' $(if ($imported.Code -eq 0) { 'ok' } else { 'failed' }) "reg import exit $($imported.Code)"
+        if ($imported.Code -ne 0) { return }
+    }
+    Get-Process -Name loopMIDI -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Process -FilePath $LoopMidiExe
+    Start-Sleep -Seconds 5
+
     # --no-bridge: provision.ps1 owns the Bridge DLL (pinned by sha256), so the release download stays out.
     # --no-clients: provisioned boxes run the engine directly, with no desktop MCP client.
     $install = Invoke-Native (Join-Path $scripts 'fl-mcp-install.exe') @('--json', '--no-bridge', '--no-clients')
@@ -65,7 +75,7 @@ try {
     if ($install.Output) { try { $report = $install.Output | ConvertFrom-Json } catch { } }
     # sound_packs and sound_search: the CC0 packs fl.sounds lists and the model and index it ranks
     # by, each checked file by file; warm runs a session's first calls and compiles stretch.
-    $required = 'note_script', 'controller_script', 'sound_packs', 'sound_search', 'warm'
+    $required = 'note_script', 'controller_script', 'sound_packs', 'sound_search', 'warm', 'midi_ports'
     foreach ($name in $required) {
         $prop = $report.PSObject.Properties[$name]
         $ok = ($null -ne $prop) -and ($prop.Value.status -eq 'OK')
@@ -73,7 +83,7 @@ try {
     }
     # A written assignment is not an accepted one: only the controller hello proves it.
     $midi = $report.PSObject.Properties['midi_assignment']
-    $midiFail = ($null -eq $midi) -or ($midi.Value.status -eq 'FAIL')
+    $midiFail = ($null -eq $midi) -or ($midi.Value.status -ne 'OK')
     Add-Step 'midi_assignment' $(if ($midiFail) { 'failed' } else { 'unverified' }) $(if ($null -ne $midi) { "$($midi.Value.status) $($midi.Value.detail)" } else { "missing (exit $($install.Code))" })
     foreach ($prop in $report.PSObject.Properties) {
         if ($prop.Name -notin ($required + 'midi_assignment') -and $prop.Value.status -eq 'FAIL') {
@@ -84,29 +94,14 @@ try {
         Add-Step 'fl_mcp_install' 'failed' ("fl-mcp-install exited $($install.Code)" + $(if ($install.Error) { ": $($install.Error)" } else { '' }))
     }
 
+    if ($steps | Where-Object { $_.status -eq 'failed' }) { return }
+
     # A trial FL cannot reopen a project it saved, so the agent project is reset to
     # the packaged (licensed-authored) template on every install.
     # No double quotes inside -c code: Windows PowerShell 5.1 does not escape them for native commands.
     $project = Invoke-Native $python @('-c', 'from fl_mcp.make_agent_project import create; print(create(force=True))')
     if ($project.Code -ne 0 -or -not (Test-Path -LiteralPath $project.Output)) { throw "agent project: $($project.Output) $($project.Error)" }
     Add-Step 'agent_project' 'ok' $project.Output
-
-    if ($LoopMidiPortsReg) {
-        # loopMIDI reads its ports from HKCU\Software\Tobias Erichsen\loopMIDI at start.
-        $imported = Invoke-Native 'reg.exe' @('import', $LoopMidiPortsReg)
-        Add-Step 'loopmidi_ports_reg' $(if ($imported.Code -eq 0) { 'ok' } else { 'failed' }) "reg import exit $($imported.Code)"
-    }
-    Get-Process -Name loopMIDI -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Process -FilePath $LoopMidiExe
-    Start-Sleep -Seconds 5
-    # The engine's own port rule (WinMM-suffixed names, exactly one match) decides.
-    $ports = Invoke-Native $python @('-c', 'from fl_mcp.core.carriers.wire import windows_midi_control; windows_midi_control().close(); print(''FLMCP Req and FLMCP Res open'')')
-    if ($ports.Code -eq 0) {
-        Add-Step 'midi_ports' 'ok' $ports.Output
-    } else {
-        Add-Step 'midi_ports' 'failed' ("$($ports.Error) Create both ports once in loopMIDI in this session, then pass " +
-            '`reg export "HKCU\Software\Tobias Erichsen\loopMIDI"` as -LoopMidiPortsRegUrl.')
-    }
 
     # FL starts on the agent project so the Bridge (on the template's Master insert)
     # loads and the engine's default project path is the file FL has open.
@@ -132,7 +127,7 @@ try {
     }
 } catch {
     Add-Step 'unexpected' 'failed' $_.Exception.Message
+} finally {
+    $result = [ordered]@{ session_id = $sessionId; steps = $steps; doctor = $doctor }
+    [IO.File]::WriteAllText($ResultPath, ($result | ConvertTo-Json -Depth 12), (New-Object System.Text.UTF8Encoding $false))
 }
-
-$result = [ordered]@{ session_id = $sessionId; steps = $steps; doctor = $doctor }
-[IO.File]::WriteAllText($ResultPath, ($result | ConvertTo-Json -Depth 12), (New-Object System.Text.UTF8Encoding $false))

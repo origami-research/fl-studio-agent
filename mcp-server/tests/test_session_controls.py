@@ -6,6 +6,7 @@ refusal is retryable - never a fallthrough (addenda A6/A11).
 
 from __future__ import annotations
 
+import os
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,12 +19,18 @@ from session_fakes import (
     FakeSpool,
     arrangement,
     make_session,
+    snapshot_answer,
 )
 
-from fl_mcp import errors, flp
-from fl_mcp.schemas import ControlResponse, PluginParamModel, PluginParamSpec, RenderReceipt
+from fl_mcp import errors, flp, sdk
+from fl_mcp.kernel import wire
+from fl_mcp.kernel.host import KernelHost
+from fl_mcp.kernel.launch import PosixLauncher, Workspace
+from fl_mcp.schemas import ControlResponse, MixerEffect, PluginParamModel, PluginParamSpec, RenderReceipt
 from fl_mcp.session import FLSession, WriteRejected, controls
 from fl_mcp.session import facade as facade_mod
+
+pytestmark = pytest.mark.usefixtures("reviewed_install")
 
 
 @pytest.fixture()
@@ -69,7 +76,7 @@ def test_render_wav_refuses_when_the_live_bridge_is_unavailable(tmp_path, caplog
 
 def test_render_waits_for_an_in_flight_write_then_proceeds(monkeypatch, tmp_path):
     """A render serializes behind the write whose saved state it needs."""
-    session, _ = make_session(project=tmp_path / "agent.flp")
+    session, _ = make_session(control=FakeControl(hello=HELLO), project=tmp_path / "agent.flp")
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
@@ -112,7 +119,7 @@ def test_render_waits_for_an_in_flight_write_then_proceeds(monkeypatch, tmp_path
 
 def test_render_refusal_after_bounded_wait_names_the_remaining_write(monkeypatch, tmp_path):
     """A stuck write remains retryable without leaving render blocked forever."""
-    session, _ = make_session(project=tmp_path / "agent.flp")
+    session, _ = make_session(control=FakeControl(hello=HELLO), project=tmp_path / "agent.flp")
     started = threading.Event()
     release = threading.Event()
 
@@ -551,6 +558,30 @@ def test_plugin_params_reads_every_parameter_in_one_round_trip():
     assert not {"plugins.getParamName", "plugins.getParamValue"} & set(sent)
 
 
+@pytest.mark.parametrize("row", [
+    [0, "Cutoff", 0.2], [True, "Master", 0.2, None], [3, "Master", 0.2, None],
+    [1, "Another name", 0.2, None], [1, "Master", float("nan"), None],
+])
+def test_bad_parameter_search_never_supplies_a_write_target(row):
+    control = _param_control()
+    control.handlers["state.plugin_params"] = lambda _: [row]
+    session, _ = make_session(control=control)
+    with pytest.raises(errors.ToolError, match="parameter"):
+        session.set_plugin_param(0, "Master", 0.5)
+    assert not any(op == "plugins.setParamValue" for op, _ in control.calls)
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_unnormalized_plugin_value_cannot_be_undo_or_confirmation(before):
+    control = _param_control()
+    values = iter([True] if before else [0.5, float("nan")])
+    control.handlers["plugins.getParamValue"] = lambda _: next(values)
+    session, _ = make_session(control=control)
+    with pytest.raises(errors.ToolError, match="invalid value"):
+        session.set_plugin_param(0, 0, 0.5)
+    assert [op for op, _ in control.calls].count("plugins.setParamValue") == (0 if before else 1)
+
+
 def test_set_plugin_param_returns_quantized_readback():
     session, _ = make_session(control=_param_control())
 
@@ -582,17 +613,61 @@ def _effect_control() -> FakeControl:
     return control
 
 
+@pytest.mark.parametrize("action", ["list", "index", "name"])
+def test_replaced_plugin_invalidates_the_effect_handle(action):
+    control = _effect_control()
+    session, _ = make_session(control=control)
+    effect = sdk.FL(session).mixer[17].effect(0)
+    control.handlers["plugins.getPluginName"] = lambda args: "Another plugin"
+    with pytest.raises(errors.ToolError, match="Another plugin"):
+        if action == "list":
+            effect.params()
+        else:
+            effect.set_param(2 if action == "index" else "pitch", 0.5)
+    assert not [op for op, _ in control.calls if op == "plugins.setParamValue"]
+
+
+def test_missing_plugin_identity_cannot_be_replaced_with_a_guess():
+    control = _effect_control()
+    session, _ = make_session(control=control)
+    effect = sdk.FL(session).mixer[17].effect(0)
+    with pytest.raises(ValueError, match="frozen"):
+        effect.plugin = "Another plugin"
+    control.handlers["plugins.getPluginName"] = lambda args: " "
+    with pytest.raises(errors.ToolError, match="no plugin name"):
+        effect.set_param(0, 0.25)
+    assert not [op for op, _ in control.calls if op == "plugins.setParamValue"]
+
+
+def test_plugin_swap_during_value_lookup_stops_the_wire_write():
+    control = _effect_control()
+    session, _ = make_session(control=control)
+    effect = sdk.FL(session).mixer[17].effect(0)
+    call = wire.encode_call("set_effect_param", (effect, 2, 0.5), {})
+    args = wire.decode_call(wire.parse_from_kernel(wire.encode(call)))
+
+    def swap(_):
+        control.handlers["plugins.getPluginName"] = lambda args: "New occupant"
+        return 0.2
+
+    control.handlers["plugins.getParamValue"] = swap
+    with pytest.raises(errors.ToolError, match="New occupant"):
+        session.set_effect_param(**args)
+    assert not [op for op, _ in control.calls if op == "plugins.setParamValue"]
+
+
 def test_an_effects_parameters_read_and_set_through_its_mixer_slot():
     """A sidechain limiter is tuned through FL's documented plugin calls with the mixer
     track and slot in place of the channel and -1 (live: Fruity Limiter, 18 params)."""
     control = _effect_control()
     session, _ = make_session(control=control)
 
-    assert [p.name for p in session.effect_params(17, 0, query="lfo")] == ["Main - Master LFO level"]
-    confirmed = session.set_effect_param(17, 0, "pitch", 0.5)
+    effect = session.effect(17, 0)
+    assert [p.name for p in session.effect_params(effect, query="lfo")] == ["Main - Master LFO level"]
+    confirmed = session.set_effect_param(effect, "pitch", 0.5)
 
     assert (confirmed.index, confirmed.value, confirmed.display) == (2, 0.5, "-35.4dB")
-    assert [p.display for p in session.effect_params(17, 0)] == ["0.8", "1", "-35.4dB"], "FL's text, else the number"
+    assert [p.display for p in session.effect_params(effect)] == ["0.8", "1", "-35.4dB"], "FL's text, else the number"
     assert ("plugins.setParamValue", [0.5, 2, 17, 0, 0, 1]) in control.calls
     assert ("plugins.getParamValue", [2, 17, 0, 1]) in control.calls, "read back from the effect, not a channel"
 
@@ -605,7 +680,8 @@ def test_a_slot_without_an_effect_is_refused_before_fl_is_asked_for_its_paramete
     control = _effect_control()
     session, _ = make_session(control=control)
 
-    for call in (lambda: session.effect_params(track, slot), lambda: session.set_effect_param(track, slot, 0, 0.5)):
+    effect = MixerEffect(mixer_track=track, slot=slot, plugin="Test Synth")
+    for call in (lambda: session.effect_params(effect), lambda: session.set_effect_param(effect, 0, 0.5)):
         with pytest.raises(errors.ToolError, match=words) as raised:
             call()
         assert raised.value.category == "invalid_argument"
@@ -651,7 +727,7 @@ def test_an_effect_answering_plugin_not_valid_is_still_an_fl_failure():
     session, _ = make_session(control=control)
 
     with pytest.raises(errors.ToolError) as raised:
-        session.effect_params(17, 0)
+        session.effect_params(session.effect(17, 0))
     assert raised.value.category == "fl_api_error"
 
 
@@ -660,17 +736,17 @@ def test_set_plugin_param_rejects_indexes_not_advertised_by_params(index):
     control = _param_control()
     session, _ = make_session(control=control)
 
-    with pytest.raises((TypeError, ValueError), match="index"):
+    with pytest.raises(errors.ToolError, match="index") as rejected:
         session.set_plugin_param(0, index, 0.5)
-
+    assert rejected.value.category == "invalid_argument" and "params()" in str(rejected.value)
     assert not [call for call in control.calls if call[0] == "plugins.setParamValue"]
 
 
-@pytest.mark.parametrize("value", [True, float("nan"), float("inf")])
+@pytest.mark.parametrize("value", [True, float("nan"), float("inf"), -0.1, 1.1])
 def test_set_plugin_param_rejects_non_finite_or_non_numeric_values(value):
     session, _ = make_session(control=_param_control())
 
-    with pytest.raises((TypeError, ValueError), match="finite normalized number"):
+    with pytest.raises(errors.ToolError, match="finite normalized number"):
         session.set_plugin_param(0, 0, value)
 
 
@@ -679,8 +755,31 @@ def test_set_plugin_param_rejects_string_value_without_a_captured_model():
     # honest way to interpret it, so it is rejected before FL is asked to write.
     session, _ = make_session(control=_param_control())
 
-    with pytest.raises(ValueError, match="captured per-plugin parameter model"):
+    with pytest.raises(errors.ToolError, match="without quotes") as rejected:
         session.set_plugin_param(0, 0, "0.5")
+    assert rejected.value.category == "invalid_argument" and not rejected.value.retryable
+    assert session.set_plugin_param(0, 0, 0.5).value == 0.5
+
+
+def test_kernel_recovers_on_the_same_handle_then_rejects_a_replaced_channel(tmp_path):
+    control = _param_control()
+    control.handlers["state.snapshot"] = lambda _: snapshot_answer(["Lead"])
+    control.handlers["channels.getChannelName"] = lambda _: "Lead"
+    session, _ = make_session(control=control)
+    host = KernelHost(session, Workspace.create(tmp_path / "work"), PosixLauncher(), os.environ)
+    try:
+        bad = host.run("lead = fl.channel('Lead')\nlead.set_param(0, '0.5')")
+        assert bad.outcome == "error" and not bad.actions
+        assert "without quotes" in bad.traceback and "Report this" not in bad.traceback
+        fixed = host.run("lead.set_param(0, 0.5).value")
+        assert fixed.outcome == "ok" and fixed.result == "0.5" and len(fixed.actions) == 1
+        control.handlers["channels.getChannelName"] = lambda _: "Strings"
+        stale = host.run("lead.set_param(0, 0.25)")
+        assert stale.outcome == "error" and not stale.actions
+        assert "Strings" in stale.traceback and "fl.channels" in stale.traceback
+        assert [op for op, _ in control.calls].count("plugins.setParamValue") == 1
+    finally:
+        host.close()
 
 
 def test_set_plugin_param_resolves_unique_name_and_rejects_ambiguity():
@@ -693,6 +792,22 @@ def test_set_plugin_param_resolves_unique_name_and_rejects_ambiguity():
         session.set_plugin_param(0, "Master", 0.5)
     with pytest.raises(errors.ToolError, match="unknown"):
         session.set_plugin_param(0, "cutoff", 0.5)
+
+
+@pytest.mark.parametrize("duplicate", [8, 42])
+def test_an_exact_name_repeated_after_the_first_eight_matches_is_ambiguous(duplicate):
+    control = _param_control()
+    names = ["Gain", *(f"Band {i} Gain" for i in range(1, duplicate)), "Gain"]
+    control.handlers["plugins.getParamCount"] = lambda _: len(names)
+    control.handlers["plugins.getParamName"] = lambda args: names[args[0]]
+    control.handlers["plugins.getParamValue"] = lambda _: 0.5
+    session, _ = make_session(control=control)
+    with pytest.raises(errors.ToolError, match="ambiguous" if duplicate == 8 else "not fully listed") as caught:
+        session.set_plugin_param(0, "Gain", 0.5)
+    assert "index" in caught.value.fix and "0: Gain" in caught.value.fix
+    if duplicate == 8:
+        assert "8: Gain" in caught.value.fix
+    assert not any(op == "plugins.setParamValue" for op, _ in control.calls)
 
 
 def test_plugin_param_model_enriches_all_kinds_and_sets_display_values():
@@ -732,7 +847,7 @@ def test_plugin_param_model_enriches_all_kinds_and_sets_display_values():
     ]
     confirmed = session.set_plugin_param(0, "Main - Master pitch", "Noise")
     assert (confirmed.value, confirmed.display) == (1.0, "Noise")
-    with pytest.raises(ValueError, match="invalid option"):
+    with pytest.raises(errors.ToolError, match="Sine, Saw, Square, Noise"):
         session.set_plugin_param(0, 2, "Triangle")
 
 
@@ -806,7 +921,7 @@ def test_a_file_rewrite_saves_fls_live_work_first(monkeypatch):
 def test_each_reload_is_immediate(monkeypatch):
     from fl_mcp.session import lifecycle
 
-    session, _ = make_session()
+    session, _ = make_session(control=FakeControl(hello=HELLO))
     reloads = []
     monkeypatch.setattr(lifecycle, "reload_fl", lambda project, link: reloads.append(1))
     session._reload_fl()

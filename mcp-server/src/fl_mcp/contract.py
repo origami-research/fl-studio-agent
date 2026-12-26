@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import subprocess
@@ -11,10 +12,10 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from mcp.server.mcpserver.tools.base import Tool
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 from fl_mcp import __version__
+from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION, controller_script_bytes
 from fl_mcp.kernel.display import AudioClip, ShownImage, describe
 from fl_mcp.schemas import MIXER_HEADING, mixer_line, rounded
 
@@ -320,10 +321,14 @@ def build_version() -> str:
     """
     if "+" in __version__:
         return __version__
+    source = Path(__file__).resolve()
+    root = source.parents[3]
+    if source.parent != root / "mcp-server/src/fl_mcp" or not (root / ".git").exists():
+        return __version__
     try:
         parents = subprocess.check_output(
             ["git", "show", "-s", "--format=%P", "HEAD"],
-            cwd=Path(__file__).resolve().parents[3],
+            cwd=root,
             stderr=subprocess.DEVNULL,
             text=True,
         ).split()
@@ -332,7 +337,7 @@ def build_version() -> str:
         revision = "HEAD^2" if len(parents) == 2 else "HEAD"
         commit = subprocess.check_output(
             ["git", "log", "-1", "--format=%h", revision, "--", "mcp-server/src"],
-            cwd=Path(__file__).resolve().parents[3],
+            cwd=root,
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
@@ -349,6 +354,11 @@ def build_contract() -> dict[str, Any]:
         # The checked-in contract must survive a merge unchanged. Runtime
         # provenance belongs in the MCP server description, not this artifact.
         "version": __version__,
+        "desktop": {
+            "protocol": 1,
+            "controller_version": CONTROLLER_PROTOCOL_VERSION,
+            "controller_sha256": hashlib.sha256(controller_script_bytes()).hexdigest(),
+        },
         "env": {
             ENV_SPOOL_ROOT: ENV_SPOOL_ROOT,
             ENV_AGENT_PROJECT: ENV_AGENT_PROJECT,
@@ -388,6 +398,9 @@ def main() -> None:
 
 
 def _tool_contract(fn: Callable[..., Any]) -> dict[str, Any]:
+    # Doctor and the installer use the shared types without serving tools.
+    from mcp.server.mcpserver.tools.base import Tool
+
     tool = Tool.from_function(fn)
     return {
         "name": tool.name,

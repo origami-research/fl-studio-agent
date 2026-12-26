@@ -33,7 +33,8 @@ def test_clients_that_forward_one_paragraph_get_the_whole_manual():
         assert not re.search(r"\n\s*\n", description)
         if license is not None:
             assert manual.PATTERN_EXAMPLE in description
-            assert "p.notes()" in description and 't.write(notes, mode="replace")' in description
+            assert "before = p.notes()" in description and "p.diff(before)" in description
+            assert 't.write(notes, mode="replace")' in description
 
 
 def _public(owner: object, prefix: str) -> set[str]:
@@ -121,8 +122,12 @@ def test_every_public_sdk_member_is_in_the_index_once():
 
     assert len(listed) == len(set(listed)), "an SDK member is listed twice"
     assert set(listed) == public, {"missing": public - set(listed), "not public": set(listed) - public}
-    for entry in listed:
-        assert manual._short(entry) in DESCRIPTION, entry
+    calls = [manual.signature(entry, full=False) for entry in listed]
+    assert len(calls) == len(set(calls))
+    for entry, call in zip(listed, calls, strict=True):
+        assert call in DESCRIPTION, call
+        if entry.startswith(("fl.", "theory.")):
+            assert call.partition("(")[0] == entry
 
 
 def test_every_fl_name_in_the_description_exists():
@@ -130,9 +135,13 @@ def test_every_fl_name_in_the_description_exists():
         assert hasattr(sdk.FL, name) and not name.startswith("_"), name
 
 
-def test_the_description_lists_every_guide():
+def test_the_description_names_every_guide_and_full_summaries_are_one_read_away(capsys):
+    sdk.FL(None).guide()
+    index = capsys.readouterr().out
+    assert "fl.guide()" in DESCRIPTION and "fl.guide(name)" in DESCRIPTION
     for guide in guides.load():
-        assert f"{guide.name}  " in DESCRIPTION and guide.description in DESCRIPTION, guide.name
+        assert guide.name in DESCRIPTION and guide.description not in DESCRIPTION
+        assert f"{guide.name}  " in index and guide.description in index, guide.name
 
 
 def test_nested_paths_use_the_same_public_name_as_standalone_paths():
@@ -155,7 +164,7 @@ def test_short_signatures_keep_required_keyword_boundaries():
                         if p.name != "self" and p.default is p.empty]
             keywords = [p.name for p in required if p.kind is p.KEYWORD_ONLY]
             if keywords:
-                assert "*, " + ", ".join(keywords) in manual._short(entry), entry
+                assert "*, " + ", ".join(keywords) in manual.signature(entry, full=False), entry
 
 
 def test_guide_help_reads_an_existing_pattern():

@@ -225,7 +225,8 @@ def test_replacements_preflight_every_choice_and_use_draft_on_failure(fake_sessi
     loaded = []
     monkeypatch.setattr(fake_session, "channel_names", lambda: [Channel(index=0, name="a"), Channel(index=1, name="b")])
 
-    def load(channel, name, audio):
+    def load(target, name, audio):
+        channel = target.index
         if channel == 1:
             raise RuntimeError("refused")
         loaded.append(channel)

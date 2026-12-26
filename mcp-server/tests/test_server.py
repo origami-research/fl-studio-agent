@@ -16,12 +16,15 @@ import pathlib
 import shutil
 import subprocess
 import sys
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 
 import anyio
 import pytest
+from mcp.client import Client
 from mcp.types import CallToolResult
+from session_fakes import BRIDGE_EPOCH, HELLO, FakeControl, live_untargeted_bridge, make_session
 
 from fl_mcp import __version__, logs, server
 from fl_mcp.contract import build_version
@@ -30,6 +33,7 @@ from fl_mcp.kernel.host import ENV_RUN_BUDGET, RUN_BUDGET_SECONDS, KernelHost
 from fl_mcp.kernel.launch import PosixLauncher, Workspace
 from fl_mcp.platform import MacPlatform
 from fl_mcp.schemas import Target
+from fl_mcp.session import state
 
 
 class _FakeSession:
@@ -52,8 +56,75 @@ def _ctx(fl: Any = None, session: Any = None, kernel: Any = None) -> Any:
     """A stub Context: same lifespan-context shape the real lifespan yields."""
     session = _FakeSession() if session is None else session
     return SimpleNamespace(
-        request_context=SimpleNamespace(lifespan_context={"fl": fl, "session": session, "kernel": kernel})
+        request_context=SimpleNamespace(params=None, lifespan_context={"fl": fl, "session": session, "kernel": kernel})
     )
+
+
+@pytest.mark.usefixtures("reviewed_install")
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+@pytest.mark.parametrize("case", [
+    "ok", "stale", "new-song", "bridge-reloaded", "changed-during-save", "trial", "wrong-code", "blank", "short",
+    "missing-ack",
+])
+def test_desktop_checkpoint_receipt_is_trusted_and_local(mode, case, tmp_path, monkeypatch):
+    """Even a cell redefining fl.save cannot forge an acknowledgement."""
+    from fl_mcp import errors
+
+    control = FakeControl(hello=HELLO)
+    stamp = live_untargeted_bridge(monkeypatch, tmp_path)
+    session, _ = make_session(control=control, clock=lambda: stamp)
+    monkeypatch.setattr(state, "spool_roots", lambda: [tmp_path])
+    monkeypatch.setattr(state, "pid_alive", lambda pid: pid == HELLO.fl_pid)
+    monkeypatch.setattr(state, "installed_bridge_build", lambda: None)
+    key = session.doctor().project_session
+    assert key
+    changed = HELLO.model_copy(update={"controller_id": "2" * 32})
+    if case == "new-song":
+        control.hello = changed
+    elif case == "bridge-reloaded":
+        heartbeat = tmp_path / "bridge_heartbeat.txt"
+        heartbeat.write_text(heartbeat.read_text().replace(BRIDGE_EPOCH, "b" * 32))
+    elif case == "trial":
+        control.hello = HELLO.model_copy(update={"fl_ver": "Trial v26.1.5 [build 5384]"})
+    elif case == "changed-during-save":
+        control.handlers["ctl.save"] = lambda _: setattr(control, "hello", changed)
+    elif case == "missing-ack":
+        def lost(_):
+            raise errors.control_plane_unavailable("ctl.save", 1.0)
+        control.handlers["ctl.save"] = lost
+    meta_key = "origamiresearch.co/project_session"
+    expected = {"stale": "0" * 64, "blank": "", "short": "1"}.get(case, key)
+    host = KernelHost(session, Workspace.create(tmp_path / "kernel"), PosixLauncher(), {})
+    monkeypatch.setattr(host, "run", lambda _: pytest.fail("checkpoint ran user code"))
+
+    @asynccontextmanager
+    async def lifespan(*args, **kwargs):
+        yield {"kernel": host}
+
+    monkeypatch.setattr(server, "lifespan", lifespan)
+
+    async def save():
+        async with Client(server.create_server(), mode=mode) as client:
+            code = "fl.save()" if case != "wrong-code" else "fl.save(); pass"
+            return await client.call_tool("run", {"code": code}, meta={meta_key: expected})
+
+    result = anyio.run(save)
+    host.close()
+    saved = [op for op, _ in control.calls if op == "ctl.save"]
+    assert len(saved) == int(case in {"ok", "changed-during-save", "missing-ack"})
+    wire = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+    if case == "ok":
+        assert wire["_meta"].pop(meta_key) == key
+        assert wire["structuredContent"]["actions"] == ["Saved the song"]
+    else:
+        assert wire["isError"] and meta_key not in wire.get("_meta", {})
+    assert key not in json.dumps(wire)
+
+
+def test_explicit_null_checkpoint_cannot_run_as_a_cell():
+    ctx = _ctx(kernel=SimpleNamespace(run=lambda _: pytest.fail("checkpoint ran user code")))
+    ctx.request_context.params = {"_meta": {"origamiresearch.co/project_session": None}}
+    assert server.run("fl.save()", ctx).is_error
 
 
 @pytest.fixture
@@ -125,6 +196,12 @@ def test_listen_sends_matched_wavs_as_native_audio_only_by_request(kernel):
     assert json.loads(text.text) == result.structured_content
     assert result.structured_content["audio"] == ["before", "take", "reference"]
     assert len(clips) == 3 and "WAV -12.04 dB" in text.text
+    # Desktop pairs the labels with the native audio blocks in MCP wire order.
+    reply = result.model_dump(mode="json", by_alias=True)
+    assert reply["structuredContent"]["audio"] == ["before", "take", "reference"]
+    assert [c["data"] for c in reply["content"] if c["type"] == "audio" and c["mimeType"] == "audio/wav"] == [
+        clip.data for clip in clips
+    ]
     for clip in clips:
         assert (clip.type, clip.mime_type) == ("audio", "audio/wav")
         assert clip.data not in text.text

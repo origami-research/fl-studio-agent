@@ -30,6 +30,15 @@ set(FL_ABI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/abi")
 # path unconditionally; the consumers guard on __has_include so this tree builds
 # in isolation before L2 lands, and picks up the generated values when present.
 set(FL_GENERATED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/generated")
+# A lab build must fail if its measured header was never generated.
+if(DEFINED FL_LAB_PROFILE_DIR)
+    if(NOT IS_ABSOLUTE "${FL_LAB_PROFILE_DIR}" OR NOT EXISTS "${FL_LAB_PROFILE_DIR}/fl_profile_generated.h")
+        message(FATAL_ERROR "FL_LAB_PROFILE_DIR requires an absolute path to the generated lab header directory")
+    endif()
+    set(FL_GENERATED_DIR "${FL_LAB_PROFILE_DIR}")
+    include_directories(BEFORE "${FL_GENERATED_DIR}")
+    add_compile_definitions(FLMCP_LAB_PROFILE=1)
+endif()
 
 if(NOT EXISTS "${FL_SDK_DIR}/${FL_SDK_PLUGIN_HEADER}")
     message(FATAL_ERROR
@@ -216,6 +225,10 @@ target_link_options(bridge_udp_test PRIVATE -fsanitize=address,undefined)
 endif()
 
 enable_testing()
+add_executable(bridge_files_test bridge/tests/bridge_files_test.cpp)
+target_include_directories(bridge_files_test PRIVATE bridge/src)
+add_test(NAME bridge_files_test COMMAND bridge_files_test)
+set_tests_properties(bridge_files_test PROPERTIES TIMEOUT 30)
 
 add_test(NAME bridge_core_test COMMAND bridge_core_test)
 add_test(NAME bridge_abi_test COMMAND bridge_abi_test)

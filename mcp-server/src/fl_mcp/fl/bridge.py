@@ -27,13 +27,14 @@ import sys
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 import truststore
 
 from fl_mcp import __version__
 from fl_mcp.schemas import BridgeInstall
 
-from .paths import bridge_binary_name, bridge_plugin_dir
+from .paths import bridge_binary_name, bridge_plugin_dir, fl_app
 from .process import fl_process_running
 from .steps import InstallStep
 
@@ -95,8 +96,7 @@ def _needs_user(detail: str, *, explicit: bool) -> InstallStep:
     return InstallStep(status="FAIL" if explicit else "WARN", detail=detail)
 
 
-def _place(data: bytes, source: str, *, explicit: bool) -> InstallStep:
-    dest_dir = bridge_plugin_dir()
+def _place(data: bytes, source: str, *, explicit: bool, dest_dir: Path) -> InstallStep:
     library = dest_dir / bridge_binary_name()
     digest = _sha256(data)
     current = library.is_file() and _sha256(library.read_bytes()) == digest
@@ -119,7 +119,7 @@ def _place(data: bytes, source: str, *, explicit: bool) -> InstallStep:
         # Capital V matches the field in stock plugins' Plugin.nfo (e.g. Fruity Balance).
         _write_if_changed(dest_dir / "Plugin.nfo", "ps_Vendorname=FL MCP\n", newline="\n")
         _write_if_changed(dest_dir / SOURCE_RECORD, f"{source}\nsha256 {digest}\n")
-        fl_build = detect_fl_version()  # macOS only; the doctor compares it with the running FL
+        fl_build = detect_fl_version()
         if fl_build is not None:
             _write_if_changed(dest_dir / BRIDGE_BUILD_RECORD, f"{fl_build.label()}\n")
     except OSError as exc:
@@ -156,11 +156,78 @@ def install_built(built: Path) -> InstallStep:
         return InstallStep(status="FAIL", detail=f"no Bridge library at {built}")
     if built.name != bridge_binary_name():
         return InstallStep(status="FAIL", detail=f"{built.name} is not this OS's Bridge library ({bridge_binary_name()})")
-    return _place(built.read_bytes(), f"local build {built}", explicit=True)
+    return _place(built.read_bytes(), f"local build {built}", explicit=True, dest_dir=bridge_plugin_dir())
 
 
-def install_release(fetch: Fetch = fetch) -> InstallStep:
-    """Download this version's prebuilt Bridge, verify it against the release's SHA256SUMS, install it."""
+class _RepairTarget(NamedTuple):
+    directory: Path
+    build: int
+    previous: BridgeInstall
+
+
+def _repair_destination() -> _RepairTarget:
+    """Resolve a supported FL app. Refuse redirected or shared Bridge files."""
+    from fl_mcp.profile import BRIDGE_BUILD_RECORD, check_build
+
+    app = fl_app()
+    if sys.platform == "win32":
+        if app.name.lower() != "fl64.exe" or not app.is_file():
+            raise ValueError("No FL Studio executable detected")
+        root = app.parent
+    elif sys.platform == "darwin":
+        if not (app / "Contents" / "Info.plist").is_file():
+            raise ValueError("No FL Studio app detected")
+        root = app
+    else:
+        raise ValueError("FL Studio requires macOS or Windows")
+    check = check_build()
+    if not check.supported or check.build is None:
+        raise ValueError(check.detail)
+    dest = bridge_plugin_dir()
+    if not dest.parent.is_dir() or dest.resolve() != root.resolve() / dest.relative_to(root):
+        raise ValueError("Cannot verify FL Studio's native Effects folder")
+    name = bridge_binary_name()
+    for leaf in (name, f".{name}.partial", "Plugin.nfo", SOURCE_RECORD, BRIDGE_BUILD_RECORD):
+        path = dest / leaf
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink > 1)):
+            raise ValueError(f"Unsafe Bridge destination: {leaf}")
+    if fl_process_running():
+        raise ValueError("FL Studio is running. Leave the Bridge unchanged.")
+    # The same path can now contain a different supported host or a user's
+    # own Bridge. Capture both before leaving the machine to fetch the asset.
+    return _RepairTarget(dest.resolve(), check.build, installed())
+
+
+def install_release_only() -> InstallStep:
+    """The narrow repair command never accepts local builds or an advisory success."""
+    step = install_release(fetch, repair=True)
+    return step if step.status == "OK" else InstallStep(status="FAIL", detail=step.detail)
+
+
+def install_release(fetch: Fetch = fetch, *, repair: bool = False) -> InstallStep:
+    """Keep both host checks inside the same error boundary, even across a download."""
+    try:
+        target = _repair_destination() if repair or sys.platform == "win32" else None
+        return _install_release(fetch, target)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return InstallStep(status="FAIL", detail=f"Cannot verify the Bridge installation: {exc}")
+
+
+class Release(NamedTuple):
+    data: bytes
+    source: str
+    library: Path
+
+
+def prepare_release(source: Fetch | None = None) -> Release:
+    """Prepare the verified asset for Desktop without touching FL."""
+    result = _download(source or fetch, _repair_destination())
+    if isinstance(result, InstallStep):
+        raise OSError(result.detail)
+    return result
+
+
+def _download(fetch: Fetch, target: _RepairTarget | None) -> Release | InstallStep:
     asset = RELEASE_ASSETS.get(sys.platform)
     if asset is None:
         return InstallStep(status="WARN", detail=f"no prebuilt Bridge for {sys.platform}; FL Studio runs on macOS and Windows")
@@ -171,25 +238,46 @@ def install_release(fetch: Fetch = fetch) -> InstallStep:
         sums = fetch(f"{base}/{CHECKSUMS_ASSET}").decode("utf-8")
     except (*DOWNLOAD_ERRORS, UnicodeDecodeError) as exc:
         return InstallStep(status="WARN", detail=f"could not download {base}/{CHECKSUMS_ASSET} ({exc}); {build_hint}")
-    expected = next((line.split()[0].lower() for line in sums.splitlines()
-                     if len(line.split()) == 2 and line.split()[1].lstrip("*") == asset), None)
-    if expected is None:
-        return InstallStep(status="WARN", detail=f"release {tag} lists no {asset}; {build_hint}")
-    library = bridge_plugin_dir() / bridge_binary_name()
-    if library.is_file():
-        if _sha256(library.read_bytes()) == expected:
-            return _place(library.read_bytes(), f"fl-studio-agent {tag} release", explicit=False)
-        mine = installed().source or ""
+    hashes = [parts[0].lower() for line in sums.splitlines()
+              if len(parts := line.split()) == 2 and parts[1].lstrip("*") == asset]
+    if len(hashes) != 1:
+        return InstallStep(status="WARN", detail=f"release {tag} needs one checksum for {asset}; {build_hint}")
+    expected = hashes[0]
+    library = (target.directory if target else bridge_plugin_dir()) / bridge_binary_name()
+    data = library.read_bytes() if library.is_file() else None
+    if data is not None and _sha256(data) != expected:
+        mine = (target.previous if target else installed()).source or ""
+        if target is not None and not mine.startswith("fl-studio-agent v"):
+            return InstallStep(status="FAIL", detail="The installed Bridge is not a known release. It was left unchanged.")
         if mine.startswith("local build"):
-            # A contributor's own build is kept: rerunning the install to refresh the scripts
-            # must not swap it for the release.
+            # Keep a contributor's own build when refreshing scripts.
             return InstallStep(status="OK", detail=f"{library} ({mine}, kept; delete {library.parent} "
                                "and rerun to switch to the release build)")
-    try:
-        data = fetch(f"{base}/{asset}")
-    except DOWNLOAD_ERRORS as exc:
-        return InstallStep(status="WARN", detail=f"could not download {base}/{asset} ({exc}); {build_hint}")
+        data = None
+    if data is None:
+        try:
+            data = fetch(f"{base}/{asset}")
+        except DOWNLOAD_ERRORS as exc:
+            return InstallStep(status="WARN", detail=f"could not download {base}/{asset} ({exc}); {build_hint}")
     if _sha256(data) != expected:
         return InstallStep(status="FAIL", detail=f"{asset} from {tag} has SHA-256 {_sha256(data)}, "
                            f"but the release's {CHECKSUMS_ASSET} says {expected}; nothing was installed")
-    return _place(data, f"fl-studio-agent {tag} release", explicit=False)
+    # Recheck after network I/O. FL may have launched or the install moved.
+    if target is not None and target != _repair_destination():
+        return InstallStep(status="FAIL", detail="FL Studio installation changed during the download")
+    source = f"fl-studio-agent {tag} release"
+    return Release(data, source, library)
+
+
+def _install_release(fetch: Fetch, target: _RepairTarget | None) -> InstallStep:
+    result = _download(fetch, target)
+    if isinstance(result, InstallStep):
+        return result
+    data, source, library = result
+    expected = _sha256(data)
+    step = _place(data, source, explicit=target is not None, dest_dir=library.parent)
+    if target is not None and step.status == "OK":
+        report = installed()
+        if report.sha256 != expected or report.source != source or Path(report.path).resolve() != library:
+            return InstallStep(status="FAIL", detail="Could not verify the installed Bridge and source record")
+    return step

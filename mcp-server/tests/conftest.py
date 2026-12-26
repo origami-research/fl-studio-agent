@@ -12,10 +12,19 @@ import sys
 import pytest
 from sdk_fakes import DEFAULT_CHANNELS, FakeControl, FakeSession
 
-from fl_mcp import logs, sounds, user_sounds
+from fl_mcp import logs, profile, sounds, user_sounds
 from fl_mcp.fl import install, sound_packs, sound_search
 from fl_mcp.fl.steps import InstallStep
+from fl_mcp.session import link as link_mod
 from fl_mcp.store import Store
+
+
+@pytest.fixture
+def reviewed_install(monkeypatch):
+    """Fake-wire tests run against a real packaged identity even on a host with no FL."""
+    monkeypatch.delenv("FLMCP_PROFILE", raising=False)
+    monkeypatch.setattr(profile, "_spool_profile_path", lambda: None)
+    monkeypatch.setattr(profile, "detect_fl_version", lambda: profile.FLBuild("26.1.5", 5384, "arm64"))
 
 
 def pytest_addoption(parser):
@@ -44,6 +53,16 @@ def pytest_collection_modifyitems(config, items):
             raise pytest.UsageError(f"--shard {shard}: K must be between 1 and N")
         config.hook.pytest_deselected(items=[item for n, item in enumerate(items) if n % count != index - 1])
         items[:] = [item for n, item in enumerate(items) if n % count == index - 1]
+
+
+@pytest.fixture(autouse=True)
+def no_live_control_link(request, monkeypatch):
+    """A real FL instance must not send a silent fake into a two-minute port recycle.
+    Live tests use the host and hot-plug tests supply their own process states.
+    """
+    if request.node.get_closest_marker("e2e") is None:
+        monkeypatch.setattr(link_mod, "fl_pids", lambda: [])
+        monkeypatch.setattr(link_mod, "fl_process_running", lambda: False)
 
 
 @pytest.fixture(autouse=True)

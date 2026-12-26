@@ -13,11 +13,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
-#if defined(_WIN32)
-#include <direct.h>
-#else
-#include <sys/stat.h>
-#endif
+#include "bridge_files.h"
 
 namespace bridge_capture {
 namespace {
@@ -63,13 +59,9 @@ bridge_core::CaptureReceipt Capture::Start(double seconds, int sample_rate_hint,
   ring_.assign(static_cast<size_t>(frames * 2), 0.0f);
   write_ = read_ = dropped_ = frames_written_ = 0;
   const std::string captures = root + "/captures";
-#if defined(_WIN32)
-  _mkdir(captures.c_str());
-#else
-  mkdir(captures.c_str(), 0755);
-#endif
+  bridge_files::MakeDirectory(captures);
   path_ = captures + "/capture-" + std::to_string(command_id) + ".wav";
-  file_ = fopen(path_.c_str(), "wb+");
+  file_ = bridge_files::Open(path_, "wb+");
   if (file_ == nullptr) {
     path_.clear();
     return {false, "", 0, 0, 0, sample_rate, "could not open capture WAV"};

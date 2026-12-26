@@ -41,9 +41,10 @@ CLEAR = Operation.spec(
 
 
 def write_notes(
-    session: Routable, target: Target, notes: Sequence[Note], mode: Mode = "merge"
+    session: Routable, target: Target, notes: Sequence[Note], mode: Mode = "merge",
+    expected_revision: str | None = None,
 ) -> list[Note] | None:
-    op = WRITE.at(target, mode=mode)
+    op = WRITE.at(target, mode, expected_revision)
     return route(op, session.caps, session.lanes, session.breaker).apply(op, notes)
 
 

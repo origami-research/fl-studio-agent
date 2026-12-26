@@ -107,7 +107,7 @@ def run_cell(code: str, namespace: dict[str, Any]) -> RunResult:
         tree = ast.parse(expand_magics(code), CELL_FILENAME, "exec")
     except SyntaxError as exc:
         return RunResult(
-            outcome="error", stdout="", traceback="".join(traceback.format_exception_only(exc)), actions=[]
+            outcome="error", stdout="", traceback=_bounded("".join(traceback.format_exception_only(exc))), actions=[]
         )
 
     # REPL semantics: a trailing expression is evaluated and repr'd, so
@@ -123,9 +123,9 @@ def run_cell(code: str, namespace: dict[str, Any]) -> RunResult:
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             try:
                 exec(compile(tree, CELL_FILENAME, "exec"), namespace)
-                result = eval(compile(last_expr, CELL_FILENAME, "eval"), namespace) if last_expr else None
-                if result is not None and shown.show_result(result):
-                    result = None
+                value = eval(compile(last_expr, CELL_FILENAME, "eval"), namespace) if last_expr else None
+                # A user-defined repr can print or fail after a successful edit.
+                result = None if value is None or shown.show_result(value) else _bounded(repr(value))
             except BaseException:
                 with contextlib.suppress(Exception):  # figures drawn before an error still show
                     shown.flush_figures()
@@ -143,7 +143,7 @@ def run_cell(code: str, namespace: dict[str, Any]) -> RunResult:
     return RunResult(
         outcome="ok",
         stdout=_bounded(output.getvalue()),
-        result=None if result is None else _bounded(repr(result)),
+        result=result,
         actions=[],
     ).with_media(shown.images, shown.dropped, shown.clips)
 
@@ -169,7 +169,6 @@ def _fix(exc: BaseException, code: str, namespace: dict[str, Any]) -> str:
     object but not what to write instead; this line does, read from the code itself:
     the names every cell starts with, an fl object's attributes, fl's properties.
     """
-    text = str(exc)
     if isinstance(exc, ModuleNotFoundError):
         bound = [name for name in new_namespace(None) if not name.startswith("_")]
         root = (exc.name or "").partition(".")[0]
@@ -179,7 +178,10 @@ def _fix(exc: BaseException, code: str, namespace: dict[str, Any]) -> str:
         cls = type(exc.obj)
         path = " It is itself the file's path: pass it where a path goes, str() it for text." if isinstance(exc.obj, PurePath) else ""
         return f"Fix: {cls.__name__} has no attribute {exc.name!r}; its attributes are {', '.join(_attributes(cls))}.{path}\n"
-    elif isinstance(exc, TypeError) and (m := re.match(r"'(\w+)' object is not (subscriptable|callable)", text)):
+    elif (
+        isinstance(exc, TypeError) and len(exc.args) == 1 and isinstance(exc.args[0], str)
+        and (m := re.match(r"'(\w+)' object is not (subscriptable|callable)", exc.args[0]))
+    ):
         fl_type = type(namespace.get("fl"))
         called = re.findall(r"\bfl\.(\w+)\s*\(", _failing_line(exc, code)) if m[2] == "callable" else []
         if props := [n for n in called if isinstance(inspect.getattr_static(fl_type, n, None), property)]:
@@ -242,4 +244,6 @@ def _bounded(text: str) -> str:
     if len(text) <= OUTPUT_LIMIT_CHARS:
         return text
     dropped = len(text) - OUTPUT_LIMIT_CHARS
-    return text[:OUTPUT_LIMIT_CHARS] + f"\n[... {dropped} more characters not shown]"
+    # Keep both the call site and the diagnosis at the end of a traceback.
+    half = OUTPUT_LIMIT_CHARS // 2
+    return text[:half] + f"\n[... {dropped} more characters not shown]\n" + text[half + dropped:]

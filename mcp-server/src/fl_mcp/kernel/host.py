@@ -227,6 +227,25 @@ class KernelHost:
             if self._closed:  # close() ran while it started and may not have seen it
                 self._kernel.kill()
 
+    def checkpoint(self, expected: str) -> RunResult:
+        """Desktop's save runs on the trusted host. A cell can rebind fl or forge stdout."""
+        session = self._session
+
+        def verify() -> None:
+            if self._closed or session is None or session.doctor().project_session != expected:
+                raise ToolError(
+                    "operation_unsafe",
+                    "Could not verify the open FL Studio song.",
+                    "Check which song is open and reconnect before saving.",
+                )
+
+        with self._lock:
+            verify()
+            assert session is not None
+            session.save_project()
+            verify()
+            return RunResult(outcome="ok", stdout="", actions=["Saved the song"])
+
     def run(self, code: str) -> RunResult:
         """Run one cell within the run budget. Raises kernel_unavailable if no kernel can start.
 
@@ -389,9 +408,9 @@ class KernelHost:
         return RunResult(
             outcome="kernel_lost",
             stdout="",
-            traceback=f"The kernel process {what_happened}. Its variables and imports are gone and "
-            "this cell's output was lost; files in the workspace remain. The next run starts a "
-            f"fresh kernel.{kernel.stderr_note()}",
+            traceback=f"The kernel process {what_happened}. The next run starts fresh. Variables and output "
+            "were lost. Workspace files and changes in FL can remain. Check actions and the current state "
+            f"before repeating an edit.{kernel.stderr_note()}",
             actions=[],
         )
 

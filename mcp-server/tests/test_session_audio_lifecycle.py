@@ -9,8 +9,9 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
 from carrier_fakes import FakeBridge
-from session_fakes import make_session
+from session_fakes import bridge_identity, make_session
 
 from fl_mcp.core.carriers.spool import SpoolCarrier
 from fl_mcp.core.carriers.udp import UdpCarrier
@@ -19,6 +20,8 @@ from fl_mcp.schemas import PlaneStatus, SpoolCommand, SpoolResponse
 from fl_mcp.session import detect as detect_mod
 from fl_mcp.session import state as state_mod
 from fl_mcp.session.detect import read_heartbeat
+
+pytestmark = pytest.mark.usefixtures("reviewed_install")
 
 # The session's wall clock, pinned to the heartbeat's own stamp. Heartbeat
 # freshness is wall-clock age (the Bridge stamps unix_time), so a host that
@@ -33,7 +36,8 @@ def _clock() -> float:
 
 def _write_heartbeat(root: Path, *, chunks: int = 0, drops: int = 0) -> None:
     root.joinpath("bridge_heartbeat.txt").write_text(
-        "unix_time=%d\nproto=2\nabi=ok\nrender_rate=1\nstreaming=1\n"
+        bridge_identity(pid=1)
+        + "unix_time=%d\nproto=2\nabi=ok\nrender_rate=1\nstreaming=1\n"
         "stream_chunks_sent=%d\nstream_chunks_dropped=%d\nstream_sample_rate=48000\n"
         % (NOW, chunks, drops),
         encoding="utf-8",
@@ -217,16 +221,14 @@ def test_doctor_reports_bridge_stream_drops(monkeypatch, tmp_path) -> None:
     root.mkdir()
     root.joinpath("bridge_udp.json").write_text('{"pid": 1}', encoding="utf-8")
     _write_heartbeat(root, chunks=8, drops=2)
-    script = tmp_path / "MCP Write Notes.pyscript"
-    script.write_text("", encoding="utf-8")
+    # The native stream is independent of the manual piano-roll script.
     monkeypatch.setattr(state_mod, "spool_roots", lambda: [root])
-    monkeypatch.setattr(state_mod, "piano_roll_scripts_dir", lambda: tmp_path)
     monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == 1)
 
     status = state_mod._note_plane_status(bridge_installed=True, clock=_clock)
 
     assert status == PlaneStatus(
-        connected=True, detail=f"spool at {root}; live audio streaming; chunks=8, drops=2, sample_rate=48000"
+        connected=True, fl_pid=1, detail=f"spool at {root}; live audio streaming; chunks=8, drops=2, sample_rate=48000"
     )
     heartbeat = read_heartbeat(root / "bridge_heartbeat.txt", clock=_clock)
     assert heartbeat.stream_chunks_dropped == 2

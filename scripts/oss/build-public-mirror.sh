@@ -77,6 +77,10 @@ backup="$parent_dir/.$(basename "$destination").previous.$$"
 trap 'rm -rf "$work_dir" "$staging" "$backup"' EXIT
 
 git clone --mirror "$remote" "$work_dir/source.git"
+if ! $check_head_only && [[ $(git -C "$work_dir/source.git" rev-parse refs/heads/main) != "$(git -C "$repo_dir" rev-parse HEAD)" ]]; then
+  echo "refusing: private main differs from the checkout supplying the publication rules" >&2
+  exit 2
+fi
 before_commits=$(git -C "$work_dir/source.git" rev-list --all --count)
 
 redactions="$repo_dir/docs/oss/private/history-redactions.txt"
@@ -109,7 +113,7 @@ fi
 # Relative Markdown links in public HEAD must resolve inside the public tree, the same check
 # verify-public-mirror.sh runs at publish (2026-12-02: #370 linked a removed doc and only the
 # publish run noticed, after the release was merged).
-git clone -q "$work_dir/source.git" "$work_dir/head"
+git clone -q --branch main "$work_dir/source.git" "$work_dir/head"
 if ! dead_links=$(python3 -I "$repo_dir/scripts/oss/public_docs.py" dead-links "$work_dir/head"); then
   echo "refusing: public HEAD links to files the public tree does not carry; fix them on main:" >&2
   printf '%s\n' "$dead_links" >&2
@@ -118,7 +122,7 @@ fi
 # The public tree's tests must import only public files, as verify-public-mirror.sh runs them at
 # publish (2026-12-03: #389 moved code to fl_re/, outside the allowlist, and three published tests
 # still imported it; only the 0.1.27 publish run noticed).
-(cd "$work_dir/head" && uv sync -q --directory mcp-server && uv pip install -q --python mcp-server/.venv/bin/python -e .)
+(cd "$work_dir/head" && uv sync -q --locked --directory mcp-server && uv pip install -q --python mcp-server/.venv/bin/python -e .)
 if ! collected=$(uv run --directory "$work_dir/head/mcp-server" pytest -q --collect-only 2>&1); then
   echo "refusing: public HEAD's tests do not import from the public tree alone; fix them on main:" >&2
   printf '%s\n' "$collected" | grep -E '^E |^ERROR' >&2

@@ -503,7 +503,9 @@ def test_fl_mcp_install_exits_zero_when_sound_search_is_not_published(tmp_path, 
     from fl_mcp.fl.steps import InstallStep
 
     ok = InstallStep(status="OK", detail="done")
-    for name in ("install_agent_project", "install_note_script", "install_controller", "configure_midi", "check_midi_ports"):
+    monkeypatch.setattr(install_mod, "fl_settings_dirs", lambda: [tmp_path])
+    monkeypatch.setattr(install_mod, "fl_process_running", lambda: False)
+    for name in ("install_agent_project", "install_note_script", "configure_midi", "check_midi_ports"):
         monkeypatch.setattr(install_mod, name, lambda ok=ok: ok)
     monkeypatch.setattr(install_mod.sound_packs, "install", lambda: ok)
     real = sound_search.install

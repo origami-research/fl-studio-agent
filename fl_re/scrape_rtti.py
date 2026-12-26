@@ -40,11 +40,11 @@ import hashlib
 import json
 import struct
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fl_mcp.profile import StructField, StructLayout, profile_to_dict
+from fl_mcp.profile import StructField, StructLayout, build_from_plist, parse_profile
 
 TK_RECORD = 0x0D
 TK_ARRAY = 0x0C
@@ -129,11 +129,20 @@ def _arm64_slice_bytes(data: bytes) -> bytes:
         raise ScrapeError("file too small to be a Mach-O image")
     if struct.unpack_from(">I", data, 0)[0] == _FAT_MAGIC:
         (nfat,) = struct.unpack_from(">I", data, 4)
+        table_end = 8 + 20 * nfat
+        if table_end > len(data):
+            raise ScrapeError("truncated architecture table")
+        slices = []
         for i in range(nfat):
             cputype, _sub, offset, size, _align = struct.unpack_from(">IIIII", data, 8 + 20 * i)
             if cputype == _CPU_TYPE_ARM64:
-                return data[offset : offset + size]
-        raise ScrapeError("fat binary has no arm64 slice")
+                if offset < table_end or size < 8 or offset + size > len(data):
+                    raise ScrapeError("invalid arm64 slice bounds")
+                slices.append((offset, size))
+        if len(slices) != 1:
+            raise ScrapeError("expected exactly one arm64 slice")
+        offset, size = slices[0]
+        data = data[offset : offset + size]
     if struct.unpack_from("<I", data, 0)[0] == _MH_MAGIC_64:
         (cputype,) = struct.unpack_from("<I", data, 4)
         if cputype != _CPU_TYPE_ARM64:
@@ -450,8 +459,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.merge is not None:
         try:
             doc = json.loads(args.merge.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
+            prior = parse_profile(doc)
+        except (OSError, ValueError) as exc:
             print(f"error: cannot read profile {args.merge}: {exc}", file=sys.stderr)
+            return 1
+        build = build_from_plist(dylib.parent.parent / "Info.plist", "arm64")
+        if (not build or not build.matches(prior.meta)
+                or result.dylib_sha256 != prior.meta.engine_dylib_sha256
+                or result.handled_max_id is None or result.jump_table_addr is None):
+            print("Only complete measurements of this exact engine may refresh an existing profile", file=sys.stderr)
             return 1
         merged = merge_scrape(doc, result, generated)
         args.merge.write_text(json.dumps(merged, indent=2) + "\n")
@@ -459,10 +475,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # No profile to merge into: print the scraper-owned blocks as JSON.
-    from fl_mcp.profile import BUILTIN_FALLBACK
-
-    skeleton = profile_to_dict(BUILTIN_FALLBACK)
-    print(json.dumps(merge_scrape(skeleton, result, generated), indent=2))
+    print(json.dumps(asdict(result), indent=2))
     return 0
 
 

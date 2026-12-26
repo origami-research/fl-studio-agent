@@ -126,10 +126,12 @@ def _windows_registry_user_data_dir() -> Path | None:
 
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Image-Line\Shared\Paths") as key:
-            raw, _ = winreg.QueryValueEx(key, "Shared data")
-    except OSError:
+            raw, kind = winreg.QueryValueEx(key, "Shared data")
+    except FileNotFoundError:
         return None
-    cleaned = str(raw).strip().rstrip("/\\") if raw else ""
+    if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) or not isinstance(raw, str):
+        raise OSError("Invalid FL Shared data registry value")
+    cleaned = raw.strip().rstrip("/\\") if raw else ""
     return Path(cleaned) if cleaned else None
 
 
@@ -144,47 +146,37 @@ def _registered_user_data_dir() -> Path | None:
     except OSError:
         return None
     match = _SHARED_DATA.search(text)
-    value = unescape(match.group(1)).strip().rstrip("/\\") if match else ""
+    value = unescape(match.group(1), {"&quot;": '"', "&apos;": "'"}).strip().rstrip("/\\") if match else ""
     return Path(value) if value else None
 
 
-def fl_user_data_dir() -> Path:
-    """FL's user data folder: what FL's registry/reg.xml records (the user can move it),
-    else OneDrive Documents on Windows 11 when active, else ~/Documents/Image-Line."""
+def _data_roots() -> tuple[Path, ...]:
+    """A moved library is exclusive, even when currently offline."""
     registered = _registered_user_data_dir()
     if registered is not None:
-        return registered
+        return (registered,)
     home = Path.home()
     default = home / "Documents" / "Image-Line"
     if sys.platform == "win32":
-        one_drive = os.environ.get("ONEDRIVE")
-        od_root = (Path(one_drive) if one_drive else home / "OneDrive") / "Documents" / "Image-Line"
-        if (od_root / "FL Studio" / "Settings").is_dir() or (not default.is_dir() and od_root.is_dir()):
-            return od_root
-    return default
+        cloud = Path(os.environ.get("ONEDRIVE") or home / "OneDrive")
+        return cloud / "Documents" / "Image-Line", default
+    return default, home / "Image-Line"
+
+
+def fl_user_data_dir() -> Path:
+    """Use the same priority as the controller and Bridge, even on a custom install."""
+    roots = _data_roots()
+    for root in roots:
+        if (root / "FL Studio" / "Settings").is_dir():
+            return root
+    if sys.platform == "win32" and (roots[-1].is_dir() or not roots[0].is_dir()):
+        return roots[-1]
+    return roots[0]
 
 
 def fl_settings_dirs() -> list[Path]:
-    """Candidate 'Image-Line/FL Studio/Settings' directories, most likely first.
-    A folder FL records for itself is the only candidate: an old default left
-    behind after a move is stale, not a second spool."""
-    registered = _registered_user_data_dir()
-    if registered:
-        settings = registered / "FL Studio" / "Settings"
-        return [settings] if settings.is_dir() else []
-    home = Path.home()
-    if sys.platform == "win32":
-        one_drive = os.environ.get("ONEDRIVE")
-        od_root = (Path(one_drive) if one_drive else home / "OneDrive") / "Documents" / "Image-Line"
-        roots = [od_root, home / "Documents" / "Image-Line"]
-    else:
-        roots = [home / "Documents" / "Image-Line", home / "Image-Line"]
-    seen: list[Path] = []
-    for r in roots:
-        candidate = r / "FL Studio" / "Settings"
-        if candidate.is_dir() and candidate not in seen:
-            seen.append(candidate)
-    return seen
+    """Existing FL settings directories in device installation order."""
+    return [settings for root in dict.fromkeys(_data_roots()) if (settings := root / "FL Studio" / "Settings").is_dir()]
 
 
 def primary_settings_dir() -> Path | None:

@@ -19,7 +19,7 @@ from fl_mcp import errors
 from fl_mcp.errors import WriteRejected
 from fl_mcp.schemas import ChannelRoute, MixerEffect, MixerLevels, MixerSend
 
-from .controls import PICKUP_NONE, _live_int, _live_read, _live_write
+from .controls import PICKUP_NONE, _live_int, _live_read, _live_write, check_effect, plugin_name
 
 # Effect slots on one mixer track (FL's slots 0..9).
 MIXER_SLOTS = 10
@@ -48,12 +48,16 @@ def effect(session: FLSession, call: str, track: int, slot: int) -> MixerEffect:
     """THE lookup of one mixer slot's effect (MixerTrack.effect, Pattern.automate on an effect): the
     effect FL has there, or a refusal naming the empty slot. Three reads (the track count,
     whether the slot holds a plugin, and its name), never a scan of the mixer."""
-    require_effect(session, call, track, slot)
-    plugin = str(_live_read(session, "plugins.getPluginName", [track, slot, False]))
-    return MixerEffect(mixer_track=track, slot=slot, plugin=plugin)
+    _require_slot(session, call, track, slot)
+    return MixerEffect(mixer_track=track, slot=slot, plugin=plugin_name(session, track, slot))
 
 
-def require_effect(session: FLSession, call: str, track: int, slot: int) -> None:
+def require_effect(session: FLSession, expected: MixerEffect) -> None:
+    _require_slot(session, "MixerTrack.effect", expected.mixer_track, expected.slot)
+    check_effect(session, expected)
+
+
+def _require_slot(session: FLSession, call: str, track: int, slot: int) -> None:
     """Refuse a mixer slot that holds no effect, before its parameters are read or set:
     the track count and whether the slot holds a plugin, two reads."""
     _require_mixer_track(session, call, track)

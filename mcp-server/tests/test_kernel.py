@@ -92,6 +92,19 @@ def test_namespace_persists_across_cells(host):
     assert host.run("double(value), math.pi > 3").result == "(42, True)"
 
 
+@pytest.mark.parametrize(("code", "diagnosis"), [
+    ("class Broken:\n    def __repr__(self): raise ValueError('missing field')\nBroken()", "missing field"),
+    ("class Broken(TypeError):\n    def __str__(self): raise ValueError()\nraise Broken()", "Broken"),
+])
+def test_failed_display_preserves_the_edit_and_kernel(host, code, diagnosis):
+    result = host.run("saved = fl.set_tempo(122)\nprint('done')\n" + code)
+    assert result.outcome == "error", result.traceback
+    assert result.stdout == "done\n"
+    assert diagnosis in result.traceback
+    assert result.actions == ["Set tempo to 122 BPM"]
+    assert host.run("saved, fl.tempo").result == "(122.0, 122.0)"
+
+
 def test_workspace_is_cwd_home_and_importable(host, workspace):
     """Model files live in the workspace, and a module written there imports like a notebook's."""
     host.run("from pathlib import Path\nPath('helper.py').write_text('ANSWER = 7')")
@@ -192,11 +205,13 @@ def test_system_exit_is_an_error_and_the_kernel_survives(host):
 
 def test_os_exit_loses_the_kernel_and_the_next_run_starts_fresh(host):
     host.run("kept = 'yes'")
-    lost = host.run("import os\nos._exit(4)")
+    lost = host.run("import os\nfl.set_tempo(122)\nos._exit(4)")
     assert lost.outcome == "kernel_lost"
     assert "exited with code 4" in lost.traceback
+    assert "Check actions" in lost.traceback and lost.actions == ["Set tempo to 122 BPM"]
     fresh = host.run("kept")
     assert fresh.outcome == "error" and "NameError" in fresh.traceback
+    assert host.run("fl.tempo").result == "122.0"
 
 
 def test_a_runaway_loop_is_interrupted_and_state_survives(session, workspace):
@@ -532,6 +547,25 @@ def test_an_uncaught_tool_error_shows_its_fix_in_the_traceback(host, session):
     result = host.run("fl.pattern().track('Kick').write([Note(key=36, start=0, length=1)])")
     assert result.outcome == "error"
     assert result.traceback.endswith(f"ToolError: {refusal.message}\nFix: {refusal.fix}\n"), result.traceback
+
+
+def test_unconfirmed_edit_does_not_recommend_replacing_the_roll(host, session):
+    session.fail_next_write = errors.note_plane_unavailable(17, 2.0)
+    result = host.run("fl.pattern().track('Kick').write([Note(36, 0, 1)])")
+    assert result.outcome == "error" and not result.actions
+    assert "17" in result.traceback and "confirm" in result.traceback
+    assert "check" in result.traceback.lower() and "replace" not in result.traceback
+    assert host.run("fl.pattern().track('Kick').notes()").result == "[]"
+
+
+def test_long_traceback_keeps_the_failing_line_and_fix(monkeypatch):
+    monkeypatch.setattr("fl_mcp.kernel.cell.OUTPUT_LIMIT_CHARS", 256)
+    error = errors.unknown_target("parameter", "a" * 1000, ["Cutoff", "Attack"])
+    result = run_cell("raise error", {**new_namespace(None), "error": error})
+    assert 'File "<fl>", line 1' in result.traceback
+    assert "more characters not shown" in result.traceback
+    assert result.traceback.endswith(f"Fix: {error.fix}\n")
+    assert "Cutoff" in error.fix and "template" not in error.fix
 
 
 @pytest.mark.parametrize("fix", ["", "No pattern 'x'."])

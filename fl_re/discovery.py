@@ -29,6 +29,7 @@ across passes). Together: a crash STRICTLY advances discovery.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
@@ -195,7 +196,13 @@ def discover(
         commands = spec.commands(profile)
         responses: list[Response] = []
         for i, cmd in enumerate(commands):
-            key = f"{spec.name}/{i}"
+            # An acknowledged result belongs to this binary pair and this
+            # request. Neither a reused run directory nor pass order proves it.
+            m = profile.meta
+            context = (m.os, m.arch, m.fl_version, m.fl_build, m.engine_dylib_sha256,
+                       m.launcher_sha256, cmd.op, cmd.args)
+            evidence = json.dumps(context, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            key = f"{spec.name}/{i}/{hashlib.sha256(evidence.encode()).hexdigest()}"
             cached = ledger.get(key) if ledger is not None else None
             if cached is not None:
                 log.info("discovery: %s resumed from ledger", key)

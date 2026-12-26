@@ -123,6 +123,7 @@ def test_timeout_cancels_the_command_then_raises(tmp_path):
 
     assert excinfo.value.category == "note_plane_unavailable"
     assert excinfo.value.retryable is True
+    assert "confirm" in excinfo.value.message and "Check what changed" in excinfo.value.fix
     # A late manual trigger must find a tombstone, not the command: the tool
     # already reported this write as failed.
     on_disk = read_json(root / "commands" / f"{CMD.id:06d}.json")

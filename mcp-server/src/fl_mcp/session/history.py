@@ -42,12 +42,20 @@ RENDERS = frozenset({"render_wav", "check", "audition"})
 
 # The writes whose FL steps `general.undoUp` reverts, measured live on FL 2026 (the research note).
 # A write outside it has to leave an inverse (``History.take_back``), or undo refuses to go past it.
-REVERTS = frozenset({"write_notes", "clear_notes", "place_sound", "load_sound"})
+REVERTS = frozenset({"write_notes", "place_sound", "load_sound"})
+
+
+def _position(read: Any) -> int:
+    if isinstance(read, dict):
+        pos, last = read.get("history_pos"), read.get("history_last")
+        if type(pos) is int and type(last) is int and 0 <= pos < RING and 0 <= last <= RING:
+            return (pos - last) % RING
+    raise errors.fl_api_error("state.undo_probe", "invalid undo position")
 
 
 def _nothing() -> errors.ToolError:
     return errors.ToolError(
-        "fl_api_error", "fl has changed nothing in this FL session that undo can take back.", "Nothing to undo."
+        "fl_api_error", "There is nothing fl can safely undo.", "Check FL's undo history before making another edit."
     )
 
 
@@ -86,8 +94,11 @@ class History:
 
     def position(self) -> int:
         """FL's undo position: the steps in its history, less those undone."""
-        read = self._link.call("state.undo_probe")
-        return (int(read["history_pos"]) - int(read["history_last"])) % RING
+        try:
+            return _position(self._link.call("state.undo_probe"))
+        except Exception:
+            self._calls.clear()  # the ring can return to the same position during a gap
+            raise
 
     def take_back(self, op: str, args: list[Any]) -> None:
         """Note, before the write inside the current call, the controller write that puts back the
@@ -111,11 +122,15 @@ class History:
         try:
             yield
         finally:
-            after = self.position()
-            if after != before:
-                self._calls.append(_Call(before, after, action, caches, tuple(self._inverse)))
-                while sum(c.weight for c in self._calls) >= RING:
-                    del self._calls[0]  # the oldest steps have left FL's ring
+            try:
+                after = self.position()
+            except Exception as exc:  # noqa: BLE001 - bookkeeping cannot replace the edit's result or error
+                log.warning("Lost undo history after %s: %s", action, exc)
+            else:
+                if after != before:
+                    self._calls.append(_Call(before, after, action, caches, tuple(self._inverse)))
+                    while sum(c.weight for c in self._calls) >= RING:
+                        del self._calls[0]  # the oldest steps have left FL's ring
 
     def mark(self) -> int:
         return self.position()
@@ -151,20 +166,33 @@ class History:
                 f"FL's undo does not revert {stuck}, and nothing was undone.",
                 "Set it back with the call that made it.",
             )
+        # An inverse can land even when its reply is lost. Only reinstate the
+        # earlier ledger after the entire operation and its readback succeed.
+        earlier, self._calls = self._calls[:start], []
+        budget = 0
         for call in reversed(taken):
+            budget += call.weight
             if call.action in REVERTS:
-                self._step_back_to(call.before)
+                self._step_back_to(call.before, budget)
+                budget = 0
             for op, args in reversed(call.inverse):
                 self._link.command(op, args)
-        self._step_back_to(to)
-        if (landed := self.position()) != to:
-            raise errors.ToolError(
-                "fl_api_error", f"FL's undo moved to step {landed}, not {to}.", "Read FL's state before changing anything."
-            )
+        if budget:
+            self._step_back_to(to, budget)
         self._restore(taken[0].caches)
-        del self._calls[start:]
+        self._calls = earlier
         return sum(c.changes_song for c in taken)
 
-    def _step_back_to(self, target: int) -> None:
-        for _ in range((self.position() - target) % RING):
+    def _step_back_to(self, target: int, budget: int) -> None:
+        # Never turn a one-step overshoot into another RING - 1 undo commands.
+        distance = (self.position() - target) % RING
+        if not 0 < distance <= budget:
+            raise errors.ToolError(
+                "fl_api_error", "FL's history moved outside this undo.", "Check FL's undo history before editing again."
+            )
+        for _ in range(distance):
             self._link.command("general.undoUp")
+        if (landed := self.position()) != target:
+            raise errors.ToolError(
+                "fl_api_error", f"FL's undo moved to step {landed}, not {target}.", "Read FL's state before changing anything."
+            )

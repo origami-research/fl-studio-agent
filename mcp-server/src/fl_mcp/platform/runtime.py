@@ -14,7 +14,6 @@ from fl_mcp.core.carriers.wire import MidiControl, windows_midi_control
 from fl_mcp.fl import paths, process
 from fl_mcp.kernel.launch import Launcher, PosixLauncher
 from fl_mcp.kernel.seatbelt import SeatbeltLauncher
-from fl_mcp.kernel.windows import AppContainerLauncher, CtypesWin32, icacls_path
 
 # macOS only: "1" runs model code unconfined, with the developer's own access,
 # for working on the engine where the sandbox gets in the way (docs/38).
@@ -152,6 +151,10 @@ class WindowsPlatform:
         return _WindowsProcessSweep()
 
     def kernel_launcher(self) -> Launcher:
+        # Only the host creates the AppContainer. Loading its Win32 bindings
+        # inside the confined child can fail before that child reports Ready.
+        from fl_mcp.kernel.windows import AppContainerLauncher, CtypesWin32, icacls_path
+
         return AppContainerLauncher(CtypesWin32(icacls_path(os.environ)))
 
 

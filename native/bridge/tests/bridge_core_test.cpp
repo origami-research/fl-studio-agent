@@ -22,10 +22,15 @@
 #include "bridge_core.h"
 #include "bridge_capture.h"
 #include "bridge_discover.h"
+#include "bridge_files.h"
 #include "fl_dispatch_ledger.h"
 #include "fl_host_abi.h"
 #include FL_MCP_PLUGIN_API_HEADER
 #include "mock_host.h"
+
+namespace bridge_core {
+std::string SelectUserDataDir(const std::string &home, const std::string &registry, const std::string &cloud);
+}
 
 namespace {
 
@@ -44,7 +49,7 @@ int g_failures = 0;
 
 bool MakeDirs(const std::string &path) {
   std::error_code error;
-  std::filesystem::create_directories(path, error);
+  std::filesystem::create_directories(std::filesystem::u8path(path), error);
   return !error;
 }
 
@@ -54,16 +59,16 @@ std::string TempDir(const char *name) {
       (std::string(name) + "_" + std::to_string(
           std::chrono::steady_clock::now().time_since_epoch().count()));
   if (error || !std::filesystem::create_directory(path, error)) return {};
-  return path.string();
+  return path.u8string();
 }
 
 void WriteFile(const std::string &path, const std::string &text) {
-  std::ofstream f(path, std::ios::trunc);
+  std::ofstream f(std::filesystem::u8path(path), std::ios::trunc);
   f << text;
 }
 
 std::string ReadFile(const std::string &path) {
-  std::ifstream f(path);
+  std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
   std::stringstream ss;
   ss << f.rdbuf();
   return ss.str();
@@ -138,6 +143,91 @@ void WriteQueue(const std::string &root, const std::vector<int> &ids) {
 
 }  // namespace
 
+static void TestSettingsPrecedence() {
+  const auto home = TempDir("bridge_settings");
+  CHECK(!home.empty());
+  if (home.empty()) return;
+  const auto documents = home + "/Documents/Image-Line";
+  const auto alternate = home + "/Image-Line";
+  const auto cloud = home + u8"/OneDrive - \u97f3\u697d";
+  const auto redirected = cloud + "/Documents/Image-Line";
+  const auto migrated = home + "/OneDrive/Documents/Image-Line";
+  auto select = [&](const std::string &one_drive, const std::string &registry = "") {
+    return bridge_core::SelectUserDataDir(home, registry, one_drive);
+  };
+  auto settings = [](const std::string &root) { CHECK(MakeDirs(root + "/FL Studio/Settings")); };
+
+  // A synced copy in ~/OneDrive is never a macOS default. A Windows
+  // ONEDRIVE override replaces ~/OneDrive, even while it is unavailable.
+  settings(migrated);
+  settings(alternate);
+  CHECK(select("") == alternate);
+  CHECK(select(cloud) == documents);
+  settings(documents);
+  CHECK(select("") == documents);
+  CHECK(select(cloud) == documents);
+  CHECK(select(home + "/OneDrive") == migrated);
+  CHECK(MakeDirs(redirected));
+  CHECK(select(cloud) == documents);  // library alone is not initialized
+  settings(redirected);
+  CHECK(select(cloud) == redirected);
+  CHECK(select("") == documents);
+
+  // A moved library owns the session even if missing. Neither a stale
+  // default nor a stale reg.xml can displace an explicit registry path.
+  const auto prefs = home + "/Library/Preferences/Image-Line";
+  CHECK(MakeDirs(prefs));
+  WriteFile(prefs + "/reg.xml", "<Value Name=\"Shared data\">" + home + "/A &amp; B/</Value>");
+  CHECK(select("") == home + "/A & B");
+  CHECK(select(cloud) == home + "/A & B");
+  const auto registry = home + u8"/\u5f55\u97f3 &amp; studio";
+  CHECK(select(cloud, registry) == registry);  // registry values are not XML
+  settings(registry);
+  CHECK(select(cloud, registry) == registry);
+  WriteFile(prefs + "/reg.xml", "<Value Name=\"Shared data\">broken<Key>");
+  CHECK(select(cloud).empty());
+  CHECK(select(cloud, registry) == registry);
+  std::error_code ec;
+  std::filesystem::remove_all(std::filesystem::u8path(home), ec);
+}
+
+// Test the actual status/heartbeat publisher independently of FL. Compare
+// against C++ filesystem paths, never a narrow read through the same helper.
+static void TestUnicodeHeartbeat() {
+  const auto temp = TempDir("bridge_heartbeat");
+  CHECK(!temp.empty());
+  if (temp.empty()) return;
+  std::string dir = temp;
+  while (dir.size() <= 512) dir += u8"/\u97f3\u697d \U0001F3B6";
+  auto expected = std::filesystem::u8path(dir);
+#if defined(_WIN32)
+  expected.make_preferred();
+  if (expected.native().compare(0, 4, L"\\\\?\\") != 0) {
+    const auto &s = expected.native();
+    expected = s.compare(0, 2, L"\\\\") == 0 ? L"\\\\?\\UNC\\" + s.substr(2) : L"\\\\?\\" + s;
+  }
+  const auto previous = bridge_files::Environment("FLMCP_SPOOL_ROOT");
+  CHECK(_wputenv_s(L"FLMCP_SPOOL_ROOT", std::filesystem::u8path(dir).c_str()) == 0);
+  CHECK(bridge_core::LiveSpoolRoots() == std::vector<std::string>{dir});
+  CHECK(_wputenv_s(L"FLMCP_SPOOL_ROOT", std::filesystem::u8path(previous).c_str()) == 0);
+#endif
+  std::error_code ec;
+  CHECK(std::filesystem::create_directories(expected, ec));
+  const auto path = dir + "/bridge_heartbeat.txt";
+  CHECK(bridge_files::Replace(path, "old"));
+  const auto heartbeat = bridge_core::FormatHeartbeat(bridge_core::HeartbeatState{});
+  CHECK(bridge_files::Replace(path, heartbeat));
+  {
+    std::ifstream input(expected / "bridge_heartbeat.txt", std::ios::binary);
+    std::stringstream contents;
+    contents << input.rdbuf();
+    CHECK(contents.str() == heartbeat);
+  }
+  CHECK(!std::filesystem::exists(expected / "bridge_heartbeat.txt.tmp"));
+  std::filesystem::remove_all(expected, ec);
+  std::filesystem::remove_all(std::filesystem::u8path(temp), ec);
+}
+
 // The block that completes a capture is normally partial (the transport does
 // not stop on a block boundary). Its unwanted tail must not count as a ring
 // overrun: live run probe 2026-09-04 reported "capture ring overrun" with
@@ -145,9 +235,11 @@ void WriteQueue(const std::string &root, const std::vector<int> &ids) {
 static void TestCaptureFinalPartialBlockIsNotADrop() {
   bridge_capture::Capture capture;
   capture.SetSampleRate(48000);
-  const std::string root = TempDir("bridge_capture_test_root");
-  CHECK(!root.empty());
-  if (root.empty()) return;
+  const auto temp = TempDir("bridge_capture_test_root");
+  CHECK(!temp.empty());
+  if (temp.empty()) return;
+  const auto root = temp + u8"/\u5f55\u97f3 \U0001F3B5";
+  CHECK(MakeDirs(root));
   // 16384 frames minimum ring; request exactly 20000 frames.
   const auto start = capture.Start(20000.0 / 48000.0, 48000, root, 7);
   CHECK(start.ok);
@@ -162,42 +254,51 @@ static void TestCaptureFinalPartialBlockIsNotADrop() {
   CHECK(stop.frames_written == 20000);
   CHECK(stop.drop_count == 0);
   CHECK(stop.ok);
+  CHECK(stop.path == root + "/captures/capture-7.wav");
+  CHECK(ReadFile(stop.path).substr(0, 4) == "RIFF");
 }
 
 int main() {
+  TestSettingsPrecedence();
+  TestUnicodeHeartbeat();
   TestCaptureFinalPartialBlockIsNotADrop();
-  const std::string home = TempDir("bridge_core_test");
-  CHECK(!home.empty());
-  if (home.empty()) return 1;
+  const auto temp = TempDir("bridge_core_test");
+  CHECK(!temp.empty());
+  if (temp.empty()) return 1;
+  // Exercise the whole queue, response and replay ledger in the selected
+  // library with a competing default and no spool override.
+  const auto home = temp + u8"/\u97f3\u697d \U0001F3B6";
+  CHECK(MakeDirs(home + "/Documents/Image-Line/FL Studio/Settings"));
+  CHECK(MakeDirs(home + "/OneDrive/Documents/Image-Line/FL Studio/Settings"));
 
   // Capture commands use the same claimed-once spool executor and carry the
   // artifact receipt the engine needs, without involving a mixer callback.
   {
     FakeCapture capture;
     bridge_core::ExecResult start = bridge_core::ExecuteCommand(
-        nullptr, 0, {}, bridge_core::kDefaultPPQ,
+        nullptr, 0, {}, bridge_mock::kProject, bridge_core::kDefaultPPQ,
         "{\"proto\":2,\"id\":701,\"op\":\"capture_start\",\"args\":{\"seconds\":1.5,\"sample_rate_hint\":48000}}",
         nullptr, &capture);
     CHECK(!start.outcome.ok);  // roots are mandatory for an artifact path
     bridge_core::ExecResult rooted_start = bridge_core::ExecuteCommand(
-        nullptr, 0, {home}, bridge_core::kDefaultPPQ,
+        nullptr, 0, {home}, bridge_mock::kProject, bridge_core::kDefaultPPQ,
         "{\"proto\":2,\"id\":703,\"op\":\"capture_start\",\"args\":{\"seconds\":1.5,\"sample_rate_hint\":48000}}",
         nullptr, &capture);
     CHECK(rooted_start.outcome.ok);
     CHECK(capture.started_seconds == 1.5);
     CHECK(capture.started_rate == 48000);
     bridge_core::ExecResult stop = bridge_core::ExecuteCommand(
-        nullptr, 0, {home}, bridge_core::kDefaultPPQ,
+        nullptr, 0, {home}, bridge_mock::kProject, bridge_core::kDefaultPPQ,
         "{\"proto\":2,\"id\":702,\"op\":\"capture_stop\",\"args\":{}}", nullptr, &capture);
     CHECK(stop.outcome.ok);
     CHECK(Contains(stop.ack_json, "\"path\": \"/tmp/capture.wav\""));
     CHECK(Contains(stop.ack_json, "\"frames_written\": 12"));
     bridge_core::ExecResult stream_start = bridge_core::ExecuteCommand(
-        nullptr, 0, {home}, bridge_core::kDefaultPPQ,
+        nullptr, 0, {home}, bridge_mock::kProject, bridge_core::kDefaultPPQ,
         "{\"proto\":2,\"id\":704,\"op\":\"stream_start\",\"args\":{\"port\":49152}}", nullptr, &capture);
     CHECK(stream_start.outcome.ok);
     bridge_core::ExecResult stream_stop = bridge_core::ExecuteCommand(
-        nullptr, 0, {home}, bridge_core::kDefaultPPQ,
+        nullptr, 0, {home}, bridge_mock::kProject, bridge_core::kDefaultPPQ,
         "{\"proto\":2,\"id\":705,\"op\":\"stream_stop\",\"args\":{}}", nullptr, &capture);
     CHECK(stream_stop.outcome.ok);
   }
@@ -239,6 +340,11 @@ int main() {
 
   std::vector<std::string> roots = bridge_core::SpoolRoots(home.c_str());
   CHECK(roots.size() == 2);
+#if defined(_WIN32)
+  CHECK(roots[0] == home + "/OneDrive/Documents/Image-Line/FL Studio/Settings/Piano roll scripts/FLMCP");
+#else
+  CHECK(roots[0] == home + "/Documents/Image-Line/FL Studio/Settings/Piano roll scripts/FLMCP");
+#endif
   CHECK(Contains(roots[0], "Piano roll scripts/FLMCP"));
   std::vector<std::string> isolated = bridge_core::SpoolRoots(home.c_str(), "/tmp/flmcp-session-a");
   CHECK(isolated.size() == 1);
@@ -249,26 +355,24 @@ int main() {
     CHECK(bridge_core::UserDataDir(other.c_str()) == other + "/Documents/Image-Line");
     CHECK(MakeDirs(other + "/Library/Preferences/Image-Line"));
     const std::string reg = other + "/Library/Preferences/Image-Line/reg.xml";
-    FILE *f = fopen(reg.c_str(), "wb");
-    CHECK(f != nullptr);
-    fputs("<Key Name=\"Paths\"><Value Name=\"Other\" Type=\"2\">/x/</Value></Key>", f);
-    fclose(f);
+    WriteFile(reg, "<Key Name=\"Paths\"><Value Name=\"Other\" Type=\"2\">/x/</Value></Key>");
     CHECK(bridge_core::UserDataDir(other.c_str()) == other + "/Documents/Image-Line");
-    f = fopen(reg.c_str(), "wb");
-    fputs("<Value Name=\"Shared data\" Type=\"2\">/Users/x/Documents/Music/Image-Line/</Value>", f);
-    fclose(f);
+    WriteFile(reg, "<Value Name=\"Shared data\" Type=\"2\">/Users/x/Documents/Music/Image-Line/</Value>");
     CHECK(bridge_core::UserDataDir(other.c_str()) == "/Users/x/Documents/Music/Image-Line");
     CHECK(Contains(bridge_core::SpoolRoots(other.c_str())[0], "/Users/x/Documents/Music/Image-Line/FL Studio/Settings/"));
 
     // XML entity unescaping + OneDrive Documents fallback when ~/Documents/Image-Line is absent.
-    f = fopen(reg.c_str(), "wb");
-    fputs("<Value Name=\"Shared data\" Type=\"2\">/Users/x/R&amp;B Beats/Image-Line/</Value>", f);
-    fclose(f);
+    WriteFile(reg, "<Value Name=\"Shared data\" Type=\"2\">/Users/x/R&amp;B Beats/Image-Line/</Value>");
     CHECK(bridge_core::UserDataDir(other.c_str()) == "/Users/x/R&B Beats/Image-Line");
 
     const std::string od_home = TempDir("bridge_core_test_onedrive");
     CHECK(MakeDirs(od_home + "/OneDrive/Documents/Image-Line/FL Studio/Settings"));
+#if defined(_WIN32)
     CHECK(bridge_core::UserDataDir(od_home.c_str()) == od_home + "/OneDrive/Documents/Image-Line");
+#else
+    CHECK(MakeDirs(od_home + "/Image-Line/FL Studio/Settings"));
+    CHECK(bridge_core::UserDataDir(od_home.c_str()) == od_home + "/Image-Line");
+#endif
   }
 
   // --- minijson hardening: recursion cap, control-char escaping, C-locale numbers
@@ -426,10 +530,84 @@ int main() {
     }
   }
 
-  // --- 3. PollOnce end-to-end: v2 command -> host call + ledger + response ----
+  // A stale file from the same FL PID can outlive a song. Retire its epoch
+  // without waiting for the next heartbeat, and check again at host dispatch.
+  {
+    static bridge_core::ProjectEpoch project(bridge_mock::kEpoch);
+    const std::string clear = R"(,"op":"clear_notes","args":{"target":{"pattern":3,"channel":1}}})";
+    MockHost host;
+    WriteFile(CmdPath(preferred, 320), bridge_mock::Mutation(320) + clear);
+    WriteQueue(preferred, {320});
+    project.Invalidate();
+    CHECK(!project.Matches(bridge_mock::kEpoch));
+    auto delayed = bridge_core::PollOnce(host.as_host(), 0, roots, project, bridge_core::kDefaultPPQ);
+    CHECK(delayed.had_command && !delayed.ok);
+    CHECK(host.calls.empty());
+    const auto refusal = ReadFile(RespPath(preferred, 320));
+    CHECK(Contains(refusal, "\"project_epoch\": \"" + bridge_mock::kEpoch + "\""));
+    CHECK(Contains(refusal, "\"request_id\": \"00000000000000000000000000000320\""));
+    CHECK(Contains(refusal, "\"op\": \"clear_notes\""));
+    const auto next = project.Publish();
+    CHECK(next.size() == 32 && next.find_first_not_of("0123456789abcdef") == std::string::npos);
+    CHECK(next != bridge_mock::kEpoch && next == project.Publish() && project.Matches(next));
+    bridge_core::ProjectEpoch another;
+    CHECK(next != another.Publish());
+    bridge_core::HeartbeatState hb;
+    hb.project_epoch = next;
+    CHECK(Contains(bridge_core::FormatHeartbeat(hb), "project_epoch=" + next + "\n"));
+
+    std::string current = bridge_mock::Mutation(321) + clear;
+    current.replace(current.find(bridge_mock::kEpoch), 32, next);
+    bridge_core::SetHostCallTrace([](const char *, int, int) { project.Invalidate(); });
+    auto race = bridge_core::ExecuteCommand(host.as_host(), 0, roots, project, bridge_core::kDefaultPPQ, current, nullptr);
+    bridge_core::SetHostCallTrace(nullptr);
+    CHECK(!race.outcome.ok && Contains(race.ack_json, "before dispatch"));
+    CHECK(host.calls.empty());
+
+    // A project change after FL received a call makes its outcome uncertain.
+    // In particular, do not forward SetDirty into a different song.
+    static bridge_core::ProjectEpoch mid_call(bridge_mock::kEpoch);
+    MockHost interrupted;
+    bridge_core::SetHostCallTrace([](const char *phase, int, int) {
+      if (std::string(phase) == "FHD_AddNotesToPR:return") mid_call.Invalidate();
+    });
+    auto uncertain = bridge_core::ExecuteCommand(interrupted.as_host(), 0, roots, mid_call,
+                                                bridge_core::kDefaultPPQ, bridge_mock::Mutation(329) + clear, nullptr);
+    bridge_core::SetHostCallTrace(nullptr);
+    CHECK(!uncertain.outcome.ok && Contains(uncertain.ack_json, "\"outcome_unknown\": true"));
+    CHECK(interrupted.chords.size() == 1 && interrupted.set_dirty_calls == 0);
+
+    const std::string malformed[] = {
+        R"({"id":322,"proto":2)" + clear,
+        R"({"id":323,"proto":3)" + clear,
+        R"({"id":324,"proto":3,"project_epoch":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")" + clear,
+        R"({"id":325,"proto":3,"request_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")" + clear,
+        bridge_mock::Mutation(326) + R"(,"request_id":"short")" + clear,
+        bridge_mock::Mutation(327) + R"(,"project_epoch":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")" + clear,
+    };
+    for (const auto &payload : malformed) {
+      auto result = bridge_core::ExecuteCommand(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, payload, nullptr);
+      CHECK(!result.outcome.ok && Contains(result.ack_json, "\"ok\": false"));
+    }
+    std::string uppercase = bridge_mock::Mutation(328) + clear;
+    uppercase.replace(uppercase.find("00000000"), 1, "A");
+    CHECK(!bridge_core::ExecuteCommand(host.as_host(), 0, roots, bridge_mock::kProject,
+                                       bridge_core::kDefaultPPQ, uppercase, nullptr).outcome.ok);
+
+    // The command ID inside the file must agree with the queued filename. A
+    // malformed head must neither hijack another ID nor block the next ping.
+    WriteFile(CmdPath(preferred, 330), bridge_mock::Mutation(331) + clear);
+    WriteFile(CmdPath(preferred, 332), R"({"proto":2,"op":"ping","id":332})");
+    WriteQueue(preferred, {330, 332});
+    auto ping = bridge_core::PollOnce(host.as_host(), 0, roots, project, bridge_core::kDefaultPPQ);
+    CHECK(ping.ok && ping.id == 332 && !bridge_core::AlreadyConsumed(roots, 331));
+    CHECK(host.calls.empty());
+  }
+
+  // --- 3. PollOnce end-to-end: bound command -> host call + ledger + response ----
   {
     WriteFile(CmdPath(preferred, 42),
-              "{\"proto\":2,\"id\":42,\"op\":\"add_notes\",\"args\":{"
+              bridge_mock::Mutation(42) + ",\"op\":\"add_notes\",\"args\":{"
               "\"target\":{\"pattern\":2,\"channel\":5},\"mode\":\"merge\",\"ppq\":96,"
               "\"notes\":[{\"key\":64,\"start\":1.0,\"length\":2.0,\"velocity\":0.8,"
               "\"pan\":0.5,\"color\":1}]}}");
@@ -437,7 +615,7 @@ int main() {
 
     MockHost host;
     bridge_core::PollOutcome out = bridge_core::PollOnce(
-        host.as_host(), /*host_tag=*/0x1122334455667788LL, roots, bridge_core::kDefaultPPQ);
+        host.as_host(), /*host_tag=*/0x1122334455667788LL, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
 
     CHECK(out.had_command);
     CHECK(out.ok);
@@ -499,14 +677,14 @@ int main() {
   {
     // The command is a tombstone now and the id is in the ledger; re-poll no-ops.
     MockHost host;
-    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(!out.had_command);
     CHECK(host.chords.empty());
 
     // Even if a stale live command with the same id reappears, the ledger blocks it.
     WriteFile(CmdPath(preferred, 42),
-              "{\"proto\":2,\"id\":42,\"op\":\"add_notes\",\"args\":{\"notes\":[]}}");
-    bridge_core::PollOutcome out2 = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+              bridge_mock::Mutation(42) + ",\"op\":\"add_notes\",\"args\":{\"notes\":[]}}");
+    bridge_core::PollOutcome out2 = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(!out2.had_command);
     CHECK(host.chords.empty());
   }
@@ -520,11 +698,11 @@ int main() {
     WriteQueue(preferred, {42, 51, 50});  // 42 already consumed
 
     MockHost host;
-    bridge_core::PollOutcome first = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+    bridge_core::PollOutcome first = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(first.had_command);
     CHECK(first.id == 50);
     CHECK(first.ok);
-    bridge_core::PollOutcome second = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+    bridge_core::PollOutcome second = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(second.had_command);
     CHECK(second.id == 51);
     // ping never touches the host.
@@ -537,11 +715,11 @@ int main() {
   // --- 6. clear_notes maps to NPF_EmptyFirst with zero notes, target honored --
   {
     WriteFile(CmdPath(preferred, 60),
-              "{\"proto\":2,\"id\":60,\"op\":\"clear_notes\",\"args\":{"
+              bridge_mock::Mutation(60) + ",\"op\":\"clear_notes\",\"args\":{"
               "\"target\":{\"pattern\":3,\"channel\":1}}}");
     WriteQueue(preferred, {60});
     MockHost host;
-    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(out.had_command);
     CHECK(out.ok);
     CHECK(host.chords.size() == 1);
@@ -561,7 +739,7 @@ int main() {
               "\"notes\":[{\"key\":60,\"start\":0,\"length\":1}]}}");
     WriteQueue(preferred, {70});
     MockHost host;
-    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(out.had_command);
     CHECK(!out.ok);
     CHECK(host.chords.empty());
@@ -574,11 +752,11 @@ int main() {
   // --- 8. claim-before-execute: a command that fails is still consumed --------
   {
     WriteFile(CmdPath(preferred, 80),
-              "{\"proto\":2,\"id\":80,\"op\":\"add_notes\",\"args\":{"
+              bridge_mock::Mutation(80) + ",\"op\":\"add_notes\",\"args\":{"
               "\"notes\":[{\"key\":60,\"start\":0,\"length\":1}]}}");
     WriteQueue(preferred, {80});
     bridge_core::PollOutcome out =
-        bridge_core::PollOnce(/*host=*/nullptr, 0, roots, bridge_core::kDefaultPPQ);
+        bridge_core::PollOnce(/*host=*/nullptr, 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(out.had_command);
     CHECK(!out.ok);
     CHECK(out.error == "no plugin host");
@@ -594,7 +772,7 @@ int main() {
               "{\"proto\":2,\"id\":91,\"op\":\"ping\",\"args\":{}}");
     WriteQueue(preferred, {90, 91});
     MockHost host;
-    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(out.had_command);
     CHECK(out.id == 91);
     CHECK(!bridge_core::AlreadyConsumed(roots, 90));  // never claimed, only skipped
@@ -605,13 +783,13 @@ int main() {
     const std::string fallback = roots[1];
     CHECK(MakeDirs(fallback + "/commands"));
     WriteFile(CmdPath(fallback, 100),
-              "{\"proto\":2,\"id\":100,\"op\":\"add_notes\",\"args\":{"
+              bridge_mock::Mutation(100) + ",\"op\":\"add_notes\",\"args\":{"
               "\"target\":{\"pattern\":1,\"channel\":0},\"ppq\":96,"
               "\"notes\":[{\"key\":62,\"start\":0,\"length\":1}]}}");
     WriteQueue(preferred, {});  // preferred root knows nothing
     WriteQueue(fallback, {100});
     MockHost host;
-    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(out.had_command);
     CHECK(out.id == 100);
     CHECK(out.ok);
@@ -624,12 +802,12 @@ int main() {
   // --- 11. missing ppq stamp: applied with default, WARNING in the summary ----
   {
     WriteFile(CmdPath(preferred, 110),
-              "{\"proto\":2,\"id\":110,\"op\":\"add_notes\",\"args\":{"
+              bridge_mock::Mutation(110) + ",\"op\":\"add_notes\",\"args\":{"
               "\"target\":{\"pattern\":1,\"channel\":0},"
               "\"notes\":[{\"key\":60,\"start\":1,\"length\":1}]}}");
     WriteQueue(preferred, {110});
     MockHost host;
-    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(out.ok);
     CHECK(host.chords.size() == 1);
     if (!host.chords.empty()) CHECK(host.chords[0].notes[0].Position == 96);
@@ -647,13 +825,13 @@ int main() {
     bridge_core::SetHostCallTrace(RecordTrace);
     g_trace.clear();
     WriteFile(CmdPath(preferred, 120),
-              "{\"proto\":2,\"id\":120,\"op\":\"add_notes\",\"args\":{"
+              bridge_mock::Mutation(120) + ",\"op\":\"add_notes\",\"args\":{"
               "\"target\":{\"pattern\":1,\"channel\":0},\"ppq\":96,"
               "\"notes\":[{\"key\":60,\"start\":0,\"length\":1},"
               "{\"key\":64,\"start\":1,\"length\":1}]}}");
     WriteQueue(preferred, {120});
     MockHost host;
-    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(out.ok);
     CHECK(g_trace.size() == 3);
     if (g_trace.size() == 3) {
@@ -667,17 +845,17 @@ int main() {
     g_trace.clear();
     WriteFile(CmdPath(preferred, 121), "{\"proto\":2,\"id\":121,\"op\":\"ping\"}");
     WriteQueue(preferred, {121});
-    CHECK(bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ).ok);
+    CHECK(bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ).ok);
     CHECK(g_trace.empty());
 
     bridge_core::SetHostCallTrace(nullptr);  // no sink installed: silent, never fatal
     g_trace.clear();
     WriteFile(CmdPath(preferred, 122),
-              "{\"proto\":2,\"id\":122,\"op\":\"add_notes\",\"args\":{\"ppq\":96,"
+              bridge_mock::Mutation(122) + ",\"op\":\"add_notes\",\"args\":{\"ppq\":96,"
               "\"target\":{\"pattern\":1,\"channel\":0},"
               "\"notes\":[{\"key\":60,\"start\":0,\"length\":1}]}}");
     WriteQueue(preferred, {122});
-    CHECK(bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ).ok);
+    CHECK(bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ).ok);
     CHECK(g_trace.empty());
   }
 
@@ -685,7 +863,7 @@ int main() {
   {
     WriteFile(preferred + "/commands/queue.json", "{not json");
     MockHost host;
-    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(!out.had_command);
   }
 
@@ -718,12 +896,12 @@ int main() {
     // The zero-note command - the one that proved the payload was innocent -
     // still reaches FL, and still through the FPC slot.
     WriteFile(CmdPath(preferred, 140),
-              "{\"proto\":2,\"id\":140,\"op\":\"clear_notes\",\"args\":{"
+              bridge_mock::Mutation(140) + ",\"op\":\"clear_notes\",\"args\":{"
               "\"target\":{\"pattern\":1,\"channel\":0}}}");
     WriteQueue(preferred, {140});
     MockHost host;
     bridge_core::PollOutcome out =
-        bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+        bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(out.ok);
     CHECK(host.chords.size() == 1);
     CHECK(host.set_dirty_calls == 1);
@@ -747,11 +925,13 @@ int main() {
     CHECK(fl_dispatch::IsDocumented(0));
     CHECK(fl_dispatch::IsDocumented(87));
     CHECK(!fl_dispatch::IsDocumented(88));
-    // Until L2's generated header lands the FL 2026 constant stands in; when it
-    // lands the LedgerCoversGeneratedUnsafeIds static_assert guards agreement.
+#ifdef FLMCP_LAB_PROFILE
+    CHECK(fl_dispatch::kHandledMaxId == fl_profile::kHandledMaxId);
+#else
     CHECK(fl_dispatch::kHandledMaxId == 109);
-    CHECK(fl_dispatch::IsBeyondDispatcher(110));
-    CHECK(!fl_dispatch::IsBeyondDispatcher(109));
+#endif
+    CHECK(fl_dispatch::IsBeyondDispatcher(fl_dispatch::kHandledMaxId + 1));
+    CHECK(!fl_dispatch::IsBeyondDispatcher(fl_dispatch::kHandledMaxId));
   }
 
   // The Windows build deliberately compiles a discovery stub. Its pure helpers
@@ -774,7 +954,7 @@ int main() {
     WriteQueue(preferred, {200});
     MockHost host;
     bridge_core::PollOutcome out =
-        bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+        bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(out.had_command);
     CHECK(out.ok);
     CHECK(bridge_core::AlreadyConsumed(roots, 200));  // claimed: a crash cannot replay it
@@ -799,7 +979,7 @@ int main() {
     WriteQueue(preferred, {204});
     MockHost host;
     bridge_core::PollOutcome out =
-        bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+        bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(out.ok);
     // 88 and 90 dispatch; 106 is ledger-skipped; 17 is documented-skipped.
     CHECK(host.calls.size() == 2);
@@ -816,7 +996,7 @@ int main() {
     WriteQueue(preferred, {201});
     MockHost host;
     bridge_core::PollOutcome out =
-        bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+        bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(out.ok);
     CHECK(host.calls.size() == bridge_discover::Getters().size());  // every getter dispatched
     CHECK(host.header_slot_calls() == 0);  // through VMT+200, never slot 0
@@ -833,7 +1013,7 @@ int main() {
     WriteQueue(preferred, {202});
     MockHost host;
     bridge_core::PollOutcome out =
-        bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+        bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(out.ok);
     CHECK(host.chords.size() == 2);
     if (host.chords.size() == 2) {
@@ -858,7 +1038,7 @@ int main() {
     WriteQueue(preferred, {203});
     MockHost host;
     bridge_core::PollOutcome out =
-        bridge_core::PollOnce(host.as_host(), 0, roots, bridge_core::kDefaultPPQ);
+        bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ);
     CHECK(out.ok);
     CHECK(Contains(ReadFile(preferred + "/wp_quarantine.txt"), "95"));
     std::string resp = ReadFile(RespPath(preferred, 203));
@@ -912,12 +1092,13 @@ int main() {
     WriteFile(sample, "RIFF");
     MockHost host;
     bridge_core::ExecResult loaded = bridge_core::ExecuteCommand(
-        host.as_host(), 7, roots, bridge_core::kDefaultPPQ,
-        "{\"proto\":2,\"id\":301,\"op\":\"load_in_channel\",\"args\":{\"path\":\"" +
+        host.as_host(), 7, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ,
+        bridge_mock::Mutation(301) + ",\"op\":\"load_in_channel\",\"args\":{\"path\":\"" +
             minijson::Escape(sample) + "\"}}",
         nullptr);
     CHECK(loaded.outcome.ok);
     CHECK(Contains(loaded.ack_json, "\"op\": \"load_in_channel\""));
+    CHECK(Contains(loaded.ack_json, "\"request_id\": \"00000000000000000000000000000301\""));
     CHECK(host.header_slot_calls() == 0);
     CHECK(host.calls.size() == 2);  // FHD_LoadInChannel, then FHD_SetDirty
     if (host.calls.size() == 2) {
@@ -933,11 +1114,12 @@ int main() {
     // load_audio_clip is the same hand-off through FHD_LoadAudioClip (playlist audio clip).
     MockHost clip_host;
     bridge_core::ExecResult clipped = bridge_core::ExecuteCommand(
-        clip_host.as_host(), 7, roots, bridge_core::kDefaultPPQ,
-        "{\"proto\":2,\"id\":305,\"op\":\"load_audio_clip\",\"args\":{\"path\":\"" + minijson::Escape(sample) + "\"}}",
+        clip_host.as_host(), 7, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ,
+        bridge_mock::Mutation(305) + ",\"op\":\"load_audio_clip\",\"args\":{\"path\":\"" + minijson::Escape(sample) + "\"}}",
         nullptr);
     CHECK(clipped.outcome.ok);
     CHECK(Contains(clipped.ack_json, "\"op\": \"load_audio_clip\""));
+    CHECK(Contains(clipped.ack_json, "\"project_epoch\": \"" + bridge_mock::kEpoch + "\""));
     CHECK(Contains(clipped.ack_json, "via FHD_LoadAudioClip"));
     CHECK(clip_host.calls.size() == 2);  // FHD_LoadAudioClip, then FHD_SetDirty
     if (clip_host.calls.size() == 2) {
@@ -946,23 +1128,37 @@ int main() {
     }
     CHECK(clip_host.loaded_names.size() == 1);
 
+    // A stale envelope must also reject valid file loads before the host call.
+    bridge_core::ProjectEpoch other;
+    other.Publish();
+    MockHost untouched_after_load;
+    for (const auto &cmd : {
+        bridge_mock::Mutation(307) + ",\"op\":\"load_audio_clip\",\"args\":{\"path\":\"" + minijson::Escape(sample) + "\"}}",
+        bridge_mock::Mutation(308) + ",\"op\":\"load_in_channel\",\"args\":{\"path\":\"" + minijson::Escape(sample) + "\"}}",
+    }) {
+      auto denied = bridge_core::ExecuteCommand(untouched_after_load.as_host(), 7, roots, other,
+                                               bridge_core::kDefaultPPQ, cmd, nullptr);
+      CHECK(!denied.outcome.ok && Contains(denied.ack_json, "Unverified FL project"));
+    }
+    CHECK(untouched_after_load.calls.empty());
+
     // A missing file, a missing path, or a non-string path never reaches FL.
-    const char *refused[] = {
-        "{\"proto\":2,\"id\":302,\"op\":\"load_in_channel\",\"args\":{\"path\":\"/no/such/file.wav\"}}",
-        "{\"proto\":2,\"id\":303,\"op\":\"load_in_channel\",\"args\":{}}",
-        "{\"proto\":2,\"id\":304,\"op\":\"load_in_channel\",\"args\":{\"path\":5}}",
-        "{\"proto\":2,\"id\":306,\"op\":\"load_audio_clip\",\"args\":{\"path\":\"/no/such/file.wav\"}}",
+    const std::string refused[] = {
+        bridge_mock::Mutation(302) + ",\"op\":\"load_in_channel\",\"args\":{\"path\":\"/no/such/file.wav\"}}",
+        bridge_mock::Mutation(303) + ",\"op\":\"load_in_channel\",\"args\":{}}",
+        bridge_mock::Mutation(304) + ",\"op\":\"load_in_channel\",\"args\":{\"path\":5}}",
+        bridge_mock::Mutation(306) + ",\"op\":\"load_audio_clip\",\"args\":{\"path\":\"/no/such/file.wav\"}}",
     };
-    for (const char *command : refused) {
+    for (const std::string &command : refused) {
       MockHost untouched;
       bridge_core::ExecResult refusal =
-          bridge_core::ExecuteCommand(untouched.as_host(), 7, roots, bridge_core::kDefaultPPQ, command, nullptr);
+          bridge_core::ExecuteCommand(untouched.as_host(), 7, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, command, nullptr);
       CHECK(!refusal.outcome.ok);
       CHECK(Contains(refusal.ack_json, "\"ok\": false"));
       CHECK(untouched.calls.empty());
     }
     std::error_code ignored;
-    std::filesystem::remove_all(dir, ignored);
+    std::filesystem::remove_all(std::filesystem::u8path(dir), ignored);
   }
 
   if (g_failures == 0) {

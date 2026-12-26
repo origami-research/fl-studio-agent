@@ -12,7 +12,6 @@ import re
 import shutil
 import time
 from collections.abc import Sequence
-from math import isfinite
 from numbers import Real
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -24,6 +23,8 @@ from fl_mcp.errors import WriteRejected
 from fl_mcp.schemas import (
     CAPTURE_MAX_SECONDS,
     ChannelLevels,
+    ChannelTarget,
+    MixerEffect,
     Note,
     PluginParam,
     PluginParamModel,
@@ -671,14 +672,47 @@ def plugin_param_count(session: FLSession, index: int, slot: int) -> int:
     """How many parameters the plugin has: a channel's instrument, or with ``slot`` the
     effect in that slot of mixer track ``index``; a sampler channel raises not_a_plugin."""
     count = plugin_read(session, "plugins.getParamCount", [index, slot], channel=index, slot=slot, lacks="parameters")
-    return int(count or 0)
+    if type(count) is not int or count < 0:
+        raise errors.fl_api_error("plugins.getParamCount", f"invalid parameter count {count!r}")
+    return count
+
+
+def check_name(where: str, expected: str, actual: object, lookup: str) -> None:
+    """An index can acquire a new occupant between SDK calls, or during lookup."""
+    if actual != expected:
+        raise errors.ToolError(
+            "unknown_target", f"{where} changed from {expected!r} to {actual!r}.",
+            f"Read {lookup} and choose the intended target again.",
+        )
+
+
+def channel_index(session: FLSession, target: ChannelTarget) -> int:
+    """Explicit indices address the current occupant. SDK handles must still match."""
+    if isinstance(target, int):
+        return target
+    actual = _live_read(session, "channels.getChannelName", [target.index])
+    label = f"Channel {target.index}"
+    check_name(label, target.name, label if actual == "" else actual, "fl.channels")
+    return target.index
+
+
+def plugin_name(session: FLSession, index: int, slot: int) -> str:
+    name = _live_read(session, "plugins.getPluginName", [index, slot, False])
+    if not isinstance(name, str) or not name.strip():
+        raise errors.fl_api_error("plugins.getPluginName", f"FL returned no plugin name for index {index}, slot {slot}")
+    return name
+
+
+def check_effect(session: FLSession, effect: MixerEffect) -> None:
+    actual = plugin_name(session, effect.mixer_track, effect.slot)
+    check_name(f"Mixer track {effect.mixer_track} slot {effect.slot}", effect.plugin, actual, "fl.mixer")
 
 
 def _plugin_model(session: FLSession, index: int, slot: int) -> PluginParamModel | None:
     """Select static semantics only when the session was explicitly given them."""
     if not session.plugin_param_models:
         return None
-    plugin = str(_live_read(session, "plugins.getPluginName", [index, slot, False]))
+    plugin = plugin_name(session, index, slot)
     return next((model for model in session.plugin_param_models if model.plugin == plugin), None)
 
 
@@ -726,7 +760,7 @@ def _param(
     return PluginParam(
         index=index,
         name=name,
-        value=min(max(value, 0.0), 1.0),
+        value=value,
         display=_display(value, spec) if spec is not None or shown is None else shown,
         kind=spec.kind if spec is not None else "continuous",
         options=list(spec.options) if spec is not None and spec.options is not None else None,
@@ -737,41 +771,36 @@ def _param(
     )
 
 
+def _normalized(value: object) -> bool:
+    return isinstance(value, Real) and not isinstance(value, bool) and 0 <= value <= 1
+
+
 def _resolve_value(value: float | str, spec: PluginParamSpec | None) -> float:
+    def invalid(fix: str) -> errors.ToolError:
+        return errors.ToolError("invalid_argument", f"Invalid parameter value {value!r}.", fix)
+
     if not isinstance(value, str):
-        if isinstance(value, bool) or not isinstance(value, Real):
-            raise TypeError(f"plugin param value must be a finite normalized number, got {value!r}")
-        normalized = float(value)
-        if not isfinite(normalized):
-            raise ValueError(f"plugin param value must be a finite normalized number, got {value!r}")
-        if not 0.0 <= normalized <= 1.0:
-            raise ValueError(f"plugin param values are normalized 0..1, got {value}")
-        return normalized
+        if not _normalized(value):
+            raise invalid("Pass a finite normalized number from 0 to 1.")
+        return float(value)
     if spec is None:
-        raise ValueError(
-            "display or option values require a captured per-plugin parameter model; "
-            "pass a normalized float instead"
-        )
+        raise invalid("This control has no known labels. Pass a number from 0 to 1 without quotes.")
     if spec.options is not None:
         option = next(
             (index for index, label in enumerate(spec.options) if label.casefold() == value.casefold()),
             None,
         )
         if option is None:
-            choices = ", ".join(spec.options)
-            raise ValueError(f"invalid option {value!r} for {spec.name!r}; choose one of: {choices}")
+            raise invalid(f"For {spec.name!r}, choose from {errors.candidate_preview(list(spec.options))}.")
         return option / max(len(spec.options) - 1, 1)
-    if spec.minimum is None or spec.maximum is None:
-        raise ValueError(f"{spec.name!r} has no captured display range; pass a normalized float instead")
+    if spec.minimum is None or spec.maximum is None or spec.minimum >= spec.maximum:
+        raise invalid(f"{spec.name!r} has no known display range. Pass a number from 0 to 1.")
     suffix = f" {spec.unit}" if spec.unit else ""
     text = value.removesuffix(suffix).strip() if suffix else value.strip()
     match = _NUMBER.fullmatch(text)
-    if match is None:
-        expected = f"number{suffix}" if suffix else "number"
-        raise ValueError(f"invalid display value {value!r} for {spec.name!r}; expected {expected}")
-    shown = float(match.group(1))
-    if not spec.minimum <= shown <= spec.maximum:
-        raise ValueError(f"display value {value!r} is outside {spec.minimum:g}..{spec.maximum:g}")
+    shown = float(match.group(1)) if match else None
+    if shown is None or not spec.minimum <= shown <= spec.maximum:
+        raise invalid(f"Use {spec.minimum:g} to {spec.maximum:g}{suffix} for {spec.name!r}.")
     return (shown - spec.minimum) / (spec.maximum - spec.minimum)
 
 
@@ -792,59 +821,92 @@ def plugin_params(
     count = plugin_param_count(session, channel, slot)  # a sampler channel raises not_a_plugin here
     model = _plugin_model(session, channel, slot)
     rows = _live_read(session, "state.plugin_params", [channel, slot, query, limit])
-    try:
-        found = [(int(index), str(name), float(value), shown) for index, name, value, shown in rows]
-    except (TypeError, ValueError) as exc:
-        raise errors.fl_api_error("state.plugin_params", f"malformed answer ({exc!r})") from exc
     out: list[PluginParam] = []
-    for index, name, value, shown in found:
+    if not isinstance(rows, list) or len(rows) > limit:
+        raise errors.fl_api_error("state.plugin_params", "invalid parameter list")
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 4:
+            raise errors.fl_api_error("state.plugin_params", "incomplete parameter")
+        index, name, value, shown = row
+        if (
+            type(index) is not int or not 0 <= index < count or (out and index <= out[-1].index)
+            or not isinstance(name, str) or (query and query.lower() not in name.lower())
+            or not _normalized(value) or (shown is not None and not isinstance(shown, str))
+        ):
+            raise errors.fl_api_error("state.plugin_params", "inconsistent parameter list")
         spec = _spec(model, index, name)
         out.append(_param(index, name, value, spec, None if spec else shown))
     return PluginParams(out, count=count, limit=limit)
 
 
-def set_plugin_param(
-    session: FLSession, channel: int, param: int | str, value: float | str, *, slot: int = GENERATOR_SLOT
-) -> PluginParam:
-    """Set one parameter (by index, or by unique name/substring) and return
-    the READBACK. FL quantizes to the plugin's own step grid, so the
-    confirmed value may differ slightly from the request - beyond
-    PLUGIN_PARAM_TOLERANCE it raises instead of pretending. ``slot`` as for
-    plugin_params."""
+def resolve_param(session: FLSession, channel: int, slot: int, param: int | str) -> tuple[int, str]:
+    """Parameter edits and automation share the controller's single filtered search."""
     where = f"channel {channel}" if slot == GENERATOR_SLOT else f"mixer track {channel} slot {slot}"
-    listing = "track.params()" if slot == GENERATOR_SLOT else "effect.params()"
-    model = _plugin_model(session, channel, slot)
+    listing = "Channel.params()" if slot == GENERATOR_SLOT else "Effect.params()"
     if isinstance(param, str):
-        matches = plugin_params(session, channel, slot=slot, query=param, limit=8)
+        matches = plugin_params(session, channel, slot=slot, query=param)
         exact = [p for p in matches if p.name.lower() == param.lower()]
         chosen = exact or matches
-        if len(chosen) != 1:
-            names = ", ".join(p.name for p in matches) or "(no matches)"
-            raise errors.fl_api_error(
-                "plugins.setParamValue",
-                f"param {param!r} is {'ambiguous' if matches else 'unknown'} on {where}: {names}",
+        # Even an exact name may repeat beyond the returned page.
+        truncated = len(matches) == matches.limit < matches.count
+        if not param.strip() or len(chosen) != 1 or truncated:
+            choices = [f"{p.index}: {p.name}" for p in chosen[:8]]
+            reason = "not fully listed" if truncated else "ambiguous" if matches else "unknown"
+            raise errors.ToolError(
+                "unknown_target",
+                f"Parameter {param!r} is {reason} on {where}.",
+                f"Choose an index from {listing}." + (f" Matches: {', '.join(choices)}." if choices else ""),
+                candidates=choices,
             )
         index = chosen[0].index
     else:
         if isinstance(param, bool) or not isinstance(param, int):
-            raise TypeError(
-                f"plugin param index must be a non-negative integer returned by {listing}, got {param!r}"
-            )
+            raise errors.invalid_argument("parameter", f"use a name or integer index from {listing}, got {param!r}")
         index = param
         count = plugin_param_count(session, channel, slot)
         if not 0 <= index < count:
-            raise ValueError(
-                f"plugin param index {index} is outside this plugin's 0..{count - 1} range; "
-                f"get a fresh index from {listing}"
+            raise errors.ToolError(
+                "invalid_argument", f"No parameter at index {index} on {where}.",
+                f"Choose an index from {listing}." if count else "Choose a plugin with parameters.",
             )
 
-    name = str(_live_read(session, "plugins.getParamName", [index, channel, slot]))
+    name = _live_read(session, "plugins.getParamName", [index, channel, slot])
+    if not isinstance(name, str):
+        raise errors.fl_api_error("plugins.getParamName", f"invalid name for parameter {index}")
+    if isinstance(param, str):
+        check_name(f"Parameter {index}", chosen[0].name, name, listing)
+    return index, name
+
+
+def set_plugin_param(
+    session: FLSession, target: ChannelTarget | MixerEffect, param: int | str, value: float | str,
+) -> PluginParam:
+    """Set one parameter (by index, or by unique name/substring) and return
+    the READBACK. FL quantizes to the plugin's own step grid, so the
+    confirmed value may differ slightly from the request - beyond
+    PLUGIN_PARAM_TOLERANCE it raises instead of pretending."""
+    if isinstance(target, MixerEffect):
+        channel, slot = target.mixer_track, target.slot
+    else:
+        channel, slot = channel_index(session, target), GENERATOR_SLOT
+    index, name = resolve_param(session, channel, slot, param)
+    model = _plugin_model(session, channel, slot)
     requested = _resolve_value(value, _spec(model, index, name))
 
-    session._history.take_back(
-        "plugins.setParamValue",
-        [float(_live_read(session, "plugins.getParamValue", [index, channel, slot])), index, channel, slot, PICKUP_NONE],
-    )
+    def read_value() -> float:
+        raw = _live_read(session, "plugins.getParamValue", [index, channel, slot])
+        if not _normalized(raw):
+            raise errors.fl_api_error("plugins.getParamValue", f"invalid value for {name!r}")
+        return float(raw)
+
+    previous = read_value()
+    if isinstance(target, MixerEffect):
+        # FL can swap a plugin during parameter lookup. Check before recording
+        # an inverse or sending a value to the new occupant of this slot.
+        check_effect(session, target)
+    else:
+        channel_index(session, target)
+    session._history.take_back("plugins.setParamValue", [previous, index, channel, slot, PICKUP_NONE])
     # FL's generic plugin API is positional: value first, then the index
     # advertised by getParamCount/getParamName/getParamValue.
     session.link.call(
@@ -853,12 +915,12 @@ def set_plugin_param(
         timeout=LIVE_ANSWER_SECONDS,
     )
 
-    confirmed = float(_live_read(session, "plugins.getParamValue", [index, channel, slot]))
+    confirmed = read_value()
     if abs(confirmed - requested) > PLUGIN_PARAM_TOLERANCE:
         raise WriteRejected(
             f"param {name!r} readback {confirmed} is not the requested {requested}",
-            fix="The plugin may quantize this control coarsely; read plugin_params "
-            "and pick a supported value.",
+            fix="Check the control in params() and choose a supported value.",
+            retryable=False,
         )
     spec = _spec(model, index, name)
     return _param(index, name, confirmed, spec, None if spec else _shown(session, index, channel, slot))

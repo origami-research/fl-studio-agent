@@ -27,14 +27,18 @@ TARGET = {"pattern": 1, "channel": 0}
 
 def spool_transport(tmp_path) -> tuple[Transport, Path]:
     root = tmp_path / "spoolroot"
-    return Transport([SpoolCarrier(root)], roots=[root]), root
+    t = Transport([SpoolCarrier(root)], roots=[root])
+    t.bind_project("a" * 32)
+    return t, root
 
 
 def dual_transport(bridge: FakeBridge, *, ping_timeout: float = 0.5) -> tuple[Transport, UdpCarrier, Path]:
     """The post-rewire wiring: UDP first, file spool fallback, one id space."""
     root = bridge.roots[0]
     udp = UdpCarrier(bridge.roots, ping_timeout=ping_timeout)
-    return Transport([udp, SpoolCarrier(root)], roots=[root]), udp, root
+    t = Transport([udp, SpoolCarrier(root)], roots=[root])
+    t.bind_project("a" * 32)
+    return t, udp, root
 
 
 def respond(root: Path, cmd_id: int, **fields) -> None:
@@ -72,6 +76,26 @@ def test_command_rejects_bad_args_and_unknown_ops(tmp_path):
         t.command("evil_op")
     # Nothing dispatched: a rejected command reaches no carrier.
     assert not list((root / "commands").glob("0*.json"))
+
+
+def test_first_command_resumes_after_project_binding(tmp_path, monkeypatch):
+    # A doctor binds the Bridge without sending a command. Another client
+    # may advance the ledger before the first real operation.
+    from fl_mcp.core import transport
+
+    scans = []
+    resume = transport.resume_next_id
+
+    def measured(roots):
+        scans.append(roots)
+        return resume(roots)
+
+    monkeypatch.setattr(transport, "resume_next_id", measured)
+    t, root = spool_transport(tmp_path)
+    assert scans == []
+    write_json_atomic(root / "consumed.json", {"ids": [41]})
+    assert [t.command("ping").id for _ in range(2)] == [42, 43]
+    assert scans == [[root]]
 
 
 def test_ids_are_sequential_and_race_free(tmp_path):
@@ -174,22 +198,100 @@ def test_oversized_command_hops_to_spool_with_the_same_id(fake_bridge):
 
     assert spooled_command(root, cmd.id)["id"] == cmd.id
     assert all("id" not in received for received in fake_bridge.received)  # only is_live's ping
-    respond(root, cmd.id, op="add_notes", notes_written=5000)
+    respond(root, cmd.id, op="add_notes", notes_written=5000,
+            request_id=cmd.request_id, project_epoch=cmd.project_epoch)
     assert t.await_response(cmd, timeout=1.0).notes_written == 5000
 
     # Whatever medium delivered, the one id space resumes past it.
     assert Transport([SpoolCarrier(root)], roots=[root]).send("ping").id == cmd.id + 1
 
 
-def test_a_timeout_never_hops_carriers(fake_bridge):
+@pytest.mark.parametrize("op", ["ping", "clear_notes"])
+def test_a_timeout_never_hops_carriers(fake_bridge, op):
     # An unanswered datagram may still apply on a later tick (docs/22);
     # re-sending it through the mailbox could double-apply. The timeout
     # surfaces to the caller's breaker instead.
     t, _udp, root = dual_transport(fake_bridge)
     assert t.request(t.command("ping"), timeout=2.0).ok
     fake_bridge.silent = True
-    cmd = t.command("ping")
+    cmd = t.command("ping") if op == "ping" else t.command(op, target=TARGET)
     with pytest.raises(ToolError) as excinfo:
         t.request(cmd, timeout=0.4)
     assert excinfo.value.category == "note_plane_unavailable"
+    assert excinfo.value.retryable is (op == "ping")
+    assert spooled_command(root, cmd.id) is None
+
+
+@pytest.fixture(params=["add_notes", "clear_notes", "load_in_channel", "load_audio_clip"])
+def edit(tmp_path, request):
+    op = request.param
+    args = {"path": str(tmp_path / "test.wav")} if op.startswith("load_") else {"target": TARGET}
+    if op == "add_notes":
+        args["notes"] = [NOTE]
+    return op, args
+
+
+def test_an_unconfirmed_spooled_edit_cannot_be_retried_blindly(tmp_path, edit):
+    t, _ = spool_transport(tmp_path)
+    op, args = edit
+    cmd = t.send(op, **args)
+    with pytest.raises(ToolError, match="may still take effect") as refused:
+        t.await_response(cmd, timeout=0.01)
+    assert not refused.value.retryable and "Check what changed" in refused.value.fix
+
+
+def test_mutations_need_one_valid_project_and_cannot_be_downgraded(tmp_path, edit):
+    t = Transport([SpoolCarrier(tmp_path)], roots=[tmp_path])
+    op, args = edit
+    with pytest.raises(ToolError, match="original project"):
+        t.send(op, **args)
+    for bad in ("", "a" * 31, "G" * 32, "B" * 32):
+        with pytest.raises(ToolError):
+            t.bind_project(bad)
+    assert t.project_epoch is None
+    t.bind_project("b" * 32)
+    t.bind_project("b" * 32)
+    with pytest.raises(ToolError):
+        t.bind_project("c" * 32)
+    assert t.project_epoch == "b" * 32
+    cmd = t.command(op, **args)
+    assert cmd.proto == 3 and cmd.project_epoch == t.project_epoch
+    assert len(cmd.request_id) == 32
+    for patch in ({"proto": 2}, {"project_epoch": "a" * 32}, {"request_id": None}):
+        with pytest.raises(ToolError):
+            t.request(cmd.model_copy(update=patch), 0.01)
+    assert spooled_command(tmp_path, cmd.id) is None
+
+
+@pytest.mark.parametrize("stale", ["ping", "generic", "request", "project", "op", "uncertain", "duplicate"])
+def test_other_clients_receipt_is_never_evidence_of_a_write(tmp_path, stale):
+    left, root = spool_transport(tmp_path)
+    right, _ = spool_transport(tmp_path)
+    other = left.command("clear_notes", target=TARGET)
+    cmd = right.send("clear_notes", target=TARGET)
+    assert cmd.id == other.id and cmd.request_id != other.request_id
+    exact = {"request_id": cmd.request_id, "op": cmd.op, "project_epoch": cmd.project_epoch}
+    payload = {
+        "generic": {"duplicate": True},
+        "ping": {"op": "ping"},
+        "request": {**exact, "request_id": other.request_id},
+        "project": {**exact, "project_epoch": "c" * 32},
+        "op": {**exact, "op": "add_notes"},
+        "uncertain": {**exact, "ok": False, "outcome_unknown": True},
+        "duplicate": {**exact, "ok": False, "duplicate": True},
+    }[stale]
+    respond(root, cmd.id, **payload)
+    with pytest.raises(ToolError, match="outcome is unknown") as outcome:
+        right.await_response(cmd, timeout=0.5)
+    assert outcome.value.category == "operation_unsafe" and not outcome.value.retryable
+    assert read_json(root / "commands" / "queue.json")["ids"] == []
+
+
+def test_request_path_checks_receipt_even_on_a_matching_sequence(fake_bridge, monkeypatch):
+    t, _, root = dual_transport(fake_bridge)
+    ack = fake_bridge._ack_for
+    monkeypatch.setattr(fake_bridge, "_ack_for", lambda msg: {**ack(msg), "request_id": "d" * 32})
+    cmd = t.command("add_notes", target=TARGET, notes=[NOTE])
+    with pytest.raises(ToolError, match="outcome is unknown"):
+        t.request(cmd, timeout=1)
     assert spooled_command(root, cmd.id) is None

@@ -48,7 +48,9 @@ class FakeWin32:
         self._record("create_job", limits)
         return 7
 
-    def create_process(self, command_line, *, cwd, env_block, appcontainer_sid, capabilities, std_handles):
+    def create_process(
+        self, command_line, *, cwd, env_block, appcontainer_sid, capabilities, std_handles, lifetime
+    ):
         self.request = {
             "command_line": command_line,
             "cwd": cwd,

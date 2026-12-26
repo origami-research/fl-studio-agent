@@ -1,0 +1,48 @@
+name: FL Studio release coverage
+
+# One scheduled check on the private upstream. WATCH_FL_BUILDS=0 pauses it.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 8 * * *'
+
+permissions:
+  contents: read
+
+concurrency: fl-release-watch
+
+jobs:
+  coverage:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.repository.private && !github.event.repository.fork && vars.WATCH_FL_BUILDS != '0')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+      - name: Build the wheel and install only its profile reader dependencies
+        run: |
+          uv venv --python 3.12
+          uv export --project mcp-server --locked --no-dev --no-emit-project --quiet -o "$RUNNER_TEMP/watch.txt"
+          uv pip install --constraint "$RUNNER_TEMP/watch.txt" cryptography pydantic
+          uv pip install --no-deps ./mcp-server
+      - name: Compare official build numbers with packaged profiles
+        id: scan
+        shell: bash
+        run: |
+          status=0
+          .venv/bin/python -m fl_re.release_watch --requests "$RUNNER_TEMP/requests" | tee "$GITHUB_STEP_SUMMARY" || status=$?
+          if [ "$status" = 1 ]; then echo 'pending=true' >> "$GITHUB_OUTPUT"; fi
+          exit "$status"
+      - name: Preserve uncovered labels for offline review
+        if: failure() && steps.scan.outputs.pending == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fl-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/requests/*.json
+          if-no-files-found: error

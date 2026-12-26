@@ -15,7 +15,7 @@ from fl_mcp.fl_scripts import device_FLMCP as flmcp
 from fl_mcp.kernel import wire
 from fl_mcp.kernel.host import KernelHost
 from fl_mcp.kernel.launch import PosixLauncher, Workspace
-from fl_mcp.schemas import ChannelSound, PatternInfo
+from fl_mcp.schemas import ChannelRef, ChannelSound, PatternInfo
 from fl_mcp.session.link import HELLO_FRESH_SECONDS, ControlResponse
 
 
@@ -156,9 +156,10 @@ def test_persistent_kernel_writer_handles_burst_rpcs_and_local_audio_end_to_end(
         def tempo(self) -> float:
             return 128.0
 
-        def load_audio(self, channel: int, name: str, audio: bytes) -> ChannelSound:
+        def load_audio(self, channel: ChannelRef, name: str, audio: bytes) -> ChannelSound:
+            assert channel == ChannelRef(0, "Kick")
             received_audio.append(audio)
-            return ChannelSound(channel=channel, kind="sample", sound=name, name=Path(name).stem)
+            return ChannelSound(channel=channel.index, kind="sample", sound=name, name=Path(name).stem)
 
         def channel_names(self):
             from fl_mcp.schemas import Channel

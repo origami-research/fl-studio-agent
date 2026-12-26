@@ -32,9 +32,10 @@ DESCRIPTION_MAX_CHARS = 4_096
 # fails when a public member of FL, Pattern, Track, Channel, MixerTrack, Effect or theory is missing here, so a new
 # method cannot be left out of the index.
 AREAS: dict[str, tuple[str, ...]] = {
-    "Read": ("fl.scene", "fl.tempo", "fl.channels", "fl.mixer", "fl.playlist", "fl.patterns"),
+    "Read": ("fl.scene", "fl.tempo", "fl.channels", "fl.mixer", "fl.playlist", "Playlist.window", "fl.patterns"),
     "Notes": (
-        "fl.pattern", "Pattern.notes", "Pattern.edit", "Pattern.midi", "Pattern.track", "Track.write", "Track.notes", "Note",
+        "fl.pattern", "Pattern.notes", "Pattern.diff", "Pattern.edit", "Pattern.midi", "Pattern.track",
+        "Track.write", "Track.notes", "Note",
         "theory.chord", "theory.scale", "theory.drums", "theory.transpose", "theory.quantize",
     ),
     "Sound": (
@@ -72,7 +73,7 @@ _OWNERS: dict[str, tuple[Any, str]] = {
     "Channel": (sdk.Channel, "channel"),
     "Channels": (sdk.Channels, "fl.channels"),
     "Playlist": (sdk.Playlist, "fl.playlist"),
-    "MixerTrack": (sdk.MixerTrack, "mixer[n]"),
+    "MixerTrack": (sdk.MixerTrack, "fl.mixer[n]"),
     "Effect": (sdk.Effect, "effect"),
     "theory": (theory, "theory"),
 }
@@ -88,7 +89,7 @@ def member(entry: str) -> Any:
 
 def signature(entry: str, full: bool = True) -> str:
     """How the model calls it, ``fl.render(output, *, bars=None, ...)``, and a property
-    bare. Not ``full``: the required arguments only, and "..." when there are more."""
+    bare. The compact index shows required arguments only."""
     owner, _, name = entry.partition(".")
     if entry == "Note":
         shown = "Note"
@@ -108,8 +109,9 @@ def signature(entry: str, full: bool = True) -> str:
     if full:
         return f"{shown}({', '.join(_parameters(params))}){_returns(entry)}"
     required = [p.replace(annotation=p.empty) for p in params if p.default is p.empty]
-    more = ["..."] if len(required) < len(params) else []
-    return f"{shown}({', '.join(_parameters(required) + more)})"
+    # set_levels, for instance, needs at least one of several optional keywords.
+    args = ["..."] if params and not required else _parameters(required)
+    return f"{shown}({', '.join(args)})"
 
 
 def _parameters(params: list[inspect.Parameter]) -> list[str]:
@@ -136,29 +138,24 @@ def _returns(entry: str) -> str:
 
 def sdk_index(fl_license: FLLicense) -> str:
     """One line per area: the call of every member in it that this FL can use."""
-    usable = {
-        area: [e for e in entries if fl_license is FLLicense.LICENSED or e not in LICENSED_ONLY]
-        for area, entries in AREAS.items()
-    }
-    width = max(len(area) for area in usable)
-    return "\n".join(
-        f"  {area.ljust(width)}  " + " ".join(_short(entry) for entry in entries)
-        for area, entries in usable.items()
-        if entries
-    )
+    omit = () if fl_license is FLLicense.LICENSED else LICENSED_ONLY
+    lines = []
+    for area, entries in AREAS.items():
+        calls = [signature(e, full=False) for e in entries if e not in omit]
+        if calls:
+            lines.append(f"{area}  {' '.join(calls)}")
+    return "\n".join(lines)
 
 
 # What run is, true with or without an FL session and on every host; the fields are the
 # run's own values (create_server fills them from the host), so no number here can drift.
-KERNEL = """Run Python. Variables and imports persist. The last expression is shown.
-Pre-bound: {prebound}.
+KERNEL = """Run Python with {prebound}. Variables and imports persist. Shows the last expression.
 {session}
-Working directory: session workspace{confined}.
-Supports open(), subprocess, `!cmd`, `%pip install` and internet access.
+The working directory is the workspace{confined}. Supports internet, subprocess, !cmd and %pip install.
 Installed: {installed}.
 Returns {{outcome, stdout, result | traceback, actions, images, audio}}.
 outcome is ok, error, interrupted (hit its {budget:g} s limit, variables kept) or kernel_lost (variables lost).
-Images: display(...), a final figure or PIL image, or open figures (at most {images} per call)."""
+Images via display(), PIL results or figures (at most {images} per call)."""
 
 CONFINED = ", the only place your code can write"
 
@@ -169,31 +166,21 @@ INSTALLED = ("numpy", "scipy", "soundfile", "librosa", "matplotlib", "pyloudnorm
 # guess. Nothing about how to work: the brief and the model own the musical choices and the
 # workflow (owner, 2026-11-15).
 PATTERN_EXAMPLE = """p = fl.pattern(1)
-# p.notes() is a dict[int, list[Note]] by occupied channel index.
-t = p.track(0)  # t.write(notes) adds.
-# For cuts, filter t.notes() then t.write(notes, mode="replace").
-with p.edit() as rolls:  # writes fields on normal exit. No adds, cuts or sorting.
-    print(rolls)  # counts, key and velocity ranges per channel
-    for channel, notes in rolls.items():
-        for n in notes: n.velocity *= 0.9
-print(p.notes())  # read back"""
+before = p.notes()
+print(before)  # by channel. Use p.diff(before) after edits."""
 
-SESSION = f"""{PATTERN_EXAMPLE}
-Note takes MIDI key, start and length in beats, velocity and pan in 0..1. New notes reset fine pitch.
-p.midi("loop.mid") exports occupied channels as tracks, rereads and verifies all events and tempo.
-fl.scene() returns a printable SceneSummary. fl.channels, fl.patterns and fl.tempo are values.
-fl.meters() takes seconds. Renders run in real time. One mix returns a path.
-actions lists changes even on error. FL calls can be refused near the time limit."""
+SESSION = f"""fl.scene() summarizes the song.
+{PATTERN_EXAMPLE}
+Note uses MIDI keys, beats and 0..1 velocity and pan. Fresh notes reset fine pitch.
+Use p.edit() as a context manager for field edits. On t = p.track(channel), t.write(notes) adds and t.write(notes, mode="replace") replaces.
+Meters and renders play in real time. FL may refuse calls near timeout.
+Edits can persist after errors. Check actions and the target before retrying."""
 
-NO_SESSION = (
-    "This kernel has no FL Studio session. You can use fl.guide(), fl.search_sfx() "
-    "for online effects, and fl.read_wav(), fl.sample(), fl.preview_samples(), "
-    "fl.collect_samples(samples), fl.open_bank(), fl.listen(), fl.analyze(), fl.compare(), "
-    "fl.level_match(), fl.match_reference() and fl.duck() "
-    "on workspace files. Live calls and library access are unavailable. The actions list stays empty."
-)
+NO_SESSION = """No FL session or library. Actions stay empty. fl.search_sfx(query) finds online effects.
+Workspace audio via fl.read_wav, fl.sample, fl.preview_samples, fl.collect_samples(samples),
+fl.open_bank, fl.listen, fl.analyze, fl.compare, fl.level_match, fl.match_reference and fl.duck."""
 
-GUIDES = 'Optional examples via fl.guide("{first}").'
+GUIDES = "fl.guide() lists topics. fl.guide(name) opens one of {names}."
 
 
 def tool_description(*, fl_license: FLLicense | None, confined: bool, run_budget: float) -> str:
@@ -201,13 +188,12 @@ def tool_description(*, fl_license: FLLicense | None, confined: bool, run_budget
     ``run_budget`` are this host's), then with an FL session (``fl_license`` is that FL's;
     None: no session) the session facts and the index of what that FL can use, and in both
     cases the guide index."""
-    found = guides.load()
     # Some clients forward just the first paragraph. Keep the SDK and guides in it.
     if fl_license is not None:
         fl_doc = " ".join(inspect.getdoc(sdk.FL).split())
         session = (
-            f"{SESSION}\n"
-            f"fl: {fl_doc} Use help(fl.render) for arguments, results and limits.\n{sdk_index(fl_license)}"
+            f"{fl_doc}\n{SESSION}\n"
+            f"Required arguments shown. Use help(fl.render) for options.\n{sdk_index(fl_license)}"
         )
     else:
         session = NO_SESSION
@@ -215,8 +201,7 @@ def tool_description(*, fl_license: FLLicense | None, confined: bool, run_budget
         session=session, confined=CONFINED if confined else "", installed=", ".join(INSTALLED), budget=run_budget,
         images=MAX_IMAGES, prebound=", ".join(name for name in new_namespace(None) if not name.startswith("_")),
     )
-    guide_lines = "\n".join(f"  {line}" for line in guides.index(found).splitlines())
-    return f"{kernel}\n{GUIDES.format(first=found[0].name)}\n{guide_lines}"
+    return kernel + "\n" + GUIDES.format(names=", ".join(g.name for g in guides.load()))
 
 
 def reference_markdown() -> str:
@@ -272,11 +257,6 @@ def _type_name(annotation: Any) -> str:
     if isinstance(annotation, type):
         return annotation.__name__
     return re.sub(r"\b(?:typing|pathlib|fl_mcp)(?:\.\w+)*\.", "", str(annotation))
-
-
-def _short(entry: str) -> str:
-    """An index entry: the call without fl's prefix or optional arguments (``render(output, ...)``)."""
-    return signature(entry, full=False).removeprefix("fl.")
 
 
 def _doc(entry: str) -> str:

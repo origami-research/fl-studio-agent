@@ -7,12 +7,57 @@ an MCP client. Exit 0 only when every plane is connected.
 
 from __future__ import annotations
 
-from fl_mcp.session import create_session
+import argparse
+import json
+from typing import TYPE_CHECKING
+
+from fl_mcp import __version__
+
+if TYPE_CHECKING:
+    from fl_mcp.session import FLSession
 
 
-def main() -> int:
-    session = create_session()
+def _trace(session: FLSession) -> int:
+    """Run the very first read before doctor can warm or repair the link."""
     try:
+        session.tempo()
+        first = "passed"
+    except Exception:  # noqa: BLE001 - report the failed attempt without serializing exception text
+        first = "failed"
+    steps = session.link.diagnostics()
+    report = session.doctor()
+    # An explicit allowlist. Even a successful doctor contains local paths.
+    print(json.dumps({
+        "trace_version": 1, "engine": __version__, "build": report.fl_build,
+        "first_read": first, "steps": steps, "recheck": report.status,
+        "midi": report.control_plane.connected, "bridge": report.note_plane.connected,
+        "project": report.project_file.connected,
+    }))
+    return 0 if first == "passed" and report.status == "ok" else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="fl-mcp-doctor", allow_abbrev=False,
+        description="Check the running FL Studio connection and print a JSON report.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--json", action="store_true", help="print JSON (the default)")
+    parser.add_argument("--trace", action="store_true",
+                        help="probe the first live read and emit a path-free connection trace instead of the normal report")
+    options = parser.parse_args(argv)
+
+    # Help, version checks and argument errors must never probe the live host.
+    from fl_mcp.catalog import refresh_if_due
+    from fl_mcp.session import create_session
+
+    refresh_if_due()
+    # Only --trace simulates ordinary startup. Doctor probes both planes itself. Warming the write path first can
+    # spend a full cold-boot deadline before the diagnostic even begins.
+    session = create_session(prewarm=options.trace)
+    try:
+        if options.trace:
+            return _trace(session)
         report = session.doctor()
     finally:
         session.close()

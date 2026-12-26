@@ -182,6 +182,12 @@ The kernel runs in the AppContainer `FLMCP.Kernel` with one capability, `interne
 - Private directories: since Python 3.12.4, `os.mkdir(path, 0o700)` on Windows grants only SYSTEM, Administrators, and the owner, so the container could not use a directory it had just made (`tempfile.mkdtemp`, pip's build directories).
   In the kernel, and through a `sitecustomize` on `PYTHONPATH` in every Python it starts, such a directory inherits the workspace ACL instead (`kernel/private_dirs.py`).
   The server is not patched, so it never makes a folder inside `renders`: until 2026-10-19 the `render` tool wrote into a `tempfile.mkdtemp` folder there, which the kernel could not open, so `fl.analyze` on the tool's path failed on boxes.
+- Windows services can have a default desktop that denies the AppContainer access. On Windows Server 2022 this made
+  USER32 initialization fail with error 1114, including during Python imports such as `_ssl`.
+  On a noninteractive station the launcher names a fresh, hidden station and desktop in `STARTUPINFO.lpDesktop`.
+  It grants the package only read-control and global atom access on that station and read/write object access on that desktop.
+  The host restores its original station before creating the process and keeps the new handles until launch fails or the kernel exits.
+  An interactive launch keeps the default desktop. Neither path edits permissions on an existing station or desktop.
 - Process: the kernel starts suspended, joins a job object, then resumes.
   The job kills the whole tree on kill or when the server exits, runs it at normal priority, which code in it cannot raise (FL's audio threads run above normal; below normal, a kernel start starved while FL's web view was busy, [#324](https://github.com/origami-research/fl-studio-mcp/issues/324)), and caps it at 4 GiB and 32 processes.
 - Sessions: every kernel on a box shares the one SID, so the server revokes the SID's grants on a workspace when its session closes.

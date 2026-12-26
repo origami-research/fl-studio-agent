@@ -85,9 +85,9 @@ void WriteQueue(const std::string &root, const std::vector<int> &ids) {
   WriteFile(root + "/commands/queue.json", json);
 }
 
-// A v2 add_notes command with one fixed note, as spool.py would serialize it.
+// A bound add_notes command with one fixed note, as spool.py would serialize it.
 std::string AddNotesCommand(int id, int channel) {
-  return "{\"proto\":2,\"id\":" + std::to_string(id) +
+  return bridge_mock::Mutation(id) +
          ",\"op\":\"add_notes\",\"args\":{"
          "\"target\":{\"pattern\":2,\"channel\":" + std::to_string(channel) +
          "},\"mode\":\"merge\",\"ppq\":96,"
@@ -141,7 +141,7 @@ std::string PumpUntilAck(bridge_udp::UdpTransport *transport, TFruityPlugHost *h
   for (int attempt = 0; attempt < 200; ++attempt) {
     for (bridge_core::InboundDatagram &datagram : transport->queue().Drain(4)) {
       bridge_core::ExecResult result = bridge_core::ExecuteCommand(
-          host, 0, roots, bridge_core::kDefaultPPQ, datagram.payload, cache);
+          host, 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, datagram.payload, cache);
       transport->SendAck(datagram.reply_to, result.ack_json);
     }
     std::string ack = client->Recv(10);
@@ -184,13 +184,16 @@ int main() {
 
   // --- 2. ResultCache: find, evict-oldest -------------------------------------
   {
+    bridge_core::ResultCache limited(2, 4);
+    limited.Put(7, "oversize", "unused");
+    CHECK(!limited.Find(7, "oversize"));
     bridge_core::ResultCache cache(2);
-    cache.Put(1, "one");
-    cache.Put(2, "two");
-    cache.Put(3, "three");
-    CHECK(cache.Find(1) == nullptr);  // evicted
-    CHECK(cache.Find(2) != nullptr && *cache.Find(2) == "two");
-    CHECK(cache.Find(3) != nullptr && *cache.Find(3) == "three");
+    cache.Put(1, "command", "one");
+    cache.Put(2, "command", "two");
+    cache.Put(3, "command", "three");
+    CHECK(cache.Find(1, "command") == nullptr);  // evicted
+    CHECK(cache.Find(2, "command") != nullptr && *cache.Find(2, "command") == "two");
+    CHECK(cache.Find(3, "command") != nullptr && *cache.Find(3, "command") == "three");
   }
 
   // --- 3. Executor: id-less ping is stateless; an id'd ping claims ------------
@@ -200,7 +203,7 @@ int main() {
     // The heartbeat probe carries no id: no ledger slot, no response file, no
     // FL - even with a mismatched proto (the pong itself reports ours).
     bridge_core::ExecResult stateless = bridge_core::ExecuteCommand(
-        host.as_host(), 0, roots, bridge_core::kDefaultPPQ, "{\"proto\":99,\"op\":\"ping\"}", &cache);
+        host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, "{\"proto\":99,\"op\":\"ping\"}", &cache);
     CHECK(stateless.outcome.ok);
     CHECK(Contains(stateless.ack_json, "\"id\": 0"));
     CHECK(Contains(stateless.ack_json, "\"ok\": true"));
@@ -212,7 +215,7 @@ int main() {
     // An id-carrying ping is a queued command: claimed (that claim is what
     // prunes it from the queue), response recorded, still no host calls.
     bridge_core::ExecResult claimed = bridge_core::ExecuteCommand(
-        host.as_host(), 0, roots, bridge_core::kDefaultPPQ,
+        host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ,
         "{\"proto\":2,\"id\":900,\"op\":\"ping\"}", &cache);
     CHECK(claimed.outcome.ok);
     CHECK(bridge_core::AlreadyConsumed(roots, 900));
@@ -226,12 +229,12 @@ int main() {
   {
     MockHost host;
     bridge_core::ExecResult bad_json = bridge_core::ExecuteCommand(
-        host.as_host(), 0, roots, bridge_core::kDefaultPPQ, "{not json", nullptr);
+        host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, "{not json", nullptr);
     CHECK(!bad_json.outcome.had_command);
     CHECK(Contains(bad_json.ack_json, "unparseable"));
     CHECK(Contains(bad_json.ack_json, "\"err\": "));
     bridge_core::ExecResult no_op = bridge_core::ExecuteCommand(
-        host.as_host(), 0, roots, bridge_core::kDefaultPPQ, "{\"id\": 7}", nullptr);
+        host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, "{\"id\": 7}", nullptr);
     CHECK(Contains(no_op.ack_json, "no op"));
     CHECK(host.chords.empty());
   }
@@ -241,7 +244,7 @@ int main() {
     MockHost udp_host;
     bridge_core::ResultCache cache;
     bridge_core::ExecResult via_udp = bridge_core::ExecuteCommand(
-        udp_host.as_host(), 0, roots, bridge_core::kDefaultPPQ, AddNotesCommand(50, 5), &cache);
+        udp_host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, AddNotesCommand(50, 5), &cache);
     CHECK(via_udp.outcome.ok);
     CHECK(bridge_core::AlreadyConsumed(roots, 50));
     CHECK(Contains(ReadFile(preferred + "/responses/" + ZeroPadded(50)), "\"id\": 50"));
@@ -251,7 +254,7 @@ int main() {
     WriteQueue(preferred, {51});
     MockHost file_host;
     bridge_core::PollOutcome via_file =
-        bridge_core::PollOnce(file_host.as_host(), 0, roots, bridge_core::kDefaultPPQ, &cache);
+        bridge_core::PollOnce(file_host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, &cache);
     CHECK(via_file.ok);
     CHECK(via_file.id == 51);
 
@@ -273,7 +276,7 @@ int main() {
     WriteQueue(preferred, {50});
     MockHost replay_host;
     bridge_core::PollOutcome replay =
-        bridge_core::PollOnce(replay_host.as_host(), 0, roots, bridge_core::kDefaultPPQ, &cache);
+        bridge_core::PollOnce(replay_host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, &cache);
     CHECK(!replay.had_command);
     CHECK(replay_host.chords.empty());
 
@@ -281,7 +284,7 @@ int main() {
     // the recorded response verbatim, without re-executing.
     MockHost dup_host;
     bridge_core::ExecResult dup = bridge_core::ExecuteCommand(
-        dup_host.as_host(), 0, roots, bridge_core::kDefaultPPQ, AddNotesCommand(51, 5), &cache);
+        dup_host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, AddNotesCommand(51, 5), &cache);
     CHECK(dup.duplicate);
     CHECK(dup_host.chords.empty());
     CHECK(Contains(dup.ack_json, "\"id\": 51"));
@@ -291,9 +294,29 @@ int main() {
     // A duplicate whose response predates the cache still gets a consumed ack.
     bridge_core::ResultCache empty_cache;
     bridge_core::ExecResult cold_dup = bridge_core::ExecuteCommand(
-        dup_host.as_host(), 0, roots, bridge_core::kDefaultPPQ, AddNotesCommand(51, 5), &empty_cache);
+        dup_host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, AddNotesCommand(51, 5), &empty_cache);
     CHECK(cold_dup.duplicate);
     CHECK(Contains(cold_dup.ack_json, "\"duplicate\": true"));
+    CHECK(Contains(cold_dup.ack_json, "\"ok\": false"));
+    CHECK(Contains(cold_dup.ack_json, "\"outcome_unknown\": true"));
+
+    std::string collision = AddNotesCommand(51, 5);
+    collision.replace(collision.find("00000000"), 1, "d");
+    for (const auto &other : {collision, AddNotesCommand(51, 6)}) {
+      const auto refused = bridge_core::ExecuteCommand(
+          dup_host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, other, &cache);
+      CHECK(refused.duplicate && Contains(refused.ack_json, "\"ok\": false"));
+      CHECK(Contains(refused.ack_json, "\"op\": \"add_notes\""));
+    }
+    bridge_core::ProjectEpoch different;
+    different.Publish();
+    const auto switched = bridge_core::ExecuteCommand(
+        dup_host.as_host(), 0, roots, different, bridge_core::kDefaultPPQ, AddNotesCommand(51, 5), &cache);
+    CHECK(switched.duplicate && Contains(switched.ack_json, "\"ok\": false"));
+    auto late = bridge_core::ExecuteCommand(
+        dup_host.as_host(), 0, roots, different, bridge_core::kDefaultPPQ, AddNotesCommand(52, 5), &cache);
+    CHECK(!late.outcome.ok && Contains(late.ack_json, "Unverified FL project"));
+    CHECK(dup_host.calls.empty());
   }
 
   // --- 6. Start refuses roots it cannot publish into --------------------------

@@ -6,7 +6,7 @@ it found the file already right, so rerunning it after an upgrade is the fix
 for a stale controller. Done with FL closed:
   1. the agent project            -> <FL user data>/Projects/FLMCP Agent.flp (only if missing)
   2. the piano-roll note script  -> Settings/Piano roll scripts/
-  3. the controller script        -> Settings/Hardware/FLMCP/
+  3. the controller script        -> Settings/Hardware/FLMCP/ (committed last)
   4. the MIDI controller assignment (input+output ports) and the FL options the
      engine depends on (FL_OPTIONS) -> FL's registry: reg.xml on macOS,
      HKCU\Software\Image-Line\FL Studio <N> on Windows
@@ -39,17 +39,21 @@ the ones FL writes for a hand assignment.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -285,12 +289,25 @@ def _warn(detail: str) -> InstallStep:
     return InstallStep(status="WARN", detail=detail)
 
 
-def _place(dest: Path, data: bytes) -> InstallStep:
-    """Write ``data`` to ``dest`` unless it is already exactly that; say which."""
+def _place(dest: Path, data: bytes, *, verify: Callable[[], None] | None = None) -> InstallStep:
+    """Publish a complete, read-back script. Never truncate one FL can load."""
     if dest.is_file() and dest.read_bytes() == data:
         return InstallStep(status="OK", detail=f"{dest} (already current)")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(data)
+    with contextlib.ExitStack() as cleanup:
+        with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".tmp", delete=False) as temp:
+            staged = Path(temp.name)
+            cleanup.callback(staged.unlink, missing_ok=True)
+            temp.write(data)
+            temp.flush()
+            os.fsync(temp.fileno())
+        # Close before replacement on Windows. No fallible cleanup after the swap.
+        if staged.read_bytes() != data:
+            raise OSError(f"Could not verify the staged script for {dest}")
+        if verify:
+            verify()
+        staged.replace(dest)
+        cleanup.pop_all()
     return InstallStep(status="OK", detail=f"{dest} (installed)")
 
 
@@ -306,12 +323,61 @@ def install_note_script() -> InstallStep:
     return _place(target_dir / SCRIPT_FILENAME, files("fl_mcp.fl_scripts").joinpath(SCRIPT_FILENAME).read_bytes())
 
 
-def install_controller() -> InstallStep:
-    """Copy the controller (MIDI device) script into Settings/Hardware/FLMCP/."""
+@dataclass(frozen=True)
+class _ControllerTarget:
+    path: Path
+    previous_sha256: str | None
+
+
+class ControllerPlan(InstallStep):
+    """An unapplied controller for an owner that commits the engine and script together."""
+
+    path: str
+    previous_sha256: str | None
+    sha256: str
+    script_base64: str
+
+
+def _controller_target() -> _ControllerTarget:
     settings = next((s for s in fl_settings_dirs() if s.is_dir()), None)
     if settings is None:
         raise FileNotFoundError("Could not find FL Studio's Settings folder; start FL Studio once, then rerun.")
-    return _place(settings / "Hardware" / CONTROLLER_SUBDIR / CONTROLLER_FILENAME, controller_script_bytes())
+    if not settings.is_absolute() or ".." in settings.parts:
+        raise OSError("FL Studio's Settings folder must be an absolute path without parent references.")
+    dest = settings / "Hardware" / CONTROLLER_SUBDIR / CONTROLLER_FILENAME
+    for path in (settings, dest.parent.parent, dest.parent, dest):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return _ControllerTarget(dest, None)
+        if stat.S_ISLNK(info.st_mode) or (
+            hasattr(info, "st_reparse_tag") and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        ):
+            raise OSError(f"Cannot install through a linked controller path at {path}")
+        if path != dest and not stat.S_ISDIR(info.st_mode):
+            raise OSError(f"Expected a controller folder at {path}")
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError(f"Expected an ordinary unlinked controller file at {dest}")
+    return _ControllerTarget(dest, hashlib.sha256(dest.read_bytes()).hexdigest())
+
+
+def install_controller(target: _ControllerTarget, *, defer: bool) -> InstallStep:
+    """A managed update returns bytes to its owner without creating any controller files."""
+    def verify() -> None:
+        if fl_process_running():
+            raise OSError("Close FL Studio before changing the controller, then rerun fl-mcp-install.")
+        if _controller_target() != target:
+            raise OSError("The controller or FL settings changed during installation. Rerun fl-mcp-install.")
+
+    data = controller_script_bytes()
+    verify()
+    if defer:
+        return ControllerPlan(
+            status="OK", detail="Controller prepared for activation. No controller file changed.",
+            path=str(target.path), previous_sha256=target.previous_sha256,
+            sha256=hashlib.sha256(data).hexdigest(), script_base64=base64.b64encode(data).decode("ascii"),
+        )
+    return _place(target.path, data, verify=verify)
 
 
 def install_agent_project() -> InstallStep:
@@ -409,6 +475,11 @@ FL_OPTIONS: dict[str, dict[str, str]] = {
 }
 
 
+# A fresh macOS profile can assign both ports yet leave controller replies
+# disabled. Only initialize a missing switch. Never override an explicit off.
+_MAC_SETTINGS = {**MACOS_ASSIGNMENT, **FL_OPTIONS, "General": {"Enable MIDI output": "1"}}
+
+
 # FL for Windows rewrites Devices on every clean exit with an entry for every
 # MIDI port it has seen, and started from that rewrite it links no output to
 # the controller script (docs/35). So the assignment owns its ports' keys
@@ -489,16 +560,18 @@ def configure_midi() -> InstallStep:
         return configure_midi_registry(CurrentUserRegistry())
     reg_xml = reg_xml_path()
     if not reg_xml.is_file():
-        return _warn(f"reg.xml not found at {reg_xml}; assign the controller once in FL's MIDI settings")
+        return _warn(f"reg.xml not found at {reg_xml}. Start FL Studio once, close it and rerun fl-mcp-install.")
     original = reg_xml.read_text(encoding="utf-8")
     state = _reg_xml_state(original)
     if state == "ok":
         return _ok("reg.xml; already current")
+    if state == "midi_disabled":
+        return _warn("MIDI output is disabled. Enable MIDI output in FL Studio, quit it and rerun fl-mcp-install.")
     if state != "stale":
         return _warn("reg.xml has no FL Studio <N> key; start FL once, then rerun the install")
     data = _patch_reg_xml(original)
     if _reg_xml_state(data) != "ok":
-        return _warn("unexpected reg.xml shape; assign the controller once in FL's MIDI settings")
+        return _warn("Unexpected MIDI settings. Check FL Studio's MIDI settings, close it and rerun fl-mcp-install.")
     _write_reg_xml(reg_xml, data)
     if _reg_xml_state(reg_xml.read_text(encoding="utf-8")) != "ok":
         return InstallStep(status="FAIL", detail=f"{reg_xml} did not read back the MIDI assignment and {FL_OPTIONS}")
@@ -516,7 +589,7 @@ def _xml_subkey(node: ET.Element, parts: tuple[str, ...] | list[str]) -> ET.Elem
     return cur
 
 
-def _newest_fl_xml(xml_root: ET.Element) -> ET.Element | None:
+def _newest_fl_xml(xml_root: ET.Element, major: int | None = None) -> ET.Element | None:
     seen: set[tuple[str, ...]] = set()
     versions: list[tuple[int, tuple[str, ...], ET.Element]] = []
 
@@ -530,21 +603,29 @@ def _newest_fl_xml(xml_root: ET.Element) -> ET.Element | None:
             walk(child, cur)
 
     walk(xml_root)
+    if major is not None:
+        versions = [v for v in versions if v[0] == major]
     return max(versions, key=lambda item: (item[0], item[1]))[2] if versions else None
 
 
-def _reg_xml_state(text: str) -> Literal["ok", "stale", "no_fl", "invalid"]:
+def _reg_xml_state(text: str, major: int | None = None) -> Literal["ok", "stale", "no_fl", "invalid", "midi_disabled"]:
     try:
-        fl_node = _newest_fl_xml(ET.fromstring(text))
+        fl_node = _newest_fl_xml(ET.fromstring(text), major)
     except ET.ParseError:
         return "invalid"
     if fl_node is None:
         return "no_fl"
+    switches = fl_node.findall('./Key[@Name="General"]/Value[@Name="Enable MIDI output"]')
+    if switches:
+        if len(switches) != 1 or switches[0].get("Type") != "2" or switches[0].text not in ("0", "1"):
+            return "invalid"
+        if switches[0].text == "0":
+            return "midi_disabled"
     for section in ("MIDI input", "MIDI output"):
         sec = _xml_subkey(fl_node, ("Devices", section))
         if sec is not None and any(_DUP_PORT_RE.fullmatch(k.get("Name", "")) for k in sec.findall("Key")):
             return "stale"
-    for subkey, expected in {**MACOS_ASSIGNMENT, **FL_OPTIONS}.items():
+    for subkey, expected in _MAC_SETTINGS.items():
         target = _xml_subkey(fl_node, subkey.split("\\"))
         if target is None:
             return "stale"
@@ -588,22 +669,23 @@ def _own_values(data: str, body: tuple[int, int], name: str) -> list[re.Match[st
     return found
 
 
-def _patch_reg_xml(data: str) -> str:
-    """Set MACOS_ASSIGNMENT and FL_OPTIONS inside the newest FL Studio <N> key."""
-    data = re.sub(r'<Key\s+Name="(FL Studio \d+)"\s*/>', r'<Key Name="\1"></Key>', data)
+def _patch_reg_xml(data: str, major: int | None = None) -> str:
+    """Target the verified FL app for Desktop. Standalone setup uses the newest preferences."""
+    target = str(major) if major is not None else r"\d+"
+    data = re.sub(rf'<Key\s+Name="(FL Studio {target})"\s*/>', r'<Key Name="\1"></Key>', data)
     versions = [(int(m.group(1)), path) for path in _reg_xml_keys(data)
                 if len(path) > 1 and path[-2] == "Image-Line" and (m := _FL_SETTINGS_KEY.fullmatch(path[-1]))]
-    root = max(versions)[1]
+    root = max(v for v in versions if major is None or v[0] == major)[1]
     r0, r1 = _reg_xml_keys(data)[root]
     target_names = "|".join(
-        re.escape(part) for sub in (*MACOS_ASSIGNMENT, *FL_OPTIONS) for part in sub.split("\\")
+        re.escape(part) for sub in _MAC_SETTINGS for part in sub.split("\\")
     )
     body = re.sub(rf'<Key\s+Name="({target_names})"\s*/>', r'<Key Name="\1"></Key>', data[r0:r1])
     body = re.sub(
         rf'\s*<Key\s+Name="{_DUP_PORT_RE.pattern}"(?:\s*/>|>(?:(?!</Key>).)*?</Key>)', "", body, flags=re.DOTALL
     )
     data = data[:r0] + body + data[r1:]
-    for subkey, values in {**MACOS_ASSIGNMENT, **FL_OPTIONS}.items():
+    for subkey, values in _MAC_SETTINGS.items():
         path = root + tuple(subkey.split("\\"))
         spans = _reg_xml_keys(data)
         if path not in spans:
@@ -656,20 +738,18 @@ def check_midi_ports() -> InstallStep:
     return InstallStep(status="OK", detail=f"loopMIDI ports '{REQ_PORT_NAME}' and '{RES_PORT_NAME}' open")
 
 
-# The stretch place() runs on a stereo sound (session/loading.py stretched); mono reads as the same 2-D float32.
-# A session's first calls, without FL: the modules the engine imports on first use, a sound search (the
-# library listing, the index and the text model) and a loop's decode and stretch (numba's compiled code).
+# Compile the same stereo float32 stretch used by place(). A missing sample
+# pack or a damaged file in the user's library must never veto device setup.
 WARM = """
-import av, scipy.signal
+import av, io, scipy.signal, wave
 import fl_mcp.server
-from fl_mcp import sounds
 from fl_mcp.audio import decode_audio
 from fl_mcp.session.loading import stretched
-lib = sounds.library()
-hits = sounds.search(lib, "drum loop", kind="sample", limit=1)
-if not hits:
-    raise SystemExit(f"no drum loop in the sound library ({lib.stock}, {lib.packs})")
-stretched(decode_audio(sounds.resolve(lib, hits[0].path, "sample").read_bytes())[0], 1.25)
+pcm = io.BytesIO()
+with wave.open(pcm, "wb") as wav:
+    wav.setparams((2, 2, 44100, 0, "NONE", ""))
+    wav.writeframes(bytes(44100 * 4))
+stretched(decode_audio(pcm.getvalue())[0], 1.25)
 """
 
 
@@ -681,6 +761,9 @@ def warm(cache: Path | None = None) -> InstallStep:
     because numba reads NUMBA_CACHE_DIR once, when it is first imported."""
     cache = numba_cache_dir() if cache is None else cache
     env = {**os.environ, "NUMBA_CACHE_DIR": str(cache)}
+    # Set the optimization level only in this child. -O1 avoids costly LLVM passes
+    # while keeping the optimized overlap-add loop in the server's cache.
+    env.setdefault("NUMBA_OPT", "1")
     started = time.monotonic()
     done = subprocess.run([sys.executable, "-c", WARM], env=env, capture_output=True, text=True, check=False)
     if done.returncode != 0:
@@ -691,35 +774,63 @@ def warm(cache: Path | None = None) -> InstallStep:
     )
 
 
+def _blocking_steps(results: Mapping[str, InstallStep]) -> list[str]:
+    """Withhold the controller and fail setup on exactly the same outcomes."""
+    optional = {"sound_packs", "sound_search", "mcp_clients"}
+    return [
+        name for name, step in results.items()
+        if step.status == "FAIL" or (step.status != "OK" and name not in optional)
+    ]
+
+
 def install_all(
     bridge_library: Path | None = None,
     *,
     with_bridge: bool = True,
     with_clients: bool = True,
+    defer_controller: bool = False,
 ) -> dict[str, InstallStep]:
-    """Full FL-side install, each step independent: one failing never skips the rest."""
+    """Run independent steps first. A rejected install must not switch controller protocols."""
+    controller = "controller_plan" if defer_controller else "controller_script"
     results: dict[str, InstallStep] = {}
-    for name, step in (
-        ("agent_project", install_agent_project),
-        ("note_script", install_note_script),
-        ("controller_script", install_controller),
-    ):
+    try:
+        target = _controller_target()
+    except OSError as exc:
+        results[controller] = InstallStep(status="FAIL", detail=str(exc))
+
+    steps: dict[str, Callable[[], InstallStep]] = {
+        "agent_project": install_agent_project,
+        "note_script": install_note_script,
+        "midi_assignment": configure_midi,
+    }
+    if sys.platform == "win32":
+        steps["midi_ports"] = check_midi_ports
+    if bridge_library is not None:
+        steps["bridge"] = lambda: bridge.install_built(bridge_library)
+    elif with_bridge:
+        # Desktop must verify the destination on both sides of the download
+        # and read back the installed release before offering a controller plan.
+        managed_mac = defer_controller and sys.platform == "darwin"
+        steps["bridge"] = bridge.install_release_only if managed_mac else bridge.install_release
+    steps.update(sound_packs=sound_packs.install, sound_search=sound_search.install, warm=warm)
+    if with_clients:
+        steps["mcp_clients"] = install_mcp_clients
+    for name, step in steps.items():
         try:
             results[name] = step()
-        except OSError as exc:  # a missing FL folder, or one this user cannot write
+        except OSError as exc:
             results[name] = InstallStep(status="FAIL", detail=str(exc))
-    results["midi_assignment"] = configure_midi()
-    if sys.platform == "win32":
-        results["midi_ports"] = check_midi_ports()
-    if bridge_library is not None:
-        results["bridge"] = bridge.install_built(bridge_library)
-    elif with_bridge:
-        results["bridge"] = bridge.install_release()
-    results["sound_packs"] = sound_packs.install()
-    results["sound_search"] = sound_search.install()
-    results["warm"] = warm()
-    if with_clients:
-        results["mcp_clients"] = install_mcp_clients()
+
+    if controller in results:
+        return results
+    blocked = _blocking_steps(results)
+    if blocked:
+        results[controller] = _warn(f"Controller unchanged. Resolve {', '.join(blocked)} and rerun fl-mcp-install.")
+    else:
+        try:
+            results[controller] = install_controller(target, defer=defer_controller)
+        except OSError as exc:
+            results[controller] = InstallStep(status="FAIL", detail=str(exc))
     return results
 
 
@@ -732,11 +843,17 @@ NEXT_STEPS = (
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         description="Install what FL Studio needs for FL MCP, for this user: the scripts, the MIDI "
         "assignment, the agent project, the Bridge plugin, and MCP client entries. "
         "Safe to rerun; close FL Studio first."
     )
     parser.add_argument("--json", action="store_true", help="print one JSON object of step results")
+    parser.add_argument("--plan-devices", action="store_true",
+                        help="prepare a managed device transaction without writing FL settings or plugins")
+    parser.add_argument("--bundle", type=Path, help="verified local release files for --plan-devices only")
+    parser.add_argument("--defer-controller", action="store_true",
+                        help="return an unapplied controller plan for a managed install with --json --no-clients")
     parser.add_argument("--no-clients", action="store_true",
                         help="skip registering fl-studio in detected MCP clients "
                         "(Claude Desktop, Claude Code, Codex, Antigravity, OpenCode, Cursor, VS Code, Windsurf)")
@@ -746,24 +863,56 @@ def main(argv: list[str] | None = None) -> None:
     source.add_argument("--no-bridge", action="store_true",
                         help="for hosts that install their own Bridge build (CI, provisioned boxes): skip the "
                         "Bridge step. The engine still needs a Bridge in FL; a normal install never uses this")
+    source.add_argument("--bridge-only", action="store_true",
+                        help="with --json only, verify and install just the official Bridge for the detected FL app")
+    argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
-    results = install_all(args.bridge, with_bridge=not args.no_bridge, with_clients=not args.no_clients)
-    failed = any(step.status == "FAIL" for step in results.values())
-    waiting = [name for name, step in results.items() if step.status == "WARN"]
+    if args.plan_devices or args.bundle is not None:
+        allowed = ["--json", "--plan-devices"]
+        if args.bundle is not None:
+            allowed += ["--bundle", str(args.bundle)]
+        if sorted(argv) != sorted(allowed):
+            parser.error("expected --json --plan-devices and optionally --bundle PATH")
+        from .device_plan import PlanError, prepare
+        try:
+            report = prepare(args.bundle)
+        except (OSError, RuntimeError, ValueError) as exc:
+            # The managed installer transports only a code. An exception can
+            # contain a project path, local account name or network details.
+            code = "setup_permission" if isinstance(exc, PermissionError) else "incomplete_install"
+            if isinstance(exc, PlanError):
+                code = exc.code
+            print(json.dumps({"setup": {"status": "FAIL", "code": code}}))
+            raise SystemExit(1) from None
+        print(json.dumps(report))
+        return
+    if args.defer_controller and sorted(argv) not in (
+        ["--defer-controller", "--json", "--no-clients"],
+        ["--defer-controller", "--json", "--no-bridge", "--no-clients"],
+    ):
+        parser.error("--defer-controller requires --json --no-clients and optionally --no-bridge")
+    if args.bridge_only and sorted(argv) != ["--bridge-only", "--json"]:
+        parser.error("--bridge-only requires --json and accepts no other options")
+    from fl_mcp.catalog import refresh_if_due
+    refresh_if_due()
+    if args.bridge_only:
+        results = {"bridge": bridge.install_release_only()}
+    else:
+        results = install_all(args.bridge, with_bridge=not args.no_bridge, with_clients=not args.no_clients,
+                              defer_controller=args.defer_controller)
+    blocked = _blocking_steps(results)
     if args.json:
         print(json.dumps({name: step.model_dump() for name, step in results.items()}))
     else:
         for name, step in results.items():
             print(f"  [{step.status}] {name}: {step.detail}")
-        if failed:
-            footer = "Some steps failed; fix them and rerun fl-mcp-install."
-        elif waiting:
-            # A missing Bridge means no render: "Next: open FL" read as done (2026-10-26).
-            footer = f"Not finished: {', '.join(waiting)} needs you (see WARN above); fix it and rerun fl-mcp-install."
+        if blocked:
+            action = "needs" if len(blocked) == 1 else "need"
+            footer = f"Not finished: {', '.join(blocked)} {action} you. Resolve the issues above and rerun fl-mcp-install."
         else:
             footer = NEXT_STEPS
         print("\n" + footer)
-    if failed:
+    if blocked:
         raise SystemExit(1)
 
 

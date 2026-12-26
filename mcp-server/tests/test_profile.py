@@ -12,6 +12,7 @@ real spool can never leak into a result.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
 import plistlib
@@ -78,9 +79,12 @@ def test_packaged_profile_parses(packaged_doc):
     assert profile.spool_roots == ("Piano roll scripts/FLMCP", "Piano roll scripts")
 
 
-def test_round_trip_exact(packaged_doc):
-    profile = parse_profile(packaged_doc)
-    assert parse_profile(profile_to_dict(profile)) == profile
+def test_round_trip_exact():
+    for name, doc in packaged_profiles().items():
+        profile = parse_profile(doc)
+        wire = profile_to_dict(profile)
+        assert wire == doc, name
+        assert parse_profile(wire) == profile, name
 
 
 def test_profiles_are_frozen(packaged_doc):
@@ -127,6 +131,7 @@ def test_spool_profile_beats_packaged(pinned_env, monkeypatch, packaged_doc):
     monkeypatch.setattr(flpaths, "fl_settings_dirs", lambda: [settings])
     monkeypatch.setattr(profile_mod, "detect_fl_version", lambda: FLBuild("26.1.5", 5384, "arm64"))
     assert load_profile().ppq_default == 222
+    assert load_profile(live=True).ppq_default == packaged_doc['ppq']['default']
 
 
 def test_upgrade_ignores_an_older_spool_profile(pinned_env, monkeypatch, packaged_doc):
@@ -193,8 +198,12 @@ def test_profile_gate_requires_version_build_and_arch(monkeypatch):
 
 def test_existing_bundle_with_invalid_metadata_cannot_skip_the_gate(monkeypatch, tmp_path):
     app = tmp_path / "FL Studio.app"
+    monkeypatch.setattr(profile_mod.sys, "platform", "darwin")
     monkeypatch.setenv("FL_APP", str(app))
-    assert profile_gate() == (True, "FL build not detected")
+    assert not profile_gate()[0]
+    monkeypatch.delenv("FLMCP_PROFILE", raising=False)
+    monkeypatch.setenv("FLMCP_SPOOL_ROOT", str(tmp_path))
+    assert load_profile() is BUILTIN_FALLBACK
     contents = app / "Contents"
     contents.mkdir(parents=True)
     assert not profile_gate()[0]
@@ -215,10 +224,22 @@ def test_packaged_gate_accepts_exactly_the_reviewed_install_identities(monkeypat
     monkeypatch.delenv("FLMCP_PROFILE", raising=False)
     monkeypatch.setenv("FLMCP_SPOOL_ROOT", str(tmp_path))
     supported = {("26.1.5", 5384, "arm64"), ("26.2.2", 5735, "arm64")}
-    assert set(packaged_profiles()) == {f"fl-{v}-{b}-{a}.json" for v, b, a in supported}
-    for version in ("26.1.5", "26.2.2", "26.2.3"):
-        for build in (5383, 5384, 5385, 5734, 5735, 5736):
+    all_builds = supported | {("26.1.6", 5639, "x86_64")}
+    assert set(packaged_profiles()) == {f"fl-{v}-{b}-{a}.json" for v, b, a in all_builds}
+    # Even an Intel Mac with matching numbers must not select the Windows ABI.
+    monkeypatch.setattr(profile_mod.sys, "platform", "darwin")
+    library = app / "Contents/Libs/FLEngine_x64.dylib"
+    library.parent.mkdir()
+    docs = packaged_profiles()
+    for doc in docs.values():
+        meta = doc["meta"]
+        if meta["arch"] == "arm64":
+            meta["engine_dylib_sha256"] = hashlib.sha256(str(meta["fl_build"]).encode()).hexdigest()
+    monkeypatch.setattr(profile_mod, "packaged_profiles", lambda: docs)
+    for version in ("26.1.5", "26.1.6", "26.2.2", "26.2.3"):
+        for build in (5383, 5384, 5385, 5638, 5639, 5640, 5734, 5735, 5736):
             plist.write_bytes(plistlib.dumps({"CFBundleShortVersionString": f"{version}.{build}"}))
+            library.write_bytes(str(build).encode())
             for arch in ("arm64", "x86_64"):
                 monkeypatch.setattr(profile_mod, "_arch", lambda arch=arch: arch)
                 identity = (version, build, arch)
@@ -228,28 +249,108 @@ def test_packaged_gate_accepts_exactly_the_reviewed_install_identities(monkeypat
                     assert (meta.fl_version, meta.fl_build, meta.arch) == identity
 
 
+def test_ambiguous_packaged_build_cannot_enable_a_session(monkeypatch):
+    docs = packaged_profiles()
+    docs["collision"] = docs["fl-26.1.5-5384-arm64.json"]
+    monkeypatch.setattr(profile_mod, "packaged_profiles", lambda: docs)
+    monkeypatch.setattr(profile_mod, "detect_fl_version", lambda: FLBuild("26.1.5", 5384, "arm64"))
+    assert profile_gate()[0] is False
+
+
+def test_windows_does_not_mix_revisions_during_read(tmp_path, monkeypatch):
+    app = tmp_path / "FL64.exe"
+    engine = tmp_path / "FLEngine_x64.dll"
+    app.write_bytes(b"launcher")
+    engine.write_bytes(b"engine")
+    win = packaged_profiles()["fl-26.1.6-5639-x86_64.json"]
+    digest = profile_mod._file_sha256
+    win["meta"].update(launcher_sha256=digest(app), engine_dylib_sha256=digest(engine))
+    monkeypatch.setattr(profile_mod, "packaged_profiles", lambda: {"win": win})
+    assert profile_mod._windows_build(app) is not None
+
+    def update_between_reads(file):
+        if file == engine:
+            app.write_bytes(b"updated launcher")
+        return digest(file)
+
+    monkeypatch.setattr(profile_mod, "_file_sha256", update_between_reads)
+    assert profile_mod._windows_build(app) is None
+
+
 def test_every_profile_matches_the_bridges_compiled_note_layout(packaged_doc):
     baseline = parse_profile(packaged_doc)
     for name, document in packaged_profiles().items():
         actual = parse_profile(document)
         assert actual.structs == baseline.structs, name
-        assert actual.dispatcher.vmt_first_method_offset == baseline.dispatcher.vmt_first_method_offset, name
+        # native/abi/fl_host_abi.h has separate compile-time assertions for these two hosts.
+        offset = 0 if actual.meta.os == "Windows" else 200
+        assert actual.dispatcher.vmt_first_method_offset == offset, name
         assert actual.ppq_default == baseline.ppq_default, name
         assert actual.dispatcher.unsafe.keys() >= baseline.dispatcher.unsafe.keys(), name
 
 
-# --- drift alarm -------------------------------------------------------------
+def test_windows_pair_is_exact_and_cannot_select_a_mac_spool(tmp_path, monkeypatch, packaged_doc):
+    app = tmp_path / "FL64.exe"
+    dll = tmp_path / "FLEngine_x64.dll"
+    monkeypatch.setenv("FL_APP", str(app))
+    monkeypatch.setenv("FLMCP_SPOOL_ROOT", str(tmp_path))
+    monkeypatch.delenv("FLMCP_PROFILE", raising=False)
+    monkeypatch.setattr(profile_mod.sys, "platform", "win32")
+    docs = packaged_profiles()
+    windows = docs["fl-26.1.6-5639-x86_64.json"]
+    profile = parse_profile(windows)
+    assert parse_profile(profile_to_dict(profile)) == profile
+    assert profile.meta.launcher_sha256 == "b8006e980c58b3d3a7899ab9edffa8f7701c5eed9fc0dade1899bf639d80866c"
+    assert profile.meta.engine_dylib_sha256 == "bc3637c3e41694c820865e757d88a42bdc15b6db4011582a2ef8f4d1b05a2d95"
+    windows["meta"]["launcher_sha256"] = hashlib.sha256(b"launcher").hexdigest()
+    windows["meta"]["engine_dylib_sha256"] = hashlib.sha256(b"engine").hexdigest()
+    monkeypatch.setattr(profile_mod, "packaged_profiles", lambda: docs)
+    packaged_doc["meta"].update(fl_version="26.1.6", fl_build=5639, arch="x86_64")
+    _write(tmp_path / "profile.json", packaged_doc)
+    for launcher in (None, b"launcher", b"other"):
+        for engine in (None, b"engine", b"other"):
+            for path, value in ((app, launcher), (dll, engine)):
+                if value is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(value)
+            ok, detail = profile_gate()
+            if (launcher, engine) == (b"launcher", b"engine"):
+                assert ok and detail == "FL 26.1.6 build 5639 (x86_64)"
+                assert load_profile().meta.os == "Windows"
+            else:
+                assert not ok and detail.startswith("unsupported FL build")
+                assert profile_mod.detect_fl_version() is None
+
+
+def test_windows_read_error_does_not_mean_no_install(tmp_path, monkeypatch):
+    app = tmp_path / "FL64.exe"
+    app.touch()
+    app.with_name("FLEngine_x64.dll").touch()
+    monkeypatch.setenv("FL_APP", str(app))
+    monkeypatch.setattr(profile_mod.sys, "platform", "win32")
+
+    def unreadable(path):
+        raise PermissionError
+
+    monkeypatch.setattr(profile_mod, "_file_sha256", unreadable)
+    assert profile_gate()[0] is False
 
 
 def test_builtin_fallback_matches_packaged(packaged_doc):
-    """Transitional alarm (R4 §A1): the packaged FL 2026 profile agrees with
-    every constant BUILTIN_FALLBACK gathers from the tree, byte for byte -
-    until the hardcoded constants are deleted, neither may drift alone."""
+    """The offline baseline shares facts with the packaged profile, never its evidence."""
     packaged = parse_profile(packaged_doc)
-    # meta.sources legitimately differ ("builtin-fallback" vs the real sources).
-    fallback = dataclasses.replace(
-        BUILTIN_FALLBACK,
-        meta=dataclasses.replace(BUILTIN_FALLBACK.meta, sources=packaged.meta.sources,
-                                 generated=packaged.meta.generated),
-    )
-    assert fallback == packaged
+    assert BUILTIN_FALLBACK.meta.sources == ("builtin-fallback",)
+    assert packaged != BUILTIN_FALLBACK
+    assert BUILTIN_FALLBACK.spool_roots == flpaths.SPOOL_SUBDIRS
+    offline = dataclasses.replace(packaged.meta, sources=BUILTIN_FALLBACK.meta.sources)
+    assert dataclasses.replace(packaged, meta=offline) == BUILTIN_FALLBACK
+
+
+def test_offline_facts_can_never_approve_their_own_host(monkeypatch):
+    meta = BUILTIN_FALLBACK.meta
+    monkeypatch.setattr(profile_mod, "detect_fl_version", lambda: FLBuild(meta.fl_version, meta.fl_build, meta.arch))
+    assert not profile_gate(BUILTIN_FALLBACK)[0]
+    monkeypatch.setattr(profile_mod, "packaged_profiles", lambda: {PACKAGED_NAME: profile_to_dict(BUILTIN_FALLBACK)})
+    assert not profile_gate()[0]
+    assert not profile_gate(BUILTIN_FALLBACK)[0]

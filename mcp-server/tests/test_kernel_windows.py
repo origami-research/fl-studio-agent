@@ -8,7 +8,9 @@ capability, the suspended-then-jobbed start, and cleanup when a step fails.
 from __future__ import annotations
 
 import os
+from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from win32_fakes import SID, FakeWin32
@@ -23,6 +25,7 @@ from fl_mcp.kernel.windows import (
     STOCK_GRANT,
     WORK_GRANT,
     AppContainerLauncher,
+    CtypesWin32,
     env_block,
     grants_read_execute,
     job_limits,
@@ -276,6 +279,69 @@ def test_kernel_joins_its_job_before_it_runs(workspace):
     order = [c[0] for c in api.calls if c[0] in {"create_job", "create_process", "assign", "resume", "close"}]
     assert order == ["create_job", "create_process", "assign", "resume", "close"]
     assert ("assign", 7, 11) in api.calls
+
+
+@pytest.mark.parametrize("failure", ["create_process", "assign", "resume", None])
+def test_service_objects_live_until_launch_failure_or_reap(workspace, failure):
+    released = []
+
+    class Service(FakeWin32):
+        def create_process(self, *args, lifetime, **kwargs):
+            lifetime.callback(released.append, "station")
+            lifetime.callback(released.append, "desktop")
+            return super().create_process(*args, lifetime=lifetime, **kwargs)
+
+    api = Service(fail=failure)
+    if failure:
+        with pytest.raises(OSError, match=failure):
+            _launch(api, workspace)
+    else:
+        process = _launch(api, workspace)
+        assert not released
+        process.kill()
+        assert process.wait() == process.wait() == 1
+    assert released == ["desktop", "station"]
+
+
+@pytest.mark.parametrize("interactive,fail", [(True, False), (False, False), (False, True)])
+def test_private_desktop_never_changes_the_interactive_station_and_restores_on_error(interactive, fail):
+    api = object.__new__(CtypesWin32)
+    api._adv = Mock()
+    api._k32 = Mock()
+    user = api._user = Mock()
+    user.GetProcessWindowStation.return_value = 10
+    user.CreateWindowStationW.return_value = 20
+    user.CreateDesktopW.return_value = 30
+    if fail:
+        user.CreateDesktopW.side_effect = OSError("desktop creation failed")
+
+    def flags(handle, kind, data, size, written):
+        assert (handle, kind) == (10, 1)
+        data._obj.flags = int(interactive)
+        return True
+
+    user.GetUserObjectInformationW.side_effect = flags
+    with ExitStack() as lifetime:
+        if fail:
+            with pytest.raises(OSError, match="desktop creation failed"):
+                api._kernel_desktop(SID, lifetime)
+        else:
+            name = api._kernel_desktop(SID, lifetime)
+            if interactive:
+                assert name is None
+                user.CreateWindowStationW.assert_not_called()
+                user.SetProcessWindowStation.assert_not_called()
+                return
+            assert name == user.CreateWindowStationW.call_args.args[0] + "\\Default"
+        assert user.CreateWindowStationW.call_args.args[1] == 1  # create only
+        assert [c.args[0] for c in user.SetProcessWindowStation.call_args_list] == [20, 10]
+        user.CloseWindowStation.assert_not_called()
+        user.CloseDesktop.assert_not_called()
+    user.CloseWindowStation.assert_called_once_with(20)
+    if fail:
+        user.CloseDesktop.assert_not_called()
+    else:
+        user.CloseDesktop.assert_called_once_with(30)
 
 
 def test_kill_terminates_the_whole_job_and_reaping_closes_the_handles(workspace):

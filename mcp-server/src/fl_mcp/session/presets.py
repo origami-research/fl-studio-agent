@@ -18,9 +18,9 @@ from typing import TYPE_CHECKING
 
 from fl_mcp import errors
 from fl_mcp.errors import WriteRejected
-from fl_mcp.schemas import ChannelPreset
+from fl_mcp.schemas import ChannelPreset, ChannelTarget
 
-from .controls import GENERATOR_SLOT, _live_read, _live_write, plugin_read
+from .controls import GENERATOR_SLOT, _live_read, _live_write, channel_index, plugin_read
 
 if TYPE_CHECKING:
     from .facade import FLSession
@@ -29,10 +29,17 @@ if TYPE_CHECKING:
 FPN_PRESET = 6
 # How many presets an unmatched name lists back.
 LISTED_PRESETS = 20
+RESELECT = "Read fl.channels and select the channel again. Check its current sound before changing it."
 
 
-def _channel_name(session: FLSession, channel: int) -> str:
-    return str(_live_read(session, "channels.getChannelName", [channel]))
+def _channel_name(session: FLSession, target: ChannelTarget) -> str:
+    if not isinstance(target, int):
+        channel_index(session, target)  # The channel must still match after the preset scan.
+        return target.name
+    name = _live_read(session, "channels.getChannelName", [target])
+    if not isinstance(name, str):
+        raise errors.fl_api_error("channels.getChannelName", f"no name for channel {target}")
+    return name
 
 
 def _preset_count(session: FLSession, channel: int) -> int:
@@ -63,70 +70,70 @@ def _choose(names: list[str], preset: int | str, channel: int) -> int:
         )
     wanted = preset.casefold()
     exact = [index for index, name in enumerate(names) if name.casefold() == wanted]
-    if exact:
-        return exact[0]  # presets sharing a name read back the same, so any of them is it
-    partial = [index for index, name in enumerate(names) if wanted in name.casefold()]
-    if len(partial) == 1:
-        return partial[0]
-    candidates = [names[index] for index in partial] or names
-    listed = ", ".join(candidates[:LISTED_PRESETS]) + ("..." if len(candidates) > LISTED_PRESETS else "")
+    matches = exact or [index for index, name in enumerate(names) if wanted in name.casefold()]
+    if len(matches) == 1:
+        return matches[0]
+    candidates = [names[index] for index in matches] or names
     raise errors.ToolError(
         "unknown_target",
-        f"Channel {channel} has {'several presets matching' if partial else 'no preset matching'} {preset!r}.",
-        f"Pass a preset's exact name or index from Channel.presets(). Presets: {listed}",
+        f"Channel {channel} has {'several presets matching' if matches else 'no preset matching'} {preset!r}.",
+        f"Choose an entry with a unique name from Channel.presets(). Choices include {errors.candidate_preview(candidates)}.",
         candidates=candidates[:LISTED_PRESETS],
     )
 
 
 def _place(names: list[str], shown: str) -> int | None:
     """Where in the list the channel's name puts FL, when exactly one preset has that name."""
-    return names.index(shown) if names.count(shown) == 1 else None
+    return names.index(shown) if shown.strip() and names.count(shown) == 1 else None
 
 
-def _step(session: FLSession, channel: int, steps: int, *, taken: int = 0) -> None:
-    """Step ``steps`` presets (back when negative); ``taken`` steps already landed in this call."""
+def _step(session: FLSession, channel: int, steps: int, *, taken: int = 0) -> str:
+    """Step and read back once. A lost response can leave a different sound and name."""
     op = "plugins.nextPreset" if steps > 0 else "plugins.prevPreset"
-    for done in range(abs(steps)):
-        try:
+    total = taken + abs(steps)
+    try:
+        while taken < total:
             _live_write(session, op, [channel, GENERATOR_SLOT])
-        except errors.ToolError as exc:
-            raise WriteRejected(
-                f"FL Studio stopped changing channel {channel}'s preset after {taken + done} of "
-                f"{taken + abs(steps)} steps: {exc.message}",
-                fix="Call set_preset again; it steps from the preset the channel shows now.",
-            ) from exc
+            taken += 1
+        return _channel_name(session, channel)
+    except errors.ToolError as exc:
+        raise WriteRejected(
+            f"Could not confirm channel {channel}'s preset after {taken} of {total} steps. {exc.message}",
+            fix=RESELECT, retryable=False,
+        ) from exc
 
 
-def set_preset(session: FLSession, channel: int, preset: int | str) -> ChannelPreset:
+def set_preset(session: FLSession, target: ChannelTarget, preset: int | str) -> ChannelPreset:
     """Step the channel's plugin to ``preset`` and confirm it by the channel's new name."""
+    channel = channel_index(session, target)
     names = presets(session, channel)
     if not names:
         raise errors.invalid_argument("Channel.set_preset", f"the plugin on channel {channel} has no presets")
     index = _choose(names, preset, channel)
     wanted = names[index]
-    shown = _channel_name(session, channel)
+    if _place(names, wanted) != index:
+        raise errors.ToolError(
+            "unknown_target", f"Channel {channel}'s displayed name {wanted!r} cannot confirm preset {index}.",
+            "Choose a preset with a unique name from Channel.presets().",
+        )
+    shown = _channel_name(session, target)
+    place = _place(names, shown)
     taken = 0
-    if shown != wanted:
+    if place is None:
+        # A step makes FL name its current preset on a fresh or renamed channel.
+        shown = _step(session, channel, 1)
+        taken = 1
         place = _place(names, shown)
         if place is None:
-            # The name shows no single preset (a fresh or renamed channel, or a
-            # name two presets share): one step makes FL name where it is.
-            _step(session, channel, 1)
-            taken = 1
-            shown = _channel_name(session, channel)
-            place = _place(names, shown)
-            if place is None:
-                raise WriteRejected(
-                    f"FL Studio moved channel {channel} to its next preset, but the channel's name "
-                    f"{shown!r} does not tell which of its presets that is, so it cannot be confirmed.",
-                    fix="Pick a preset with set_preset by another name, or shape the sound with set_param.",
-                    retryable=False,
-                )
-        _step(session, channel, index - place, taken=taken)
-        shown = _channel_name(session, channel)
+            raise WriteRejected(
+                f"Channel {channel}'s name {shown!r} does not tell which of its presets is active after one step.",
+                fix=RESELECT, retryable=False,
+            )
+    if place != index:
+        shown = _step(session, channel, index - place, taken=taken)
     if shown != wanted:
         raise WriteRejected(
             f"Channel {channel} now shows the preset {shown!r}, not {wanted!r}.",
-            fix="Call set_preset again; it steps from the preset the channel shows now.",
+            fix=RESELECT, retryable=False,
         )
     return ChannelPreset(channel=channel, index=index, name=shown)

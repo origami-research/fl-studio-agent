@@ -5,11 +5,32 @@ either way (it holds the MIDI ports FL's next client needs)."""
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 
 import pytest
 
-from fl_mcp import doctor
+from fl_mcp import __version__, doctor
 from fl_mcp.schemas import BridgeInstall, DoctorReport, PlaneStatus
+
+
+@pytest.mark.parametrize(("flag", "code", "text"), [
+    ("--help", 0, "usage: fl-mcp-doctor"),
+    ("--version", 0, f"fl-mcp-doctor {__version__}"),
+    ("--hel", 2, "unrecognized arguments"),
+])
+def test_offline_cli_never_loads_the_catalog_or_session(flag, code, text):
+    # Block the two boundaries before importing the entry point. Even if argument
+    # parsing regresses, this test cannot accidentally open the machine's MIDI ports.
+    program = """
+import sys
+sys.modules["fl_mcp.catalog"] = sys.modules["fl_mcp.session"] = None
+from fl_mcp.doctor import main
+raise SystemExit(main())
+"""
+    result = subprocess.run([sys.executable, "-c", program, flag], capture_output=True, text=True, timeout=15)
+    assert result.returncode == code, result.stderr
+    assert text in (result.stderr if code else result.stdout)
 
 
 class _Session:
@@ -27,7 +48,7 @@ class _Session:
 def _report(status: str) -> DoctorReport:
     plane = PlaneStatus(connected=status == "ok", detail="probe")
     bridge = BridgeInstall(installed=False, path='/FL/Plugins/Fruity/Effects/FL MCP Bridge')
-    return DoctorReport(status=status, control_plane=plane, note_plane=plane, project_file=plane, bridge=bridge,
+    return DoctorReport(status=status, fl_build_supported=True, fl_build=5735, control_plane=plane, note_plane=plane, project_file=plane, bridge=bridge,
                         sound_search="by name only: the sound index is not installed",
                         stem_split="unavailable: the stem model is not installed",
                         logs="/app-data/logs")
@@ -36,7 +57,64 @@ def _report(status: str) -> DoctorReport:
 @pytest.mark.parametrize(("status", "code"), [("ok", 0), ("not_ready", 1)])
 def test_doctor_prints_the_report_and_exits_by_status(monkeypatch, capsys, status, code):
     session = _Session(_report(status))
-    monkeypatch.setattr(doctor, "create_session", lambda: session)
-    assert doctor.main() == code
-    assert DoctorReport.model_validate(json.loads(capsys.readouterr().out)).status == status
+
+    def start(*, prewarm):
+        assert prewarm is False
+        return session
+
+    monkeypatch.setattr("fl_mcp.session.create_session", start)
+    assert doctor.main([]) == code
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["engine_version"] == __version__
+    assert payload["fl_build_supported"] is True and payload["fl_build"] == 5735
+    assert DoctorReport.model_validate(payload).status == status
     assert session.closed
+
+
+@pytest.mark.parametrize(("first", "recheck", "exit_code"), [
+    (True, "ok", 0), (True, "not_ready", 1), (False, "ok", 1), (False, "not_ready", 1),
+])
+def test_trace_preserves_first_outcome_and_never_prints_project_data(monkeypatch, capsys, first, recheck, exit_code):
+    from session_fakes import HELLO, FakeControl
+
+    from fl_mcp import errors
+    from fl_mcp.session.link import ControlLink
+
+    calls = []
+
+    def read(_):
+        calls.append("tempo")
+        if not first:
+            raise errors.control_plane_unavailable("private-project.flp", 1)
+        return 123456
+
+    control = FakeControl(hello=HELLO, handlers={"private-op": read})
+
+    class TraceSession(_Session):
+        link = ControlLink(control, lambda: control)
+
+        def tempo(self):
+            return self.link.call("private-op", ["private sample"])
+
+        def doctor(self):
+            calls.append("doctor")
+            return super().doctor()
+
+    session = TraceSession(_report(recheck))
+    session.report.project_file.detail = "/Users/example/private-project.flp"
+    session.report.project_session = "e" * 64
+
+    def start(*, prewarm):
+        assert prewarm is True
+        return session
+
+    monkeypatch.setattr("fl_mcp.session.create_session", start)
+    assert doctor.main(["--trace"]) == exit_code
+    assert session.closed and calls == ["tempo", "doctor"]
+    raw = capsys.readouterr().out
+    assert all(word not in raw for word in ("private", "Users", "123456", "e" * 64, "Plugins"))
+    obj = json.loads(raw)
+    assert obj["first_read"] == ("passed" if first else "failed")
+    assert obj["recheck"] == recheck
+    assert obj["steps"][0]["phase"] == "request"
+    assert obj["steps"][0]["result"] == ("reply" if first else "unavailable")

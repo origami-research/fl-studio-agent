@@ -91,6 +91,9 @@ def test_later_rules_carve_the_exceptions_out_of_the_allows(workspace):
         '(allow network-outbound (remote ip "*:*"))'
     )
     assert lines.index("(allow process-info* (target same-sandbox))") > lines.index("(deny process-info*)")
+    assert lines.index('(deny process-exec (literal "/usr/sbin/system_profiler"))') > next(
+        i for i, line in enumerate(lines) if line.startswith("(allow process-exec ")
+    )
     data = next(i for i, line in enumerate(lines) if line.startswith("(deny file-read* process-exec"))
     assert data > next(i for i, line in enumerate(lines) if line.startswith("(allow file-read*"))
     # The only Unix socket the kernel may reach is the system DNS resolver.
@@ -257,14 +260,17 @@ def test_the_kernel_cannot_write_outside_its_workspace(host, workspace, tmp_path
 
 
 @sandbox
-def test_the_kernel_cannot_read_the_users_home_or_its_secrets(host, workspace):
-    home = Path.home()
-    # A file that exists: a missing one reads as missing, not denied (docs/38 limits).
-    home_file = next((p for p in sorted(home.iterdir()) if p.is_file()), workspace.canary)
+def test_the_kernel_cannot_read_the_users_home_or_its_secrets(host, workspace, tmp_path):
+    # A fresh account may have no .ssh. Probe existing synthetic secrets so a
+    # missing path cannot masquerade as a denial or expose a user's real files.
+    keys = tmp_path / "home" / ".ssh"
+    keys.mkdir(parents=True)
+    secret = keys / "private"
+    secret.write_text("test only")
     for code in (
-        f"import os\nos.listdir({str(home)!r})",
-        f"import os\nos.listdir({str(home / '.ssh')!r})",
-        f"open({str(home_file)!r}).read()",
+        f"import os\nos.listdir({str(Path.home())!r})",
+        f"import os\nos.listdir({str(keys)!r})",
+        f"open({str(secret)!r}).read()",
         f"open({str(workspace.canary)!r}).read()",
         f"import os\nos.link({str(workspace.canary)!r}, 'canary-link')",
     ):
@@ -335,6 +341,10 @@ def test_the_listening_libraries_import_and_plot_under_the_sandbox(host, workspa
 
     import numpy as np
 
+    # Catch an unbounded system font probe even on a Mac where it happens to return quickly.
+    assert "PermissionError" in _denied(
+        host, "import subprocess\nsubprocess.run(['/usr/sbin/system_profiler', '-help'], timeout=3)"
+    )
     wav = workspace.renders / "tone.wav"
     with wave.open(str(wav), "wb") as out:
         out.setnchannels(2)

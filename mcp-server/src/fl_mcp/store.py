@@ -21,6 +21,8 @@ from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
+from pydantic import TypeAdapter
+
 from fl_mcp.clock import now
 from fl_mcp.fl import paths
 
@@ -95,7 +97,11 @@ class Store:
     def notes_at(self, target: Target, saved_at: datetime | None = None) -> list[Note] | None:
         """The target's state if this session wrote it after ``saved_at`` (the
         project's last save, which holds everything FL had then), else None."""
-        return self.written(saved_at).get((target.pattern, target.channel))
+        with self._lock:
+            entry = self._notes.get((target.pattern, target.channel))
+            if entry is None or (saved_at is not None and entry[0] <= saved_at):
+                return None
+            return list(entry[1])
 
     def written(self, saved_at: datetime | None = None) -> dict[tuple[int, int], list[Note]]:
         """Every (pattern, channel) this session wrote after ``saved_at``, with its state."""
@@ -128,6 +134,17 @@ class Store:
 
 
 # -- pure functions ---------------------------------------------------------------
+
+_ROLL = TypeAdapter(list[Note])
+
+
+def roll_revision(notes: list[Note]) -> str:
+    """Bind a replacement to the ordered, unrounded editable fields, including duplicates.
+
+    The action log deliberately rounds and ignores order. A replacement cannot do
+    either because each source index also selects hidden performance data.
+    """
+    return hashlib.sha256(_ROLL.dump_json(notes)).hexdigest()
 
 
 def note_hash(note: Note) -> str:

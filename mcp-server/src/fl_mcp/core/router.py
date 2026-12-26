@@ -83,6 +83,7 @@ class Operation:
     target: Target
     requires: Capability
     mode: Mode = "replace"
+    expected_revision: str | None = None
 
     @staticmethod
     def spec(kind: str, requires: Capability, tag: CapabilityTag) -> OpSpec:
@@ -102,8 +103,8 @@ class OpSpec:
     requires: Capability
     tag: CapabilityTag
 
-    def at(self, target: Target, mode: Mode = "replace") -> Operation:
-        return Operation(kind=self.kind, target=target, requires=self.requires, mode=mode)
+    def at(self, target: Target, mode: Mode = "replace", expected_revision: str | None = None) -> Operation:
+        return Operation(self.kind, target, self.requires, mode, expected_revision)
 
 
 # -- the evidence, consumed structurally ---------------------------------------

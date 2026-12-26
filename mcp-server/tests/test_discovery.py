@@ -263,6 +263,22 @@ def test_file_ledger_replays_finished_commands_on_resume(tmp_path: Path) -> None
     assert {g.id for g in out.getters} == {36}  # yet the recorded result still folds
 
 
+def test_resume_is_scoped_to_the_engine_and_exact_command(tmp_path: Path, monkeypatch):
+    ledger = FileLedger(tmp_path / "ledger.json")
+    baseline = BUILTIN_FALLBACK
+    switched = dataclasses.replace(baseline, meta=dataclasses.replace(baseline.meta, engine_dylib_sha256="c" * 64))
+    transport = FakeTransport(results={"wp_getters": {"results": []}})
+    spec = Getters()
+    discover([spec], transport, baseline, ledger=ledger)
+    discover([spec], transport, switched, ledger=ledger)
+    assert len(transport.sent) == 2
+    monkeypatch.setattr(Getters, "commands", lambda self, profile: [Command("wp_getters", {"changed": True})])
+    discover([spec], transport, switched, ledger=ledger)
+    assert len(transport.sent) == 3
+    discover([spec], transport, switched, ledger=ledger)
+    assert len(transport.sent) == 3
+
+
 def test_file_ledger_ignores_malformed_file_without_replaying(tmp_path: Path, caplog) -> None:
     ledger_path = tmp_path / "led.json"
     ledger_path.write_text("[]", encoding="utf-8")

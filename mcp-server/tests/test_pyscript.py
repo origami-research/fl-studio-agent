@@ -5,8 +5,8 @@ restricted `open`, its blocked `os.remove`, its `SystemError` (not `OSError`)
 failure mode, and its habit of calling `apply()` with no arguments. Tests that
 bypass that sandbox have already proven able to pass while the real thing fails.
 
-The server side is the v2 spool (core.transport over the file carrier) - the ONE sequenced
-protocol. Only FL's own note-writing behavior remains unverified here.
+Exercise the legacy v2 file carrier directly. Managed edits require a v3 Bridge receipt.
+Only FL's own note-writing behavior remains unverified here.
 """
 
 from __future__ import annotations
@@ -24,8 +24,8 @@ from fl_mcp.core.carriers.spool import (
     spool_roots,
     write_json_atomic,
 )
-from fl_mcp.core.transport import Transport
 from fl_mcp.errors import ToolError
+from fl_mcp.schemas import OP_ARGS, SpoolCommand
 
 SCRIPT = Path(fl_scripts.__file__).parent / "MCP Write Notes.pyscript"
 
@@ -46,13 +46,29 @@ def fl_home(tmp_path, monkeypatch):
     return settings
 
 
+class LegacySpool:
+    """Fixture for the manually triggered v2 piano-roll script."""
+
+    def __init__(self):
+        self.carrier = SpoolCarrier()
+        self.sequence = 0
+
+    def send(self, op, **args):
+        self.sequence += 1
+        cmd = SpoolCommand(id=self.sequence, op=op, args=OP_ARGS[op](**args).model_dump(mode="json"))
+        self.carrier.send(cmd)
+        return cmd
+
+    def await_response(self, cmd, timeout):
+        return self.carrier.await_response(cmd.id, timeout)
+
+
 @pytest.fixture()
 def spool():
-    """Discovery-mode spool, exactly as create_session builds it."""
-    return Transport([SpoolCarrier()])
+    return LegacySpool()
 
 
-def write_notes(spool: Transport, notes: list[dict], mode: str = "merge"):
+def write_notes(spool: LegacySpool, notes: list[dict], mode: str = "merge"):
     return spool.send("add_notes", target=TARGET, notes=notes, mode=mode)
 
 

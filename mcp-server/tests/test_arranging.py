@@ -23,6 +23,75 @@ def section(**edits):
     return {"name": "A", "bars": 2, **edits}
 
 
+def test_window_intersects_exact_beats_and_keeps_arrangements_distinct(fl):
+    clips = [
+        PlaylistClip(track=1, start=0, length=3, pattern=1),
+        PlaylistClip(track=2, start=1, length=4, pattern=2),
+        PlaylistClip(track=3, start=3, length=1, channel=5, arrangement=1),
+        PlaylistClip(track=None, start=3.125, length=0.125, pattern=1, arrangement=None),
+        PlaylistClip(track=1, start=4, length=1, pattern=1),
+    ]
+    fl._session._clips = clips
+    playlist = fl.playlist
+    assert playlist.window(3, 1) == clips[1:4]
+    assert playlist.window(3, 1, arrangement=0) == [clips[1]]
+    assert playlist.window(3, 1, arrangement=1) == [clips[2]]
+    assert playlist.window(3.25, 0.5) == clips[1:3]
+    assert playlist.window(5, 1) == []
+    assert playlist == clips
+
+
+@pytest.mark.parametrize("args", [
+    (-1, 2, None), (0, 0, None), (0, float("nan"), None), (0, float("inf"), None),
+    (True, 1, None), (1e308, 1e308, None), (0, 4, -1), (0, 4, False),
+])
+def test_window_refuses_invalid_ranges_and_indices(fl, args):
+    with pytest.raises(errors.ToolError, match=r"Playlist\.window"):
+        fl.playlist.window(*args[:2], arrangement=args[2])
+
+
+def test_pattern_diff_uses_the_read_baseline_even_if_the_model_edited_its_copy(fl):
+    p = fl.pattern(1)
+    saved = p.notes()
+    saved[0][0].key = 70
+    assert p.diff(saved) == {}
+    p.track(0).write(saved[0], mode="replace")
+    assert p.diff(saved)[0].added[0].key == 70
+    assert p.diff(saved)[0].removed[0].key == 36
+
+
+def test_a_replacement_cannot_mix_notes_from_two_reads_after_an_edit(fl):
+    track = fl.pattern(1).track(0)
+    first = track.notes()
+    track.write([Note(65, 4, 1)])
+    current = track.notes()
+    with pytest.raises(errors.ToolError, match="different versions"):
+        track.write([first[0], *current[1:]], mode="replace")
+    assert track.notes() == current
+
+
+def test_pattern_diff_reads_only_changes_from_the_same_pattern_and_session(fl):
+    p = fl.pattern(1)
+    p.track(1).write([Note(40, 0, 0)])
+    p.track(2).write([Note(51, 1, 1)])
+    before = p.notes()
+    assert p.diff(before) == {}
+    with p.edit() as rolls:
+        rolls[0][1].pan = 0.75
+    p.track(1).write([], mode="replace")
+    p.track(14).write([Note(60, 3.125, 0.25)])
+    changes = fl.pattern(1).diff(before)
+    assert list(changes) == [0, 1, 14]
+    (move,) = changes[0].moved
+    assert move.from_ == before[0][1] and move.to.pan == 0.75
+    assert changes[1].removed == before[1]
+    assert changes[14].added == [Note(60, 3.125, 0.25)]
+    assert p.diff(before) == changes
+    for wrong in (fl.pattern(2).notes(), sdk.connect(fl._session).pattern(1).notes(), dict(before)):
+        with pytest.raises(ValueError, match="same pattern and session"):
+            p.diff(wrong)
+
+
 def test_plan_reads_only_selected_rolls_and_one_rack_per_plan(fl, monkeypatch):
     host = fl._session
     reads, racks = [], []
@@ -74,16 +143,29 @@ def test_pattern_notes_are_exact_independent_snapshots(fl):
     assert repr(fl.new_pattern("Empty").notes()) == "No notes in this pattern."
 
 
-def test_run_description_edits_sparse_channels_and_reads_back_in_one_call(fl):
+def test_run_example_only_reads_and_keeps_a_snapshot_for_a_later_edit(fl):
     p = fl.pattern(1)
     p.track(0).write([], mode="replace")
     p.track(1).write([Note(60, 0, 1, 0.5)])
     p.track(14).write([Note(72, 2, 0.5, 1)])
     before = p.notes()
-    out = run_cell(manual.PATTERN_EXAMPLE, new_namespace(fl))
+    namespace = new_namespace(fl)
+    out = run_cell(manual.PATTERN_EXAMPLE, namespace)
+    assert out.outcome == "ok", out.traceback
+    assert out.stdout.strip() == repr(before) and p.notes() == before
+    out = run_cell("""
+with p.edit() as rolls:
+    print(rolls)
+    for notes in rolls.values():
+        for n in notes:
+            n.velocity *= 0.9
+print(p.notes())
+changed = p.diff(before)
+""", namespace)
     assert out.outcome == "ok", out.traceback
     assert p.notes() == {1: [Note(60, 0, 1, 0.45)], 14: [Note(72, 2, 0.5, 0.9)]}
     assert out.stdout.strip() == f"{before!r}\n{p.notes()!r}"
+    assert set(namespace["changed"]) == {1, 14}
 
 
 def test_edit_writes_only_changed_channels_and_accepts_transposed_copies(fl, monkeypatch):
@@ -93,9 +175,9 @@ def test_edit_writes_only_changed_channels_and_accepts_transposed_copies(fl, mon
     writes = []
     write = host.write_notes
 
-    def record(target, notes, mode):
+    def record(target, notes, mode, check):
         writes.append((target.pattern, target.channel, mode))
-        return write(target, notes, mode)
+        return write(target, notes, mode, check)
 
     monkeypatch.setattr(host, "write_notes", record)
     before = p.notes()
@@ -151,9 +233,9 @@ def test_edit_stops_on_a_short_write_without_reapplying_earlier_changes(fl, monk
     write = host.write_notes
     writes = []
 
-    def drop_one(target, notes, mode):
+    def drop_one(target, notes, mode, check):
         writes.append(target.channel)
-        return write(target, notes[:-1] if target.channel == 1 else notes, mode)
+        return write(target, notes[:-1] if target.channel == 1 else notes, mode, check)
 
     monkeypatch.setattr(host, "write_notes", drop_one)
     problem = r"pattern 1, channel 1.*count of 1, got 0.*Skipped the remaining edits \(1\)"

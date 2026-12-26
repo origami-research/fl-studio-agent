@@ -15,6 +15,9 @@ class _BusyBeforeHello:
 
     dropped_frames = 0
 
+    announces_hello = False
+
+
     def is_live(self) -> bool:
         return True
 

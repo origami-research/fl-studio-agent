@@ -6,10 +6,9 @@
 The `fl` object in the `run` tool is the live FL Studio session.
 In `run`, `help(fl.render)` shows the same text as each entry below.
 
-The live FL Studio session. Calls return a result or raise with the reason.
-Notes, clips, automation and project comments reflect the saved song plus SDK edits.
-Manual changes to these appear after FL saves, which requires a licence. Other reads
-are live. A channel is its index, exact name or a unique part of its name.
+Notes, clips, automation and comments reflect the saved song plus SDK edits.
+Manual edits appear after saving (licence required). Other reads are live.
+Select channels by index, exact name or unique substring.
 
 ## Read
 
@@ -48,6 +47,13 @@ fl.playlist.place: track (None when FL did not report it), start and length in b
 and the pattern (or audio channel) each plays. fl.playlist.place(sound, bars) adds an
 audio file as a clip.
 
+### `fl.playlist.window(start: float, length: float, *, arrangement: int | None = None) -> list[PlaylistClip]`
+
+Clips overlapping [start, start + length) in beats from zero, including clips
+spanning the start. Positions and lengths stay unchanged. By default include
+all arrangements. A number selects only confirmed matches, excluding clips whose
+arrangement is unknown. Read fl.playlist again after placing clips.
+
 ### `fl.patterns: list[Pattern]`
 
 FL's patterns now, each a Pattern: number, name and length in beats, and its
@@ -67,6 +73,13 @@ Read all occupied piano rolls in one call, with the same detail as Track.notes()
 Iterate with ``for channel, notes in p.notes().items()``. Channel indices can have gaps.
 Print the dict for counts and MIDI ranges. Index it by channel for the actual notes.
 Editing this snapshot leaves FL untouched. Pattern.edit() writes changes back.
+
+### `pattern.diff(before: PatternNotes) -> dict[int, NoteDelta]`
+
+Compare this pattern with the state at ``before = p.notes()``, even if you
+edited your copy. Returns only changed channels with added, removed
+and moved notes. Nearby changes are paired as possible moves. Like p.notes(),
+this sees saved notes and confirmed SDK edits. It never writes or plays.
 
 ### `pattern.edit() -> Iterator[PatternNotes]`
 
@@ -100,6 +113,12 @@ Write to this channel in this pattern. "merge" adds notes. "replace" replaces on
 When editing a saved song on disk, replacing this roll with notes read from it
 keeps their fine pitch, release and other settings. Edit the notes directly
 or use model_copy(). Live writes and fresh notes carry only Note fields.
+
+Replacing with notes from this roll checks the whole roll against the
+saved or confirmed version you read. For fresh notes or an empty list,
+read with t.notes() and replace on the same t to get that check on your
+next write. Save manual edits in FL to make them visible. After a channel
+or pattern rename, get the track again before writing.
 
 Returns how many notes were written and the track's total afterwards.
 The notes are in FL when this returns: read them back with notes(),
@@ -218,7 +237,7 @@ The song is unchanged.
 
 A channel: by index, exact name, or a unique part of the name, as FL names it now.
 Its sound, presets, parameters, levels and mixer routing are its methods. Raises
-ChannelNotFound listing the channels otherwise.
+ChannelNotFound with a short list of choices otherwise.
 
 ### `fl.channels.add(sound: Sound | str | Path) -> Channel`
 
@@ -366,19 +385,19 @@ A mixer track's own fader is fl.mixer[n].set_levels.
 Play this channel through ``mixer_track``, where 0 is the master. Returns the
 mixer track FL now routes it to.
 
-### `mixer[n].set_levels(*, volume: float | None = None, pan: float | None = None) -> MixerLevels`
+### `fl.mixer[n].set_levels(*, volume: float | None = None, pan: float | None = None) -> MixerLevels`
 
 Set this mixer track's fader: ``volume`` 0..1, where 0.8 is 0 dB, and/or ``pan``
 -1..1. Returns both as FL now has them. A channel's own levels are
 Channel.set_levels.
 
-### `mixer[n].send(dst_track: int, level: float | None = None, on: bool = True) -> MixerSend`
+### `fl.mixer[n].send(dst_track: int, level: float | None = None, on: bool = True) -> MixerSend`
 
 Send this mixer track to mixer track ``dst_track`` (0 is the master), or stop
 sending with ``on=False``. ``level`` is 0..1 (FL's default send is 0.8); None keeps
 the send's level. Returns the send as FL now has it; a send that is off has level None.
 
-### `mixer[n].effect(slot: int) -> Effect`
+### `fl.mixer[n].effect(slot: int) -> Effect`
 
 The effect in ``slot`` (0..9) of this mixer track, the same Effect fl.mixer and
 Channel.load(effect preset).effect give: ``params()`` and ``set_param()`` as for a
@@ -691,16 +710,33 @@ set_levels returns its real values.
 
 The playlist's clips (see fl.playlist), and the way to add audio to it.
 
+### `PlaylistClip`
+
+One playlist clip: on ``track``, from ``start`` for ``length`` beats, playing
+``pattern`` or, for an audio or automation clip, ``channel``, in FL's arrangement
+number ``arrangement``. A clip added this session has track None when FL did not
+report it, and arrangement None: FL adds it to the arrangement it shows and does
+not say which.
+
+Fields: track: int | None, start: float, length: float, pattern: int | None, channel: int | None, arrangement: int | None.
+
 ### `Pattern`
 
 One of FL's patterns: fl.pattern(...), fl.new_pattern(...), or an item of fl.patterns.
-Its number, name and beats are as FL reported them when you got it.
+Its number, name and beats are as FL reported them when you got it. After a rename,
+use the returned pattern or choose it again from fl.patterns.
 
 Fields: number: int, name: str, beats: float.
 
 ### `PatternNotes`
 
 A snapshot of the pattern's nonempty piano rolls, keyed by channel index.
+
+### `NoteDelta`
+
+The structured change one write made - the unit of history.
+
+Fields: added: list[Note], removed: list[Note], moved: list[NoteMove].
 
 ### `Track`
 
@@ -748,8 +784,8 @@ instrument's keys or a channel with nothing to play records.
 ### `Channel`
 
 One channel, live: fl.channel(...), or an item of fl.channels. Its fields are as FL
-reported them when you got it; its methods change FL and return what FL now has. A
-channel is its index, exact name or a unique part of its name wherever fl takes one.
+reported them when you got it. This handle follows renames confirmed by load and
+set_preset. After other renames, choose the channel again from fl.channels.
 
 Fields: index: int, name: str, volume: float, pan: float, muted: bool, mixer_track: int | None, about: str | None.
 
@@ -840,7 +876,8 @@ Fields: source: int, target: int, on: bool, level: float | None.
 
 One mixer effect, live: where it is (``mixer_track``, ``slot``), its ``plugin``, and its
 parameters through ``params()`` and ``set_param()``. fl.mixer[n].effect(slot), fl.mixer's ``effects`` and
-Channel.load(effect preset).effect all give one.
+Channel.load(effect preset).effect all give one. If FL reports a different plugin
+name in that slot, read the effect again before using its parameters.
 
 Fields: mixer_track: int, slot: int, plugin: str.
 
@@ -851,16 +888,6 @@ long, on the playlist ``track`` FL newly reports playing there. ``track`` None: 
 reported none (it reports only some clips of notes), so the clip is not confirmed.
 
 Fields: pattern: int, name: str, bar: int, beats: float, track: int | None.
-
-### `PlaylistClip`
-
-One playlist clip: on ``track``, from ``start`` for ``length`` beats, playing
-``pattern`` or, for an audio or automation clip, ``channel``, in FL's arrangement
-number ``arrangement``. A clip added this session has track None when FL did not
-report it, and arrangement None: FL adds it to the arrangement it shows and does
-not say which.
-
-Fields: track: int | None, start: float, length: float, pattern: int | None, channel: int | None, arrangement: int | None.
 
 ### `Arrangement`
 
@@ -972,6 +999,12 @@ fields are as FL reported them when you got it; its methods change FL and return
 FL now has.
 
 Fields: index: int, name: str, volume: float, pan: float, muted: bool, solo: bool, effects: list[MixerEffect], sends: list[MixerSend].
+
+### `NoteMove`
+
+A note paired across a diff as dragged rather than delete+insert.
+
+Fields: from_: Note, to: Note, confidence: float.
 
 ### `MixerEffect`
 

@@ -15,7 +15,7 @@ Use **Run as administrator** on your own account: the scripts and MIDI settings 
 uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install
 ```
 
-Each step prints `OK`, `WARN` (needs you), or `FAIL` (the command then exits nonzero), and says `installed` or `already current`, so it is safe to rerun:
+Each step reports `OK`, `WARN` or `FAIL`. Any failure or a warning on a required step leaves setup incomplete and the command exits nonzero. Resolve the reported issue and rerun the installer. Warnings for sound packs, sound search and MCP client registration are optional and do not block controller installation.
 
 1. `agent_project`: creates `FLMCP Agent.flp` in FL's Projects folder from the packaged template, only if it is missing.
    It is the only project the agent modifies; your own work is never touched, and a backup is written before every change.
@@ -41,6 +41,15 @@ Each step prints `OK`, `WARN` (needs you), or `FAIL` (the command then exits non
 Then open `FLMCP Agent.flp` in FL Studio (File > Open, FL's Projects folder), and start or restart your MCP client, which launches the server.
 The engine never opens a project itself, and only a project carrying the Bridge takes notes and renders: with FL's default song open, `fl-mcp-doctor` reports that no Bridge is running.
 Check everything with `fl-mcp-doctor` while FL is open: its `status` is `ok` only when every part, the Bridge included, is connected, and `not_ready` otherwise, with a `fix` for each part that is not.
+
+For intermittent MIDI failures, run `fl-mcp-doctor --trace` with FL open. It checks the first
+tempo read before rechecking the connection. A failed first read still exits with code 1 if
+the recheck succeeds. The JSON includes the last 24 connection steps, timing in milliseconds
+and counts of malformed, unmatched and duplicate replies. It omits the tempo, project paths,
+device names and controller IDs. Share only this JSON if you want support to inspect it.
+An `attach` failure means no greeting was obtained. A `settle` failure follows a greeting but
+precedes stable replies. A `request` timeout leaves the outcome unknown. Check the song
+before repeating an edit.
 
 ## Your own sample folders
 
@@ -77,6 +86,8 @@ If you prefer to set up loopMIDI manually before running `fl-mcp-install` yourse
 Production boxes are provisioned unattended by `scripts/windows/provision.ps1` and `session-install.ps1`, which run the same `fl-mcp-install` (with `--no-bridge --no-clients`: the box pins its own Bridge DLL and runs no desktop MCP client) and pin the DLL and loopMIDI by sha256.
 
 ## The Bridge plugin
+
+**After updating**, restart FL Studio and reconnect your assistant so the engine, controller and Bridge all run the matching release. Keep one Bridge in the open project. Run `fl-mcp-doctor` before editing. If you switch songs, reconnect before asking for another edit. If a reply says the outcome is unknown, inspect the last change in FL first. Retrying immediately can add the same notes twice.
 
 The Bridge is a native FL effect that performs live host operations: targeted live note writes and `render` (it records the mix while FL plays).
 The server requires it: with no Bridge running in FL, note writes and `render` are refused with a fix (open the agent project), and `fl-mcp-doctor` reports `not_ready`.

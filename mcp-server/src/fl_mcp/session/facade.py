@@ -42,7 +42,7 @@ from fl_mcp.observer import Observer
 from fl_mcp.ops import notes as ops_notes
 from fl_mcp.platform import Platform, platform_for
 from fl_mcp.plugin_models import load_bundled_param_models
-from fl_mcp.profile import profile_gate
+from fl_mcp.profile import BuildCheck, CapabilityProfile, check_build
 from fl_mcp.schemas import (
     AudioBytes,
     Audition,
@@ -53,6 +53,7 @@ from fl_mcp.schemas import (
     ChannelPreset,
     ChannelRoute,
     ChannelSound,
+    ChannelTarget,
     CheckResult,
     DoctorReport,
     EditedNote,
@@ -65,12 +66,14 @@ from fl_mcp.schemas import (
     Note,
     NoteWriteMode,
     PatternInfo,
+    PatternTarget,
     PianoRoll,
     PlacedClip,
     PlaylistClip,
     PluginParam,
     PluginParamModel,
     RenderReceipt,
+    RollCheck,
     SearchBy,
     SessionState,
     Sound,
@@ -78,7 +81,7 @@ from fl_mcp.schemas import (
     Target,
     WriteResult,
 )
-from fl_mcp.store import Store
+from fl_mcp.store import Store, roll_revision
 
 from . import arrangement, controls, lifecycle, loading, preview, routing, state
 from . import check as check_mod
@@ -88,7 +91,6 @@ from .detect import (
     BRIDGE_PING_TIMEOUT_SECONDS,
     BridgeBreaker,
     Capabilities,
-    CapabilityProfileLike,
     detect,
     freshest_heartbeat,
     heartbeat_live,
@@ -114,7 +116,10 @@ RENDER_IN_FLIGHT_WRITE_WAIT_SECONDS = 15.0
 
 
 def create_session(
-    *, plugin_param_models: tuple[PluginParamModel, ...] | None = None, platform: Platform | None = None
+    *,
+    plugin_param_models: tuple[PluginParamModel, ...] | None = None,
+    platform: Platform | None = None,
+    prewarm: bool = True,
 ) -> FLSession:
     """THE factory, called once at the entry point (server lifespan or
     ``sdk.connect()``). Builds the wire (or None when python-rtmidi is missing
@@ -171,7 +176,8 @@ def create_session(
         platform=platform,
         fl_license=fl_license,
     )
-    session.prewarm()  # a live bridge is used from the first write, not the second (#93)
+    if prewarm:
+        session.prewarm()  # a live bridge is used from the first write, not the second (#93)
     return session
 
 
@@ -196,7 +202,7 @@ class FLSession:
     project: Path | None
     link: ControlLink
     breaker: BridgeBreaker
-    profile: CapabilityProfileLike
+    profile: CapabilityProfile
     plugin_param_models: tuple[PluginParamModel, ...]
 
     def __init__(
@@ -209,7 +215,7 @@ class FLSession:
         platform: Platform,
         fl_license: FLLicense,
         control_factory: Callable[[], ControlCarrier],
-        profile: CapabilityProfileLike | None = None,
+        profile: CapabilityProfile | None = None,
         plugin_param_models: tuple[PluginParamModel, ...] = (),
         session_spool_root: Path | None = None,
         clock: Callable[[], float] = time.time,
@@ -228,17 +234,17 @@ class FLSession:
         self.transport = transport
         self.store = store
         self.project = project
-        self.profile = profile if profile is not None else load_profile()
+        self.profile = profile if profile is not None else load_profile(live=True)
         self.breaker = BridgeBreaker(ping=self._bridge_ping, clock=clock)
         self.file_lane = FileLane(self)
         self.bridge_lane = BridgeLane(self)
         self.observer = Observer(project=project)
         self.session_spool_root = session_spool_root
-        self.fl_license = fl_license
+        self._configured_license = fl_license
         self.platform = platform
-        self._profile_supported, self._profile_gate_detail = profile_gate()
-        if not self._profile_supported:
-            log.warning("%s", self._profile_gate_detail)
+        self._initial_build = check_build(self.profile)
+        if not self._initial_build.supported:
+            log.warning("%s", self._initial_build.detail)
         self._write_lock = threading.Lock()
         # A session has one Bridge transport.  Its staged send/await API must
         # stay one transaction at this boundary: the optional audio worker is
@@ -277,18 +283,17 @@ class FLSession:
         return detect(self.link, self.transport, self.project, self.profile, clock=self._clock)
 
     def prewarm(self) -> None:
-        """Close the breaker up front when the bridge is already live, so the
-        FIRST note write uses the bridge instead of safely-but-needlessly the
-        file lane (#93). Non-blocking by construction: detect() only touches
-        the wire when a fresh heartbeat says the bridge is up, so an offline
-        session never waits."""
-        caps = self.caps
-        if caps.bridge_live:
-            self.breaker.admit(caps.bridge_heartbeat_at)
+        """Prime only the Bridge breaker. Channel selection is per operation,
+        so sampling MIDI here just races port attachment and discards the answer."""
+        if not self._initial_build.supported:
+            return
+        heartbeat = freshest_heartbeat(clock=self._clock)
+        if heartbeat_live(heartbeat):
+            self.breaker.admit(heartbeat.at)
 
     def start_audio_stream_lifecycle(self) -> None:
         """Publish session audio once a live Bridge is ready, when enabled."""
-        if os.environ.get(ENV_AUDIO_STREAM) != "1" or self.session_spool_root is None:
+        if not self._initial_build.supported or os.environ.get(ENV_AUDIO_STREAM) != "1" or self.session_spool_root is None:
             return
         if self._audio_stream_thread is not None:
             return
@@ -325,6 +330,10 @@ class FLSession:
     def _start_audio_stream(self, pid: int) -> None:
         root = self.session_spool_root
         if root is None:
+            return
+        if not self._current_build().supported:
+            # A rejected session needs a restart. Do not hash the DLL on every poll.
+            self._audio_stream_stop.set()
             return
         endpoint = AudioEndpoint(root)
         try:
@@ -368,23 +377,23 @@ class FLSession:
 
     # -- notes ----------------------------------------------------------------
 
-    def write_notes(self, target: Target, notes: list[EditedNote | Note], mode: NoteWriteMode) -> WriteResult:
+    def write_notes(
+        self, target: Target, notes: list[EditedNote | Note], mode: NoteWriteMode,
+        check: RollCheck = RollCheck(),
+    ) -> WriteResult:
         with self._write_guard("write_notes"):
             self._require_note_path()
             # The concurrency rule (docs/27 §5): never clobber a mid-edit user
             # note. Merge writes are purely additive, so they skip the guard.
             if mode != "merge":
                 self.observer.guard_write(target)
-            track = self.track_name(target.channel)
-            after = ops_notes.write_notes(self, target, notes, mode)
+            if check.pattern and arrangement.check_pattern(self, check.pattern) != target.pattern:
+                raise errors.invalid_argument("Track.write", "select the intended pattern again")
+            if check.channel and controls.channel_index(self, check.channel) != target.channel:
+                raise errors.invalid_argument("Track.write", "select the intended channel again")
+            track = check.channel.name if check.channel else self.track_name(target.channel)
+            after = ops_notes.write_notes(self, target, notes, mode, check.revision)
             return self._write_result(track, target, mode, len(notes), after)
-
-    def clear_notes(self, target: Target) -> WriteResult:
-        with self._write_guard("clear_notes"):
-            self._require_note_path()
-            self.observer.guard_write(target)
-            track = self.track_name(target.channel)
-            return self._write_result(track, target, "replace", 0, ops_notes.clear_notes(self, target))
 
     def read_notes(self, target: Target) -> list[Note]:
         return note_ops.read_notes(self, target)
@@ -463,6 +472,7 @@ class FLSession:
                 "Live audio streaming is only available during a match.",
                 "Use fl.render() to record the mix instead.",
             )
+        self._require_supported_build("audio_stream")
         endpoint = AudioEndpoint(self.session_spool_root)
         endpoint.start(publish=False)
         with self._transport_use():
@@ -493,7 +503,7 @@ class FLSession:
 
     def set_channel_levels(
         self,
-        channel: int,
+        channel: ChannelTarget,
         *,
         volume: float | None = None,
         pan: float | None = None,
@@ -501,19 +511,19 @@ class FLSession:
     ) -> ChannelLevels:
         with self._write_guard("set_channel_levels"):
             return controls.set_channel_levels(
-                self, channel, volume=volume, pan=pan, pitch_semitones=pitch_semitones
+                self, controls.channel_index(self, channel), volume=volume, pan=pan, pitch_semitones=pitch_semitones
             )
 
     def plugin_params(
         self,
-        channel: int,
+        channel: ChannelTarget,
         *,
         query: str | None = None,
         limit: int = controls.PLUGIN_PARAMS_DEFAULT_LIMIT,
     ) -> list[PluginParam]:
-        return controls.plugin_params(self, channel, query=query, limit=limit)
+        return controls.plugin_params(self, controls.channel_index(self, channel), query=query, limit=limit)
 
-    def set_plugin_param(self, channel: int, param: int | str, value: float | str) -> PluginParam:
+    def set_plugin_param(self, channel: ChannelTarget, param: int | str, value: float | str) -> PluginParam:
         with self._write_guard("set_plugin_param"):
             return controls.set_plugin_param(self, channel, param, value)
 
@@ -522,21 +532,21 @@ class FLSession:
         return routing.effect(self, "MixerTrack.effect", mixer_track, slot)
 
     def effect_params(
-        self, mixer_track: int, slot: int, *, query: str | None = None, limit: int = controls.PLUGIN_PARAMS_DEFAULT_LIMIT
+        self, effect: MixerEffect, *, query: str | None = None, limit: int = controls.PLUGIN_PARAMS_DEFAULT_LIMIT
     ) -> list[PluginParam]:
-        routing.require_effect(self, "MixerTrack.effect", mixer_track, slot)
-        return controls.plugin_params(self, mixer_track, slot=slot, query=query, limit=limit)
+        routing.require_effect(self, effect)
+        return controls.plugin_params(self, effect.mixer_track, slot=effect.slot, query=query, limit=limit)
 
-    def set_effect_param(self, mixer_track: int, slot: int, param: int | str, value: float | str) -> PluginParam:
+    def set_effect_param(self, effect: MixerEffect, param: int | str, value: float | str) -> PluginParam:
         with self._write_guard("set_effect_param"):
-            routing.require_effect(self, "MixerTrack.effect", mixer_track, slot)
-            return controls.set_plugin_param(self, mixer_track, param, value, slot=slot)
+            routing.require_effect(self, effect)
+            return controls.set_plugin_param(self, effect, param, value)
 
     # -- routing, presets and stock sounds --------------------------------------
 
-    def route_channel(self, channel: int, mixer_track: int) -> ChannelRoute:
+    def route_channel(self, channel: ChannelTarget, mixer_track: int) -> ChannelRoute:
         with self._write_guard("route_channel"):
-            return routing.route_channel(self, channel, mixer_track)
+            return routing.route_channel(self, controls.channel_index(self, channel), mixer_track)
 
     def set_send(self, source: int, target: int, *, on: bool = True, level: float | None = None) -> MixerSend:
         with self._write_guard("set_send"):
@@ -546,24 +556,40 @@ class FLSession:
         with self._write_guard("set_mixer_levels"):
             return routing.set_mixer_levels(self, track, volume=volume, pan=pan)
 
-    def new_pattern(self, name: str, copy_of: int | str | None = None) -> PatternInfo:
+    def new_pattern(self, name: str, copy_of: PatternTarget | None = None) -> PatternInfo:
         with self._write_guard("new_pattern"):
-            source = None if copy_of is None else arrangement.resolve_pattern(self, "fl.new_pattern", copy_of)
+            source = None if copy_of is None else self.pattern(copy_of)
             return arrangement.new_pattern(self, name, source)
 
-    def pattern(self, pattern: int | str) -> PatternInfo:
+    def pattern(self, pattern: PatternTarget) -> PatternInfo:
         """One pattern by number, exact name or a unique part of its name, read live."""
         return arrangement.pattern_info(self, arrangement.resolve_pattern(self, "fl.pattern", pattern))
 
-    def clear_pattern(self, pattern: int | str) -> list[WriteResult]:
+    def clear_pattern(self, pattern: PatternTarget) -> list[WriteResult]:
         """Clear the notes of every track that has notes in ``pattern``, one track at a time.
         Never FL's patterns.clearPattern: it opens a modal confirm and FL stops answering
         until someone closes it (live, FL 2026, 2026-12-03)."""
         number = arrangement.resolve_pattern(self, "Pattern.clear", pattern)
-        holding = sorted(channel for (at, channel), notes in self.all_notes().items() if at == number and notes)
-        return [self.clear_notes(Target(pattern=number, channel=channel)) for channel in holding]
+        rolls = self.scene_rolls([number])
+        cleared = []
+        for _, channel, notes in rolls:
+            target = Target(pattern=number, channel=channel)
+            try:
+                check = RollCheck(pattern if isinstance(pattern, PatternInfo) else None, revision=roll_revision(notes))
+                cleared.append(self.write_notes(target, [], "replace", check))
+            except errors.ToolError as exc:
+                if not cleared:
+                    raise
+                raise errors.ToolError(
+                    exc.category,
+                    f"Cleared {len(cleared)} of {len(rolls)} rolls in pattern {number} before stopping "
+                    f"at channel {channel}. {exc.message}",
+                    f"Read fl.pattern({number}).notes() before deciding which rolls still need clearing.",
+                    candidates=exc.candidates,
+                ) from exc
+        return cleared
 
-    def rename_pattern(self, pattern: int | str, name: str) -> PatternInfo:
+    def rename_pattern(self, pattern: PatternTarget, name: str) -> PatternInfo:
         with self._write_guard("rename_pattern"):
             return arrangement.rename_pattern(
                 self, arrangement.resolve_pattern(self, "Pattern.rename", pattern), name
@@ -573,27 +599,22 @@ class FLSession:
         """Check that FL can record a clip without waiting for a modal question."""
         arrangement.require_record_question_off()
 
-    def place(self, pattern: int | str, bars: list[int]) -> list[PlacedClip]:
+    def place(self, pattern: PatternTarget, bars: list[int]) -> list[PlacedClip]:
         with self._write_guard("place"):
-            number = arrangement.resolve_pattern(self, "Pattern.place", pattern)
-            return arrangement.place(self, number, bars)
+            return arrangement.place(self, pattern, bars)
 
     def automate(
         self,
         points: list[AutomationPoint],
         bar: int,
-        pattern: int | str,
+        pattern: PatternTarget,
         param: int | str,
-        channel: int | None = None,
+        channel: ChannelTarget | None = None,
         mixer_track: int | None = None,
         slot: int | None = None,
     ) -> AutomationTake:
         with self._write_guard("automate"):
-            target, label = arrangement.automation_target(
-                self, channel=channel, mixer_track=mixer_track, slot=slot, param=param
-            )
-            number = arrangement.resolve_pattern(self, "Pattern.automate", pattern)
-            return arrangement.automate(self, target, label, points, bar, number)
+            return arrangement.automate(self, points, bar, pattern, param, channel, mixer_track, slot)
 
     def first_clip_beat(self, pattern: int) -> float | None:
         """Where the pattern's first clip that this session knows of starts, in beats: in the
@@ -615,18 +636,18 @@ class FLSession:
             if pattern == source and notes:
                 self.store.record_write(Target(pattern=dest, channel=channel), [], notes, "replace", "live", 0)
 
-    def presets(self, channel: int) -> list[str]:
-        return preset_ops.presets(self, channel)
+    def presets(self, channel: ChannelTarget) -> list[str]:
+        return preset_ops.presets(self, controls.channel_index(self, channel))
 
-    def set_preset(self, channel: int, preset: int | str) -> ChannelPreset:
+    def set_preset(self, channel: ChannelTarget, preset: int | str) -> ChannelPreset:
         with self._write_guard("set_preset"):
             return preset_ops.set_preset(self, channel, preset)
 
-    def load_sound(self, channel: int, sound: str, kind: LoadKind) -> ChannelSound:
+    def load_sound(self, channel: ChannelTarget, sound: str, kind: LoadKind) -> ChannelSound:
         with self._write_guard("load_sound"):
             return loading.load_sound(self, channel, sound, kind)
 
-    def load_audio(self, channel: int, name: str, audio: AudioBytes) -> ChannelSound:
+    def load_audio(self, channel: ChannelTarget, name: str, audio: AudioBytes) -> ChannelSound:
         """Load an audio file's bytes (``name`` is its file name) into a sampler channel."""
         with self._write_guard("load_sound"):
             return loading.load_audio(self, channel, name, audio)
@@ -778,7 +799,13 @@ class FLSession:
             )
             for c in rows
         ]
-        known = {(c.pattern, c.start) for c in opened}
+
+        def key(clip: PlaylistClip) -> tuple[int | None, int | None, float]:
+            return clip.pattern, clip.channel, clip.start
+
+        saved: dict[tuple[int | None, int | None, float], list[PlaylistClip]] = {}
+        for clip in opened:
+            saved.setdefault(key(clip), []).append(clip)
         added = [
             PlaylistClip(
                 track=c.track, start=(c.bar - 1) * controls.BEATS_PER_BAR, length=c.beats, pattern=c.pattern,
@@ -786,8 +813,19 @@ class FLSession:
             )
             for c in self._placed
         ]
-        # A save of FL's song holds the added clips too; list each clip once.
-        return opened + [c for c in added if (c.pattern, c.start) not in known] + self._audio_clips
+        added.extend(self._audio_clips)
+        # Each saved row accounts for one placement. Match known locations
+        # before the ones FL did not report. Keep saved rows intact.
+        matched = set()
+        for i in sorted(range(len(added)), key=lambda i: (added[i].track is None, added[i].arrangement is None)):
+            clip = added[i]
+            candidates = saved.get(key(clip), [])
+            for row in candidates:
+                if clip.track in (None, row.track) and clip.arrangement in (None, row.arrangement):
+                    candidates.remove(row)
+                    matched.add(i)
+                    break
+        return opened + [clip for i, clip in enumerate(added) if i not in matched]
 
     def patterns(self) -> list[PatternInfo]:
         """FL's patterns now, read live."""
@@ -860,9 +898,14 @@ class FLSession:
         return state.project_guide(self, names)
 
     def doctor(self) -> DoctorReport:
-        return state.doctor(self)
+        return state.doctor(self, clock=self._clock)
 
     # -- internals shared by the sibling modules ------------------------------
+
+    @property
+    def fl_license(self) -> FLLicense:
+        """The save policy. An observed Trial overrides even an explicit licensed setting."""
+        return FLLicense.TRIAL if self.link.trial_observed else self._configured_license
 
     def _ensure_hello(self) -> HelloEvent | None:
         return self.link.hello()
@@ -872,8 +915,9 @@ class FLSession:
         lifecycle.reload_fl(self.project, self.link)
 
     def _require_file_lane(self) -> None:
-        """Refuse before mutating a project FL cannot be made to reopen: a trial
-        FL cannot reopen saved projects, and a session FL has no in-place reload."""
+        """A lost controller cannot authorize a file rewrite or relaunch."""
+        if self.fl_license is not FLLicense.TRIAL and self.session_spool_root is None:
+            self._require_write_host("project file")
         if self.fl_license is FLLicense.TRIAL:
             raise errors.fl_trial_unsupported("this edit (it rewrites the saved song)")
         if self.session_spool_root is not None:
@@ -886,13 +930,7 @@ class FLSession:
         overwrite that mutation.
         """
         self._require_file_lane()
-        if self.control is None or self._ensure_hello() is None:
-            return
-        try:
-            controls.save_project(self)
-        except errors.ToolError as exc:
-            if exc.category != "control_plane_unavailable":
-                raise
+        controls.save_project(self)
 
     def _bridge_ping(self) -> bool:
         """The breaker's gate: one stateless spool round trip proving the
@@ -917,14 +955,47 @@ class FLSession:
         with self._transport_lock:
             yield
 
-    @contextmanager
-    def _write_guard(self, action: str, *, record: bool = True) -> Iterator[None]:
-        if self.session_spool_root is not None and not self._profile_supported:
+    def _current_build(self) -> BuildCheck:
+        # A session created without a suitable profile needs a restart.
+        # Recheck an approved install because FL can update under a long-lived client.
+        if not self._initial_build.supported:
+            return self._initial_build
+        return check_build(self.profile)
+
+    def _require_supported_build(self, action: str) -> None:
+        check = self._current_build()
+        if not check.supported:
             raise errors.ToolError(
                 "unsupported_fl_build",
-                f"Live operation '{action}' refused: {self._profile_gate_detail}",
+                f"Live operation '{action}' refused: {check.detail}",
                 "Update FL Studio Agent and restart your client. If still unsupported, report the exact FL build.",
             )
+
+    def _require_write_host(self, action: str) -> None:
+        self._require_supported_build(action)
+        # Observe the Bridge BEFORE the controller. A load between these two reads
+        # invalidates the controller ID or the Bridge epoch at native dispatch.
+        heartbeat = freshest_heartbeat(clock=self._clock)
+        bridge = heartbeat_live(heartbeat)
+        if bridge:
+            assert heartbeat.project_epoch is not None
+            self.transport.bind_project(heartbeat.project_epoch)
+        elif self.transport.project_epoch is not None:
+            raise errors.ToolError(
+                "note_plane_unavailable",
+                "I lost the connection to the open song.",
+                "Check which song is open and reconnect before editing.",
+            )
+        hello = self.link.confirm_host(self.profile.meta.fl_version, self.profile.meta.fl_build)
+        if bridge and hello.fl_pid != heartbeat.pid:
+            raise errors.ToolError(
+                "note_plane_unavailable",
+                "The note and control connections point to different FL Studio windows.",
+                "Close extra FL Studio instances, then reconnect to the intended song.",
+            )
+
+    @contextmanager
+    def _write_guard(self, action: str, *, record: bool = True) -> Iterator[None]:
         if not self._write_lock.acquire(blocking=False):
             with self._write_state_lock:
                 remaining_action = self._write_action or "another FL MCP write"
@@ -941,6 +1012,8 @@ class FLSession:
         with self._write_state_lock:
             self._write_action = action
         try:
+            # Check after any lock wait, before even the first undo probe.
+            self._require_write_host(action)
             if record:
                 with self._history.record(action):
                     yield

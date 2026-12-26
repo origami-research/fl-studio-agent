@@ -3,7 +3,9 @@ self-heal, settle, reload reconnect, and create_session."""
 
 from __future__ import annotations
 
+import ast
 import shutil
+from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -23,18 +25,15 @@ from session_fakes import (
 
 from fl_mcp import errors, flp
 from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION
-from fl_mcp.schemas import ControlResponse
+from fl_mcp.schemas import ControlResponse, SpoolResponse
 from fl_mcp.session import FLSession, create_session
 from fl_mcp.session import detect as detect_mod
+from fl_mcp.session import facade as facade_mod
 from fl_mcp.session import lifecycle as lifecycle_mod
 from fl_mcp.session import link as link_mod
 from fl_mcp.session.link import ControlLink
 
-
-@pytest.fixture(autouse=True)
-def no_process_listing(monkeypatch):
-    """The link lists FL processes; tests never touch the host's (stubbed where they matter)."""
-    monkeypatch.setattr(link_mod, "fl_pids", lambda: [])
+pytestmark = pytest.mark.usefixtures("reviewed_install")
 
 
 @pytest.fixture(autouse=True)
@@ -81,6 +80,48 @@ class _TwoControlPlatform(FakePlatform):
 
     def control_factory(self):
         return lambda: self._queue.pop(0)
+
+
+@pytest.mark.parametrize("initial", [None, HELLO], ids=["silent", "lost-after-ping"])
+def test_doctor_probes_once_without_spending_the_cold_boot_budget(monkeypatch, initial):
+    # A running Bridge with silent MIDI used to recycle once in prewarm and
+    # again in doctor, outlasting Desktop's 190 second process timeout.
+    monkeypatch.setattr(FLSession, "prewarm", lambda self: pytest.fail("second probe"))
+    first, second = FakeControl(hello=initial), FakeControl()
+
+    def lose_wire(_args):
+        first.hello = None
+        raise errors.control_plane_unavailable("ctl.hello", link_mod.LIVE_ANSWER_SECONDS)
+
+    first.handlers["ctl.hello"] = lose_wire
+    session = create_session(platform=_TwoControlPlatform(first, second), prewarm=False)
+    clock = FakeClock(now=0.0)
+    session.link._clock, session.link._sleep = clock, clock.sleep
+    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    # With several hosts a successful ping cannot rule out a later hot-plug.
+    monkeypatch.setattr(link_mod, "fl_pids", lambda: [413, 414])
+    report = session.doctor()
+    if initial is not None:
+        assert first.frames == ["ping", "ctl.hello"]
+    assert first.closed and session.control is second
+    assert 0 < clock() <= 6.0
+    assert report.status == "not_ready" and not report.control_plane.connected
+    assert not report.project_session
+    session.close()
+
+
+def test_write_host_confirmation_still_allows_a_cold_boot(monkeypatch):
+    first, second = FakeControl(), FakeControl()
+    session = create_session(platform=_TwoControlPlatform(first, second), prewarm=False)
+    clock = FakeClock(now=0.0)
+    session.link._clock, session.link._sleep = clock, clock.sleep
+    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    with pytest.raises(errors.ToolError) as exc:
+        session._require_write_host("set_tempo")
+    assert exc.value.category == "control_plane_unavailable"
+    assert clock() == link_mod.RECYCLE_HELLO_WAIT_SECONDS
+    assert first.frames == ["ctl.hello"] and not second.frames
+    session.close()
 
 
 def test_create_session_recycles_through_the_platform_wire(monkeypatch):
@@ -355,20 +396,55 @@ def test_reload_reconnects_the_wire_fresh(monkeypatch, tmp_path):
 # --- settle after reload (issue #47 / experiment E7) --------------------------
 
 
+def test_session_wire_has_one_owner():
+    for path in Path(link_mod.__file__).parent.rglob("*.py"):
+        if path == Path(link_mod.__file__):
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Attribute) and node.attr == "send_request":
+                pytest.fail(f"{path.name}:{node.lineno} bypasses ControlLink")
+
+
+def test_channel_probe_cannot_follow_a_controller_switch():
+    class Switched(FakeControl):
+        def send_request(self, op, args=None, kwargs=None, timeout=2.0):
+            if op != "ping":
+                self.hello = HELLO.model_copy(update={"controller_id": "2" * 32})
+            return super().send_request(op, args, kwargs, timeout)
+
+    control = Switched(hello=HELLO, handlers={"channels.selectedChannel": lambda _: 0})
+    assert detect_mod._selected_channel(ControlLink(control, lambda: control)) is None
+    assert control.frames == ["ping", "ctl.bound"]
+
+
+@pytest.mark.parametrize("invalid", [True, False, 1.5, "2", -1, None])
+def test_channel_probe_rejects_invalid_channel(invalid):
+    control = FakeControl(hello=HELLO, handlers={"channels.selectedChannel": lambda _: invalid})
+    assert detect_mod._selected_channel(ControlLink(control, lambda: control)) is None
+
+
+def test_channel_probe_does_not_retry_even_on_explicit_refusal():
+    control = FakeControl(hello=HELLO, handlers={"channels.selectedChannel": lambda _: UNSAFE})
+    assert detect_mod._selected_channel(ControlLink(control, lambda: control)) is None
+    assert control.frames == ["ping", "ctl.bound"]
+
+
 def test_settle_returns_once_snapshot_answers(monkeypatch):
-    answers = iter([False, False, True])
-    control = FakeControl(
-        handlers={"state.snapshot": lambda args: ControlResponse(id=1, ok=next(answers), err=None)},
-    )
+    busy = ControlResponse(id=1, ok=False, err="loading")
+    answers = iter([busy, busy, ControlResponse(id=1, ok=True)])
+    control = FakeControl(hello=HELLO, handlers={"state.snapshot": lambda args: next(answers)})
     session, _ = make_session(control=control)
     monkeypatch.setattr(link_mod, "SETTLE_POLL_SECONDS", 0.0)
     session.link.settle()
     snapshot_calls = [c for c in control.calls if c[0] == "state.snapshot"]
     assert len(snapshot_calls) == 3
+    # A refused snapshot invalidates cached liveness before the next poll.
+    assert control.frames == ["ping", "ctl.bound"] * 3
 
 
 def test_settle_times_out_quietly_when_fl_never_answers(monkeypatch, caplog):
-    control = FakeControl(handlers={})  # snapshot always errors
+    monkeypatch.setattr(link_mod, "fl_process_running", lambda: False)
+    control = FakeControl(handlers={})  # no controller even answers hello
     session, _ = make_session(control=control)
     monkeypatch.setattr(link_mod, "SETTLE_POLL_SECONDS", 0.0)
     monkeypatch.setattr(link_mod, "FL_BOOT_TIMEOUT_SECONDS", 0.05)
@@ -526,3 +602,240 @@ def test_a_busy_wire_that_waits_out_each_timeout_is_bounded_by_the_window():
     assert excinfo.value.category == "control_plane_busy"
     assert len(control.calls) == 3
     assert clock.now - started <= link_mod.TRANSIENT_RETRY_WINDOW_SECONDS + 2.0
+
+
+class VirtualPorts(FakeControl):
+    """FL can announce, answer once and go silent as the MIDI ports rebind."""
+
+    announces_hello = True
+
+    def __init__(self, clock, *answers):
+        super().__init__(hello=HELLO)
+        self.clock = clock
+        self.answers = iter(answers)
+
+    def send_request(self, op, args=None, kwargs=None, timeout=2.0):
+        if op == "ctl.hello":
+            answer = next(self.answers, None)
+            self.frames.append(op)
+            if answer is None:
+                self.clock.sleep(timeout)
+                raise errors.control_plane_unavailable(op, timeout)
+            return ControlResponse(id=1, ok=True, ret=answer.model_dump(mode="json"))
+        return super().send_request(op, args, kwargs, timeout)
+
+
+@pytest.mark.parametrize("prewarm", [False, True])
+@pytest.mark.parametrize("fault", ["rebind", "changed_host", "silent", "lost_tempo"])
+def test_first_tempo_through_session_factory(tmp_path, monkeypatch, prewarm, fault):
+    live_untargeted_bridge(monkeypatch, tmp_path)
+    spool = FakeSpool({"ping": SpoolResponse(id=0, ok=True, op="ping")})
+    monkeypatch.setattr(facade_mod, "Transport", lambda _: spool)
+    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    monkeypatch.setattr(link_mod, "fl_pids", lambda: [413])
+    clock = FakeClock()
+    last = HELLO.model_copy(update={"controller_id": "2" * 32}) if fault == "changed_host" else HELLO
+    wire = VirtualPorts(clock, HELLO, None, HELLO, None if fault == "silent" else last)
+
+    def tempo(_):
+        if fault == "lost_tempo":
+            raise errors.control_plane_unavailable("mixer.getCurrentTempo", 1)
+        return 120000
+
+    wire.handlers["mixer.getCurrentTempo"] = tempo
+    session = create_session(platform=FakePlatform(wire), prewarm=prewarm)
+    session.link._clock, session.link._sleep = clock, clock.sleep
+    try:
+        assert [op for op, _ in spool.sent] == (["ping"] if prewarm else [])
+        assert wire.frames == []
+        if fault == "rebind":
+            assert session.tempo() == 120
+        else:
+            with pytest.raises(errors.ToolError):
+                session.tempo()
+        # No early channel query, no delivery on ambiguous identity, no
+        # replay after a lost reply, no help from a preceding doctor call.
+        expected = ["mixer.getCurrentTempo"] if fault in ("rebind", "lost_tempo") else []
+        assert [op for op, _ in wire.calls] == expected
+        assert wire.frames.count("ctl.bound") == len(expected)
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("op", ["ctl.save", "state.snapshot"])
+def test_cold_dispatch_under_combined_faults(monkeypatch, op):
+    """Each of two announcements precedes four replies with eight possible outcomes each.
+    Only the prefix through the first matching pair can affect this operation."""
+    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    monkeypatch.setattr(link_mod, "fl_pids", lambda: [413])
+    events = {
+        "match": HELLO,
+        "trial": HELLO.model_copy(update={"fl_ver": "Trial"}),
+        "loss": None,
+        "process": HELLO.model_copy(update={"fl_pid": 414}),
+        "controller": HELLO.model_copy(update={"controller_id": "2" * 32}),
+        "build": HELLO.model_copy(update={"fl_version": (26, 2, 2, 5735)}),
+        "protocol": HELLO.model_copy(update={"script_ver": "0.2.11"}),
+        "missing": HELLO.model_copy(update={"controller_id": None}),
+    }
+    valid = {"match", "trial"}
+    for replies in product(events, repeat=4):
+        end = next((i for i in range(2, 5) if set(replies[i - 2:i]) <= valid), None)
+        for initial in valid:
+            seen = {initial, *replies[:end]}
+            allowed = end is not None and seen <= valid | {"loss"} and (op != "ctl.save" or "trial" not in seen)
+
+            clock = FakeClock(0)
+            wire = VirtualPorts(clock, *(events[r] for r in replies))
+            wire.hello = events[initial]
+            wire.handlers["state.snapshot"] = lambda _: {}
+            link = ControlLink(wire, lambda: pytest.fail("unexpected recycle"), clock=clock, sleep=clock.sleep)
+            try:
+                if op == "ctl.save":
+                    link.confirm_host("26.1.5", 5384)
+                    ok = link.request(op, timeout=1).ok
+                else:
+                    ok = link.probe(op) is not None
+            except errors.ToolError:
+                ok = False
+            assert ok == allowed, (initial, replies)
+            assert [name for name, _ in wire.calls] == ([op] if allowed else []), (initial, replies)
+            assert wire.frames.count("ctl.bound") == int(allowed)
+            assert clock() <= link_mod.LIVE_ANSWER_SECONDS
+
+
+@pytest.mark.parametrize("entry", ["read", "write", "recycle", "reconnect"])
+def test_virtual_ports_settle_before_first_operation(monkeypatch, entry):
+    clock = FakeClock()
+    wire = VirtualPorts(clock, HELLO, None, None, None, HELLO, HELLO, HELLO)
+    first = FakeControl() if entry in ("recycle", "reconnect") else wire
+    link = ControlLink(first, lambda: wire, clock=clock, sleep=clock.sleep)
+    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    if entry == "reconnect":
+        link.reconnect()
+    if entry == "write":
+        assert link.confirm_host("26.1.5", 5384) == HELLO
+    else:
+        assert link.hello() == HELLO
+    assert wire.frames == ["ctl.hello"] * 6
+    assert clock() - 5 < link_mod.LIVE_ANSWER_SECONDS
+    assert link.confirm_host("26.1.5", 5384) == HELLO
+    assert wire.frames == ["ctl.hello"] * 7  # only one fresh identity check once settled
+
+
+@pytest.mark.parametrize("delta", [
+    {"controller_id": "2" * 32}, {"fl_version": (26, 2, 2, 5735)}, {"fl_pid": 414},
+    {"script_ver": "0.2.11"}, {"controller_id": None},
+])
+def test_cold_virtual_port_cannot_switch_identity(delta):
+    clock = FakeClock()
+    wire = VirtualPorts(clock, HELLO, HELLO.model_copy(update=delta))
+    link = ControlLink(wire, lambda: pytest.fail("changed identity recycled"), clock=clock, sleep=clock.sleep)
+    with pytest.raises(errors.ToolError) as refused:
+        link.confirm_host("26.1.5", 5384)
+    assert refused.value.category == ("fl_api_error" if "script_ver" in delta else "unsupported_fl_build")
+    assert wire.frames == ["ctl.hello", "ctl.hello"]
+    assert link.project_session(413, "epoch") is None
+
+
+def test_cold_virtual_port_never_trusts_a_lone_reply_or_extends_deadline(monkeypatch):
+    clock = FakeClock(0)
+    wire = VirtualPorts(clock, HELLO)
+    link = ControlLink(wire, lambda: wire, clock=clock, sleep=clock.sleep)
+    monkeypatch.setattr(link_mod, "fl_process_running", lambda: False)
+    assert link.hello(recycle_limit=1) is None
+    assert 0 < clock() <= 1
+    assert set(wire.frames) == {"ctl.hello"}
+
+
+@pytest.mark.parametrize("when", ["announcement", "first", "second"])
+def test_transient_trial_hello_vetoes_a_cold_save(when):
+    clock = FakeClock()
+    trial = HELLO.model_copy(update={"fl_ver": "Trial"})
+    wire = VirtualPorts(clock, trial if when == "first" else HELLO, trial if when == "second" else HELLO)
+    if when == "announcement":
+        wire.hello = trial
+    link = ControlLink(wire, lambda: wire, clock=clock, sleep=clock.sleep)
+    link.confirm_host("26.1.5", 5384)
+    with pytest.raises(errors.ToolError) as refused:
+        link.request("ctl.save", timeout=1)
+    assert refused.value.category == "fl_trial_unsupported"
+    assert wire.frames == ["ctl.hello", "ctl.hello"]
+
+
+def test_direct_cold_read_checks_ports_and_does_not_replay_a_missing_reply():
+    clock = FakeClock()
+    wire = VirtualPorts(clock, HELLO, None, HELLO, HELLO)
+
+    def dropped(_):
+        raise errors.control_plane_unavailable("state.mixer", 1)
+
+    wire.handlers["state.mixer"] = dropped
+    link = ControlLink(wire, lambda: wire, clock=clock, sleep=clock.sleep)
+    with pytest.raises(errors.ToolError, match="did not answer"):
+        link.call("state.mixer", timeout=1)
+    assert wire.frames == ["ctl.hello"] * 4 + ["ctl.bound"]
+
+
+def test_initial_virtual_port_waits_for_fl_before_forcing_a_rebind(monkeypatch):
+    clock = FakeClock(0)
+
+    class Binding(VirtualPorts):
+        def await_hello(self, timeout=5.0):
+            # Measured prewarm sequence: FL announces after the 200 ms probe.
+            clock.sleep(min(0.35, timeout))
+            if clock() < 0.35:
+                raise errors.control_plane_unavailable("hello", timeout)
+            return HELLO
+
+    wire = Binding(clock, HELLO, HELLO)
+    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    link = ControlLink(wire, lambda: pytest.fail("destroyed binding ports"), clock=clock, sleep=clock.sleep)
+    assert link.hello() == HELLO
+    assert not wire.closed
+    assert link.hello() == HELLO
+    assert wire.frames == ["ctl.hello", "ctl.hello"]
+
+
+def test_cold_ports_do_not_spend_remaining_budget_on_a_packet_sent_during_rebind():
+    clock = FakeClock(0)
+    wire = VirtualPorts(clock, HELLO, *([None] * 6), HELLO, HELLO)
+    link = ControlLink(wire, lambda: wire, clock=clock, sleep=clock.sleep)
+    assert link.hello() == HELLO
+    assert clock() < 2
+
+
+def test_trace_retains_bounded_steps_and_cannot_modify_the_session(monkeypatch):
+    clock = FakeClock()
+    wire = VirtualPorts(clock, None, HELLO, HELLO)
+    wire.handlers["private"] = lambda _: "secret"
+    link = ControlLink(wire, lambda: wire, clock=clock, sleep=clock.sleep)
+    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    assert link.hello() == HELLO
+    assert [(s["phase"], s["result"]) for s in link.diagnostics()] == [
+        ("attach", "reply"), ("settle", "unavailable"), ("settle", "reply"), ("settle", "reply")
+    ]
+    for _ in range(40):
+        assert link.call("private", ["private"]) == "secret"
+    steps = link.diagnostics()
+    assert len(steps) == 24
+    assert "private" not in str(steps) and "secret" not in str(steps)
+    steps[-1]["phase"] = "changed"
+    assert link.diagnostics()[-1]["phase"] == "request"
+
+
+def test_quoted_refusal_does_not_authorize_a_second_edit():
+    failure = ControlResponse(id=1, ok=False, err="Applied. Readback raised Operation unsafe at current time")
+    link, control, clock = _link({"general.undo": _flaky([failure], None)})
+    with pytest.raises(errors.ToolError) as refused:
+        link.command("general.undo")
+    assert refused.value.category == "fl_api_error"
+    assert len(control.calls) == 1 and not clock.sleeps
+
+
+def test_nonretryable_broker_refusal_is_final():
+    error = errors.ToolError("control_plane_busy", "busy", "check the song", retryable=False)
+    link, control, clock = _link({"general.undo": _flaky([error], None)})
+    with pytest.raises(errors.ToolError) as refused:
+        link.command("general.undo")
+    assert refused.value is error and len(control.calls) == 1 and not clock.sleeps

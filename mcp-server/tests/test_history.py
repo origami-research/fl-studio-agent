@@ -82,11 +82,43 @@ def test_undo_with_nothing_changed_raises(history):
         history.undo(None)
 
 
+def unavailable(op):
+    raise errors.control_plane_unavailable(op, 2)
+
+
+@pytest.mark.parametrize("lost", ["before", "after", "malformed"])
+def test_lost_probe_keeps_the_edit_and_forgets_old_undo(history, ring, cache, lost):
+    write(history, ring, cache)
+    probe = ring.call
+    if lost == "before":
+        ring.call = unavailable
+    with history.record("write_notes"):
+        ring.step(RING)  # same pointer as the old edit, which is no longer in FL's history
+        cache["notes"] += 1
+        ring.call = (lambda op: {"history_pos": True, "history_last": 0}) if lost == "malformed" else unavailable
+    ring.call = probe
+
+    with pytest.raises(errors.ToolError, match="nothing"):
+        history.undo(None)
+    assert (ring.last, cache) == (0, {"notes": 2})
+    write(history, ring, cache)
+    assert history.undo(None) == 1
+    assert cache == {"notes": 2}
+
+
+def test_lost_final_probe_preserves_the_original_edit_error(history, ring):
+    failure = errors.fl_api_error("write_notes", "edit failed")
+    with pytest.raises(errors.ToolError) as caught, history.record("write_notes"):
+        ring.call = unavailable
+        raise failure
+    assert caught.value is failure
+
+
 def test_a_mark_takes_back_everything_after_it(history, ring, cache):
     write(history, ring, cache)
     mark = history.mark()
     write(history, ring, cache)
-    write(history, ring, cache, "clear_notes")
+    write(history, ring, cache)
 
     assert history.undo(mark) == 2
     assert cache == {"notes": 1}
@@ -205,3 +237,54 @@ def test_a_failed_landing_is_reported(history, ring, cache):
 
     with pytest.raises(errors.ToolError, match="moved to"):
         history.undo(None)
+
+
+@pytest.mark.parametrize("movement", [0, 2])
+def test_unexpected_undo_landing_stops_at_the_first_batch(history, ring, cache, movement):
+    write(history, ring, cache)
+    write(history, ring, cache)
+    sent = []
+
+    def changed(op):
+        sent.append(op)
+        ring.last += movement  # stalled, or a simultaneous manual Undo
+
+    ring.command = changed
+    with pytest.raises(errors.ToolError):
+        history.undo(None)
+    assert sent == ["general.undoUp"]
+    assert cache["notes"] == 2
+    with pytest.raises(errors.ToolError, match="nothing"):
+        history.undo(None)
+
+
+def test_extra_step_before_undo_cannot_expand_the_recorded_range(history, ring, cache):
+    write(history, ring, cache)
+    probe = ring.call
+
+    def moved(op):
+        current = probe(op)
+        if ring.pos == 1:
+            ring.step()
+        return current
+
+    ring.call = moved
+    with pytest.raises(errors.ToolError):
+        history.undo(None)
+    assert ring.last == 0
+
+
+def test_lost_inverse_reply_cannot_repeat_the_command(history, ring):
+    set_value(history, ring, "tempo", 90)
+    sent = []
+
+    def lost(op, args):
+        sent.append((op, args))
+        raise errors.control_plane_unavailable(op, 1)
+
+    ring.command = lost
+    with pytest.raises(errors.ToolError):
+        history.undo(None)
+    with pytest.raises(errors.ToolError, match="nothing"):
+        history.undo(None)
+    assert len(sent) == 1

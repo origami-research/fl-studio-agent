@@ -50,3 +50,27 @@ def test_unavailable_error_names_the_resolved_folder(home):
     carrier = SpoolCarrier()
     with pytest.raises(SpoolUnavailable, match=str(custom)):
         carrier.send(SpoolCommand(id=1, op="ping", args={}))
+
+
+def test_alternate_settings_and_redirected_documents_have_one_primary_root(home, monkeypatch):
+    primary = home / "Documents" / "Image-Line"
+    alternate = home / "Image-Line"
+    cloud = home / "Cloud" / "Documents" / "Image-Line"
+    monkeypatch.setattr(paths, "_windows_registry_user_data_dir", lambda: None)
+    monkeypatch.setenv("ONEDRIVE", str(home / "Cloud"))
+    for root in (alternate, cloud):
+        (root / "FL Studio/Settings").mkdir(parents=True)
+    for platform, expected in (("darwin", alternate), ("win32", cloud), ("darwin", primary)):
+        if expected == primary:
+            (primary / "FL Studio/Settings").mkdir(parents=True)
+        monkeypatch.setattr(paths.sys, "platform", platform)
+        assert paths.fl_user_data_dir() == expected
+        assert paths.primary_settings_dir() == expected / "FL Studio/Settings"
+
+
+def test_missing_custom_directory_never_selects_old_settings(home, monkeypatch):
+    monkeypatch.setattr(paths, "_windows_registry_user_data_dir", lambda: None)
+    (home / "Documents/Image-Line/FL Studio/Settings").mkdir(parents=True)
+    _reg(home, f'<Value Name="Shared data">{home}/A&amp;B&apos;s</Value>')
+    assert paths.fl_user_data_dir() == home / "A&B's"
+    assert paths.fl_settings_dirs() == []

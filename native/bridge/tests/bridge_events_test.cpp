@@ -32,7 +32,7 @@ int g_failures = 0;
   } while (0)
 
 std::string ReadFile(const std::string &path) {
-  std::ifstream f(path);
+  std::ifstream f(std::filesystem::u8path(path));
   std::stringstream ss;
   ss << f.rdbuf();
   return ss.str();
@@ -42,7 +42,7 @@ bool Contains(const std::string &h, const std::string &n) { return h.find(n) != 
 
 long FileSize(const std::string &path) {
   std::error_code error;
-  const auto size = std::filesystem::file_size(path, error);
+  const auto size = std::filesystem::file_size(std::filesystem::u8path(path), error);
   return error ? -1 : static_cast<long>(size);
 }
 
@@ -52,7 +52,7 @@ std::string TempDir(const char *name) {
       (std::string(name) + "_" + std::to_string(
           std::chrono::steady_clock::now().time_since_epoch().count()));
   if (error || !std::filesystem::create_directory(path, error)) return {};
-  return path.string();
+  return path.u8string();
 }
 
 int CountLines(const std::string &s) {
@@ -169,7 +169,7 @@ int main() {
     const std::string dir = TempDir("bridge_events_test");
     CHECK(!dir.empty());
     if (dir.empty()) return 1;
-    std::string path = dir + "/bridge_events.jsonl";
+    std::string path = dir + u8"/\u97f3\u697d \U0001F3B6 bridge_events.jsonl";
 
     std::vector<BridgeEvent> batch;
     for (int i = 0; i < 3; ++i) {

@@ -19,6 +19,7 @@ Status tags: **current** describes the shipped system, **research** records evid
 
 - [SETUP.md](../SETUP.md) - **current** installation and first project.
 - [RUNBOOK_E2E.md](../RUNBOOK_E2E.md) - **current** end-to-end verification.
+- [Adaptive compatibility](adaptive-compatibility.md) - offline discovery, native lab checks and runtime update design.
 - [gate.md](gate.md) - **current** local merge gate.
 - [native/bridge/RUNBOOK_BRIDGE_UDP.md](../native/bridge/RUNBOOK_BRIDGE_UDP.md), [RUNBOOK_BRIDGE_V3.md](../native/bridge/RUNBOOK_BRIDGE_V3.md), [RUNBOOK_DISCOVERY.md](../native/bridge/RUNBOOK_DISCOVERY.md), and [WINDOWS.md](../native/bridge/WINDOWS.md) - **current** Bridge build, live verification, discovery, and Windows runbooks.
 

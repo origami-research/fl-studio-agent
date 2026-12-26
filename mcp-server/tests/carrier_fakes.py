@@ -92,6 +92,8 @@ class FakeBridge:
             "id": command["id"],
             "ok": True,
             "op": command["op"],
+            "request_id": command.get("request_id"),
+            "project_epoch": command.get("project_epoch"),
             "notes_written": len(notes),
             "consumed": True,
             "backend": "bridge",

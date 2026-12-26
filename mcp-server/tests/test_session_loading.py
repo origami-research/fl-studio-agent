@@ -34,7 +34,7 @@ from session_fakes import (
     snapshot_answer,
 )
 
-from fl_mcp import errors, sdk
+from fl_mcp import errors, scene, sdk
 from fl_mcp import sounds as sounds_mod
 from fl_mcp.actions import ActionLog
 from fl_mcp.fl.install import warm
@@ -45,6 +45,8 @@ from fl_mcp.schemas import (
     ChannelSound,
     ControlResponse,
     MixerEffect,
+    PlacedClip,
+    PlaylistClip,
     Sound,
     SpoolCommand,
     SpoolResponse,
@@ -52,6 +54,8 @@ from fl_mcp.schemas import (
 from fl_mcp.session import WriteRejected
 from fl_mcp.session import loading as loading_mod
 from fl_mcp.template import template_path
+
+pytestmark = pytest.mark.usefixtures("reviewed_install")
 
 KICK = "Packs/Drums/Kicks/808 Kick.wav"
 COWBELL = "Packs/Drums/Percussion/808 Cowbell.wav"
@@ -226,6 +230,46 @@ def test_a_sample_loads_into_the_one_selected_sampler_and_reads_back_its_new_nam
     assert ("select_channels", [[1]]) in control.calls
     assert loads(spool) == [{"path": str(patches / COWBELL)}], "the Bridge gets the file's full path"
     assert [c["name"] for c in fl.channels] == ["808 Kick", "808 Cowbell", "808 HiHat", "808 Snare", "FLEX Bass"]
+
+
+def test_an_old_channel_cannot_replace_the_new_occupant(box):
+    session, fl, _, spool = box
+    handle = sdk.FL(session).channel(1)
+    fl.channels[1]["name"] = "Vocal"
+    with pytest.raises(errors.ToolError, match="Vocal"):
+        handle.load(COWBELL)
+    assert not loads(spool) and fl.channels[1]["name"] == "Vocal"
+
+
+def test_channel_verifies_selection_and_keeps_only_its_own_confirmed_renames(box):
+    session, fl, control, spool = box
+    channel = sdk.FL(session).channel(1)
+    assert channel.load(COWBELL).name == "808 Cowbell"
+    assert channel.load(KICK).name == "808 Kick #2"
+    select = control.handlers["select_channels"]
+
+    def swap(args):
+        fl.channels[1]["name"] = "Vocals"
+        return select(args)
+
+    control.handlers["select_channels"] = swap
+    with pytest.raises(errors.ToolError, match="Vocals"):
+        channel.load(COWBELL)
+    assert len(loads(spool)) == 2 and fl.channels[1]["name"] == "Vocals"
+
+
+@pytest.mark.parametrize("call", [
+    lambda c: c.set_param(1, 0.6), lambda c: c.set_levels(volume=0.2), lambda c: c.set_preset(0),
+    lambda c: c.route(2), lambda c: c.params(), lambda c: c.presets(),
+])
+def test_stale_channel_methods_stop_before_acting(box, call):
+    session, fl, control, spool = box
+    channel = sdk.FL(session).channel(4)
+    fl.channels[4]["name"] = "Lead"
+    with pytest.raises(errors.ToolError, match="Lead"):
+        call(channel)
+    assert not touched_fl(control, spool)
+    assert not any(".set" in op for op, _ in control.calls)
 
 
 def test_fl_numbers_a_sample_name_another_channel_already_has(box):
@@ -674,6 +718,63 @@ def test_an_audio_clip_is_placed_at_the_selected_bar_and_listed_in_the_playlist(
     assert clips[0] in session.playlist()
 
 
+def test_saved_audio_replaces_only_its_session_entry(box, patches, monkeypatch):
+    session, _ = _clip_placer(box)
+    soundfile.write(patches / COWBELL, np.zeros(44100, dtype="float32"), 44100, format="WAV")
+    (first,) = session.place_sound(COWBELL, [3])
+    (other,) = session.place_sound(COWBELL, [3])
+    later = first.model_copy(update={"start": 12})
+    session.record_audio_clip(later)
+    session.record_clip(PlacedClip(pattern=5, name="Verse", bar=3, beats=4))
+    rows = [scene.ClipRow(track=2, start_beat=8, length_beats=2, channel=5, arrangement=i) for i in (0, 1)]
+    monkeypatch.setattr(scene, "read_clips", lambda _: rows)
+
+    expected = [
+        PlaylistClip(track=2, start=8, length=2, channel=5, arrangement=0),
+        PlaylistClip(track=2, start=8, length=2, channel=5, arrangement=1),
+        PlaylistClip(track=None, start=8, length=4, pattern=5, arrangement=None),
+        other, later,
+    ]
+    assert session.playlist() == expected
+    assert session.playlist() == expected
+
+
+@pytest.mark.parametrize("other_track", [2, None])
+def test_each_saved_clip_matches_at_most_one_placement(box, monkeypatch, other_track):
+    session, *_ = box
+    for track in (other_track, 3):
+        session.record_clip(PlacedClip(pattern=1, name="Verse", bar=1, beats=4, track=track))
+    row = scene.ClipRow(track=3, start_beat=0, length_beats=4, pattern=1)
+    monkeypatch.setattr(scene, "read_clips", lambda _: [row])
+    assert [clip.track for clip in session.playlist()] == [3, other_track]
+
+
+@pytest.mark.parametrize("failure", ["second", "cleanup", "both"])
+def test_audio_placement_error_preserves_prior_bars_and_selection_failure(box, patches, failure):
+    soundfile.write(patches / COWBELL, np.zeros(44100, dtype="float32"), 44100, format="WAV")
+    session, spool = _clip_placer(box)
+    control = box[2]
+    select = control.handlers["arrangement.liveSelection"]
+
+    def live_selection(args):
+        if failure != "second" and args == [0, True]:
+            raise errors.control_plane_unavailable("arrangement.liveSelection", 2)
+        select(args)
+
+    control.handlers["arrangement.liveSelection"] = live_selection
+    if failure != "cleanup":
+        control.handlers["arrangement.selectionStart"] = lambda _: 8 * 48
+    with pytest.raises(errors.ToolError) as refused:
+        session.place_sound(COWBELL, [3, 5])
+    assert not refused.value.retryable and "fl.playlist" in refused.value.fix
+    assert "3" in refused.value.message and "5" in refused.value.message
+    if failure != "cleanup":
+        assert "bar 5" in refused.value.message
+    if failure != "second":
+        assert "selection" in str(refused.value)
+    assert [op for op, _ in spool.sent].count("load_audio_clip") == (2 if failure == "cleanup" else 1)
+
+
 def test_a_place_leaves_no_selection_so_the_next_one_lands_at_its_own_bar(box, patches):
     """A selection left behind confines playback to it and keeps FL's song position inside it, so the
     next place re-selected the first bar and was refused (0.1.28 on the arena box)."""
@@ -770,6 +871,34 @@ def test_add_takes_a_sample_by_sound_or_workspace_file(live, data_root, tmp_path
     assert by_file.load(KICK).name == "808 Kick #2"
 
 
+@pytest.mark.parametrize("sound", [OSC, KICK])
+def test_failed_load_after_channel_creation_does_not_invite_a_second_add(live, sound):
+    fl, _, spool = live
+    spool.refuse = "load failed"
+    with pytest.raises(WriteRejected) as failure:
+        fl.channels.add(sound)
+    assert not failure.value.retryable and "channel 5" in failure.value.message
+    assert "fl.channels" in failure.value.fix
+    assert len(spool.fl.channels) == 6
+
+
+def test_lost_channel_readback_does_not_invite_a_second_add(live):
+    fl, control, spool = live
+    snapshot = control.handlers["state.snapshot"]
+
+    def read(args):
+        if len(spool.fl.channels) == 6:
+            raise errors.control_plane_unavailable("state.snapshot", 1)
+        return snapshot(args)
+
+    control.handlers["state.snapshot"] = read
+    with pytest.raises(WriteRejected) as failure:
+        fl.channels.add(KICK)
+    assert not failure.value.retryable and "fl.channels" in failure.value.fix
+    assert len(spool.fl.channels) == 6
+    assert loads(spool) == []
+
+
 def test_add_a_sample_fl_does_not_make_a_sampler_raises_and_loads_no_sample(live):
     fl, _, spool = live
     original = spool.fl.load
@@ -803,29 +932,38 @@ def test_add_names_the_missing_sampler_preset_before_fl_is_asked(live, patches):
 
 
 def test_warming_runs_a_sessions_first_calls_so_the_servers_first_place_compiles_nothing(tmp_path, monkeypatch):
-    """warm() searches the library and stretches the loop it finds in a fresh process, leaving the server's
+    """warm() works before there are any sound packs, with a real decode and stretch that leave the server's
     numba cache holding every function place()'s stretch compiles: a stretch in another fresh process (the
     server's first place() of a loop at another tempo) compiles nothing."""
     fl = tmp_path / "FL"
     monkeypatch.setenv("FL_APP", str(fl))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    patches = fl_patches_dir()
-    (patches / "Packs" / "Loops").mkdir(parents=True)
-    soundfile.write(patches / "Packs" / "Loops" / "Drum Loop 120.wav", np.random.default_rng(0).uniform(-0.5, 0.5, (44100, 2)), 44100)
+    monkeypatch.delenv("NUMBA_OPT", raising=False)
+    assert not fl_patches_dir().exists()
     cache = tmp_path / "numba"
+
+    def compiled():
+        # A cache miss can overwrite the same path.
+        return {p: p.stat().st_mtime_ns for p in cache.rglob("*") if p.is_file()}
 
     step = warm(cache)
 
     assert step.status == "OK", step.detail
-    warmed = sorted(p.relative_to(cache) for p in cache.rglob("*") if p.is_file())
+    assert "NUMBA_OPT" not in os.environ
+    warmed = compiled()
     assert any("overlap_add" in p.name for p in warmed)
 
     wav = tmp_path / "loop.wav"
-    soundfile.write(wav, np.zeros(44100, dtype=np.int16), 44100)  # mono 16-bit, as most loops are
+    soundfile.write(wav, 0.5 * np.sin(2 * np.pi * 440 * np.arange(44100) / 44100), 44100)
+    output = tmp_path / "stretched.wav"
     place = (
-        "import sys; from fl_mcp.audio import decode_audio; from fl_mcp.session.loading import stretched; "
-        "stretched(decode_audio(open(sys.argv[1], 'rb').read())[0], 0.8)"
+        "import sys, soundfile; from fl_mcp.audio import decode_audio; from fl_mcp.session.loading import stretched; "
+        "x, sr = decode_audio(open(sys.argv[1], 'rb').read()); "
+        "soundfile.write(sys.argv[2], stretched(x, 0.8), sr, subtype='FLOAT')"
     )
-    subprocess.run([sys.executable, "-c", place, str(wav)], env={**os.environ, "NUMBA_CACHE_DIR": str(cache)}, check=True)
+    subprocess.run([sys.executable, "-c", place, str(wav), str(output)], env={**os.environ, "NUMBA_CACHE_DIR": str(cache)}, check=True)
 
-    assert sorted(p.relative_to(cache) for p in cache.rglob("*") if p.is_file()) == warmed
+    assert compiled() == warmed
+    y, sr = soundfile.read(output)
+    assert len(y) == round(sr / 0.8) and np.isfinite(y).all()
+    assert np.fft.rfftfreq(len(y), 1 / sr)[np.argmax(abs(np.fft.rfft(y)))] == pytest.approx(440, abs=1)

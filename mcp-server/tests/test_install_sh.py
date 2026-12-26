@@ -40,12 +40,13 @@ def test_install_sh_is_executable_and_valid_posix_syntax():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX sh tests run on macOS and Linux")
-def test_install_sh_runs_uvx_with_forwarded_args_without_duplicate_footer(tmp_path):
+@pytest.mark.parametrize("code", [0, 1])
+def test_install_sh_forwards_args_and_propagates_installer_status(tmp_path, code):
     home = tmp_path / "home"
     home.mkdir()
     bin_dir = _base_bin(tmp_path, "Darwin")
     recorded = tmp_path / "uvx-args.txt"
-    _write_exe(bin_dir / "uvx", f'printf "%s\\n" "$@" > "{recorded}"')
+    _write_exe(bin_dir / "uvx", f'printf "%s\\n" "$@" > "{recorded}"\nexit {code}')
 
     res = subprocess.run(
         ["sh", str(INSTALL_SH), "--no-bridge"],
@@ -55,7 +56,7 @@ def test_install_sh_runs_uvx_with_forwarded_args_without_duplicate_footer(tmp_pa
         check=False,
     )
 
-    assert res.returncode == 0, res.stderr
+    assert res.returncode == code, res.stderr
     assert recorded.read_text(encoding="utf-8").splitlines() == [
         "--python",
         "3.12",

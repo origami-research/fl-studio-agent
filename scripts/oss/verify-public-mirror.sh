@@ -20,7 +20,6 @@ trap 'rm -rf "$work_dir"' EXIT
 # Each check calls begin_check, so the counts in the report are derived, never maintained by
 # hand (2026-10-22: the hand-kept total had drifted one above the real number of checks).
 failures=()
-skips=()
 checks=0
 failed_checks=0
 current_failed=0
@@ -36,11 +35,6 @@ record_failure() {
     current_failed=1
   fi
 }
-record_skip() {
-  skips+=("$1")
-  echo "SKIP: $1" >&2
-}
-
 case "$mirror" in
   /*) ;;
   *) mirror="$PWD/$mirror" ;;
@@ -102,7 +96,8 @@ else
 fi
 
 checkout="$work_dir/checkout"
-git clone "$mirror" "$checkout"
+git clone --branch main "$mirror" "$checkout"
+verified_commit=$(git -C "$checkout" rev-parse HEAD)
 begin_check  # private terms in public HEAD
 private_terms_failed=0
 while IFS= read -r term || [[ -n "$term" ]]; do
@@ -118,13 +113,33 @@ if ((private_terms_failed)); then
   record_failure "a private-content term remains in public HEAD"
 fi
 
+# The public tree must build the Bridge with nothing but the SDK every developer fetches
+# (2026-10-22: native/abi was missing from the allowlist and no check noticed).
+begin_check  # native build and ctest
+if [[ ! -d "$checkout/native/sdk" ]] && ! bash "$checkout/native/scripts/fetch_sdk.sh" >/dev/null 2>&1; then
+  record_failure "native build and ctest: the FL Studio SDK could not be fetched (native/scripts/fetch_sdk.sh); configure with -DFL_SDK_DIR=/path/to/licensed-sdk"
+elif ! (cmake -S "$checkout/native" -B "$work_dir/native-build" && cmake --build "$work_dir/native-build" -j 8 && ctest --test-dir "$work_dir/native-build" --output-on-failure); then
+  record_failure "native build or ctest failed"
+else
+  export FLMCP_BRIDGE_CLI="$work_dir/native-build/bridge_spool_cli"
+  if [[ -x "$FLMCP_BRIDGE_CLI" ]]; then
+    echo "PASS: native build and ctest"
+  else
+    record_failure "missing bridge_spool_cli for differential tests"
+  fi
+fi
+begin_check  # the SDK is not tracked
+if git -C "$checkout" ls-files --error-unmatch native/sdk >/dev/null 2>&1; then
+  record_failure "the fetched FL Studio SDK is tracked in the public tree"
+fi
+
 # The suite runs as two interleaved halves at once (--shard, mcp-server/tests/conftest.py):
 # each half runs its tests one at a time, and the two together are the whole suite.
 begin_check  # Python suite
 python_suite() {
   # Set the environment up first, as CI does (the server package plus the repo-root package with
   # fl_re), so the two runs below find it ready and never install at once.
-  uv sync --directory mcp-server && uv pip install -q --python mcp-server/.venv/bin/python -e . || return 1
+  uv sync --locked --python 3.12 --directory mcp-server && uv pip install -q --python mcp-server/.venv/bin/python -e . || return 1
   # Both shards can compile librosa's pitch kernels at once. Sharing a cold
   # Numba cache has crashed the second process inside the compiled ufunc.
   NUMBA_CACHE_DIR="$work_dir/numba-1" uv run --directory mcp-server pytest -q --shard 1/2 >"$work_dir/suite-1.log" 2>&1 &
@@ -139,25 +154,14 @@ python_suite() {
 if ! (cd "$checkout" && python_suite); then
   record_failure "Python sync and test suite failed"
 fi
+begin_check  # installed-build admission and catalog withdrawal
+if ! bash "$checkout/.github/scripts/prove-build.sh"; then
+  record_failure "build admission proof failed"
+fi
 begin_check  # ruff
 if ! (cd "$checkout" && uvx ruff check .); then
   record_failure "ruff failed"
 fi
-# The public tree must build the Bridge with nothing but the SDK every developer fetches
-# (2026-10-22: native/abi was missing from the allowlist and no check noticed).
-begin_check  # native build and ctest
-if [[ ! -d "$checkout/native/sdk" ]] && ! bash "$checkout/native/scripts/fetch_sdk.sh" >/dev/null 2>&1; then
-  record_skip "native build and ctest: the FL Studio SDK could not be fetched (native/scripts/fetch_sdk.sh); configure with -DFL_SDK_DIR=/path/to/licensed-sdk"
-elif ! (cmake -S "$checkout/native" -B "$work_dir/native-build" && cmake --build "$work_dir/native-build" -j 8 && ctest --test-dir "$work_dir/native-build" --output-on-failure); then
-  record_failure "native build or ctest failed"
-else
-  echo "PASS: native build and ctest"
-fi
-begin_check  # the SDK is not tracked
-if git -C "$checkout" ls-files --error-unmatch native/sdk >/dev/null 2>&1; then
-  record_failure "the fetched FL Studio SDK is tracked in the public tree"
-fi
-
 # Relative Markdown links in public HEAD must resolve inside the public tree.
 begin_check  # dead relative links
 if ! dead_links=$(python3 -I "$repo_dir/scripts/oss/public_docs.py" dead-links "$checkout"); then
@@ -165,7 +169,9 @@ if ! dead_links=$(python3 -I "$repo_dir/scripts/oss/public_docs.py" dead-links "
 fi
 
 begin_check  # release artifact
+wheel_sha=unavailable
 if (cd "$checkout" && bash scripts/build-wheel.sh --release --out "$work_dir/release" >/dev/null 2>&1); then
+  wheel_sha=$(shasum -a 256 "$work_dir/release/"*.whl | cut -d' ' -f1)
   echo "PASS: release artifact check (scripts/build-wheel.sh --release)"
 else
   record_failure "release artifact check (scripts/build-wheel.sh --release)"
@@ -222,12 +228,14 @@ report=$(cat <<EOF
 # Public mirror verification - $(date -u +%Y-%m-%d)
 
 Status: $status
+Public commit: $verified_commit
+Wheel SHA-256: $wheel_sha
 
 - Reachable commits: $commit_count
 - Tags: $tag_count
 - Unique reachable blobs: $blob_count
-- Checks passed: $((checks - failed_checks - ${#skips[@]}))
-- Checks skipped: ${#skips[@]}
+- Checks passed: $((checks - failed_checks))
+- Checks skipped: 0
 - Checks not passed: $failed_checks
 EOF
 )
@@ -237,3 +245,7 @@ if [[ -n "$report_file" ]]; then
 fi
 
 ((${#failures[@]} == 0))
+if [[ -n ${OSS_VERIFIED_DIST:-} ]]; then
+  [[ ! -e "$OSS_VERIFIED_DIST" ]] || { echo "refusing to replace existing distribution" >&2; exit 2; }
+  mv "$work_dir/release" "$OSS_VERIFIED_DIST"
+fi

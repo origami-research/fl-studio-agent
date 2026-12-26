@@ -13,6 +13,7 @@ session/flp/store. A private function appearing here is a design smell.
 from __future__ import annotations
 
 import itertools
+import math
 import re
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -22,8 +23,8 @@ from typing import Annotated, Any, Literal, overload
 import numpy as np
 from pydantic import (
     BaseModel,
-    BeforeValidator,
     Field,
+    InstanceOf,
     PrivateAttr,
     TypeAdapter,
     ValidationError,
@@ -59,6 +60,7 @@ from .schemas import (
     MixerLevels,
     MixerSend,
     Note,
+    NoteDelta,
     NoteWriteMode,
     PatternInfo,
     PlacedClip,
@@ -75,6 +77,7 @@ from .schemas import (
 from .session import FLSession, create_session
 from .sfx import SoundEffect
 from .sounds import SEARCH_LIMIT_MAX, is_library_path, is_preset_path
+from .store import diff_notes, roll_revision
 
 SdkChannel = Annotated[int, Field(strict=True, ge=0)]
 SdkPattern = Annotated[int, Field(strict=True, ge=1)]
@@ -131,11 +134,7 @@ class _SendArgs(BaseModel):
     on: Annotated[bool, Field(strict=True)] = True
 
 
-# A pattern by number or name; a Pattern (or an AutomationTake's pattern) stands for its number.
-SdkPatternRef = Annotated[
-    SdkPattern | Annotated[str, Field(strict=True, min_length=1)],
-    BeforeValidator(lambda value: value.number if isinstance(value, PatternInfo) else value),
-]
+SdkPatternRef = SdkPattern | Annotated[str, Field(strict=True, min_length=1)] | InstanceOf[PatternInfo]
 SdkBar = Annotated[int, Field(strict=True, ge=1)]
 
 
@@ -145,7 +144,6 @@ class _NewPatternArgs(BaseModel):
 
 
 class _RenamePatternArgs(BaseModel):
-    pattern: SdkPatternRef
     name: Annotated[str, Field(strict=True, min_length=1)]
 
 
@@ -153,12 +151,14 @@ class _PatternArgs(BaseModel):
     pattern: SdkPatternRef
 
 
+class _ClipWindow(BaseModel):
+    start: float = Field(strict=True, ge=0, allow_inf_nan=False)
+    length: float = Field(strict=True, gt=0, allow_inf_nan=False)
+    arrangement: int | None = Field(strict=True, ge=0)
+
+
 class _BarsArgs(BaseModel):
     bars: SdkBar | Annotated[list[SdkBar], Field(min_length=1)]
-
-
-class _PlaceArgs(_BarsArgs):
-    pattern: SdkPatternRef
 
 
 class _AutomateArgs(BaseModel):
@@ -340,6 +340,25 @@ class Playlist(list[PlaylistClip]):
         super().__init__(fl._session.playlist())
         self._fl = fl
 
+    def window(self, start: float, length: float, *, arrangement: int | None = None) -> list[PlaylistClip]:
+        """Clips overlapping [start, start + length) in beats from zero, including clips
+        spanning the start. Positions and lengths stay unchanged. By default include
+        all arrangements. A number selects only confirmed matches, excluding clips whose
+        arrangement is unknown. Read fl.playlist again after placing clips.
+        """
+        try:
+            window = _ClipWindow(start=start, length=length, arrangement=arrangement)
+        except ValidationError as exc:
+            raise errors.invalid_argument("Playlist.window", str(exc)) from None
+        end = window.start + window.length
+        if not math.isfinite(end) or end <= window.start:
+            raise errors.invalid_argument("Playlist.window", "choose a finite end beat after the start")
+        return [
+            clip for clip in self
+            if (window.arrangement is None or clip.arrangement == window.arrangement)
+            and max(clip.start, window.start) < min(clip.start + clip.length, end)
+        ]
+
     def place(self, sound: Sound | str | Path, bars: int | Sequence[int]) -> list[PlaylistClip]:
         """Put an audio file in the song at each of ``bars`` as an audio clip: a Sound from
         ``fl.sounds()`` (a sample, such as a stock loop or vocal), its path, or the path of any
@@ -464,10 +483,9 @@ def connect(session: FLSession | None = None) -> FL:
 
 
 class FL:
-    """The live FL Studio session. Calls return a result or raise with the reason.
-    Notes, clips, automation and project comments reflect the saved song plus SDK edits.
-    Manual changes to these appear after FL saves, which requires a licence. Other reads
-    are live. A channel is its index, exact name or a unique part of its name."""
+    """Notes, clips, automation and comments reflect the saved song plus SDK edits.
+    Manual edits appear after saving (licence required). Other reads are live.
+    Select channels by index, exact name or unique substring."""
 
     def __init__(self, session: FLSession) -> None:
         self._session = session
@@ -528,11 +546,7 @@ class FL:
     def channel(self, name_or_index: str | int) -> Channel:
         """A channel: by index, exact name, or a unique part of the name, as FL names it now.
         Its sound, presets, parameters, levels and mixer routing are its methods. Raises
-        ChannelNotFound listing the channels otherwise."""
-        # THE place channel names resolve - everything past this boundary is ints. The names
-        # are FL's live ones whenever FL is connected (session/state.py channel_names), so a
-        # channel FL just renamed resolves by its new name. A reload settles before
-        # returning, so no live read lands in FL's boot window (dogfood A12).
+        ChannelNotFound with a short list of choices otherwise."""
         try:
             args = _ChannelArgs(name_or_index=name_or_index)
         except ValidationError as exc:
@@ -552,8 +566,9 @@ class FL:
             if len(matches) == 1:
                 return matches[0]
             reason = f"{ref!r} is ambiguous" if matches else f"No channel matching {ref!r}"
-        listing = ", ".join(f"{c.index}: {c.name}" for c in channels) or "(none)"
-        raise ChannelNotFound(f"{reason}. Channels: {listing}")
+            channels = matches or channels
+        listing = errors.candidate_preview([f"{c.index}: {c.name}" for c in channels])
+        raise ChannelNotFound(f"{reason}. Channels: {listing}. Choose an index from fl.channels.")
 
     def pattern(self, pattern: int | str | Pattern = 1) -> Pattern:
         """One of FL's patterns, by number, exact name, a unique part of its name, or a
@@ -1080,15 +1095,17 @@ class FL:
 
 class Channel(schemas.Channel):
     """One channel, live: fl.channel(...), or an item of fl.channels. Its fields are as FL
-    reported them when you got it; its methods change FL and return what FL now has. A
-    channel is its index, exact name or a unique part of its name wherever fl takes one."""
+    reported them when you got it. This handle follows renames confirmed by load and
+    set_preset. After other renames, choose the channel again from fl.channels."""
 
     _fl: FL = PrivateAttr()
+    _ref: schemas.ChannelRef = PrivateAttr()
 
     @classmethod
     def _bound(cls, fl: FL, row: schemas.Channel) -> Channel:
         bound = cls(**dict(row))
         bound._fl = fl
+        bound._ref = schemas.ChannelRef(row.index, row.name)
         return bound
 
     def load(self, sound: Sound | str | Path) -> ChannelSound:
@@ -1120,20 +1137,22 @@ class Channel(schemas.Channel):
         # Anything that is not a file in the workspace is a library sound: a guessed name
         # ("909 Kick") is refused by the engine naming the closest real ones.
         if kind == "sample" and (file := _workspace_audio(sound, "Channel.load")) is not None:
-            return self._fl._session.load_audio(self.index, file.name, _audio_payload(file, self._fl._session))
-        try:
-            args = _LoadArgs(sound=path)
-        except ValidationError as exc:
-            raise errors.invalid_argument("Channel.load", str(exc)) from None
-        loaded = self._fl._session.load_sound(self.index, args.path, kind)
-        if kind == "sample" or loaded.effect is None:
+            loaded = self._fl._session.load_audio(self._ref, file.name, _audio_payload(file, self._fl._session))
+        else:
+            try:
+                args = _LoadArgs(sound=path)
+            except ValidationError as exc:
+                raise errors.invalid_argument("Channel.load", str(exc)) from None
+            loaded = self._fl._session.load_sound(self._ref, args.path, kind)
+        self._ref = schemas.ChannelRef(loaded.channel, loaded.name)
+        if loaded.effect is None:
             return loaded
         return loaded.model_copy(update={"effect": Effect._bound(self._fl, loaded.effect)})
 
     def presets(self) -> list[str]:
         """The names of a plugin channel's presets, in FL's order: a preset's index is
         its place in this list. A sampler channel has none and raises."""
-        return self._fl._session.presets(self.index)
+        return self._fl._session.presets(self._ref)
 
     def set_preset(self, preset: int | str) -> ChannelPreset:
         """Switch a plugin channel to a preset from ``presets()``: by index, by
@@ -1145,7 +1164,9 @@ class Channel(schemas.Channel):
             args = _SetPresetArgs(preset=preset)
         except ValidationError as exc:
             raise errors.invalid_argument("Channel.set_preset", str(exc)) from None
-        return self._fl._session.set_preset(self.index, args.preset)
+        result = self._fl._session.set_preset(self._ref, args.preset)
+        self._ref = schemas.ChannelRef(result.channel, result.name)
+        return result
 
     def params(self, query: str | None = None, limit: int = 40) -> list[PluginParam]:
         """The instrument's parameters with their current values (normalized 0..1).
@@ -1156,7 +1177,7 @@ class Channel(schemas.Channel):
             args = _ParamsArgs(query=query, limit=limit)
         except ValidationError as exc:
             raise errors.invalid_argument("Channel.params", str(exc)) from None
-        return self._fl._session.plugin_params(self.index, query=args.query, limit=args.limit)
+        return self._fl._session.plugin_params(self._ref, query=args.query, limit=args.limit)
 
     def set_param(self, param: int | str, value: float | str) -> PluginParam:
         """Set a parameter by index or name to a normalized value (0..1), or to a
@@ -1167,7 +1188,7 @@ class Channel(schemas.Channel):
             args = _ParamSetArgs(param=param, value=value)
         except ValidationError as exc:
             raise errors.invalid_argument("Channel.set_param", str(exc)) from None
-        return self._fl._session.set_plugin_param(self.index, args.param, args.value)
+        return self._fl._session.set_plugin_param(self._ref, args.param, args.value)
 
     def set_levels(
         self, *, volume: float | None = None, pan: float | None = None, pitch: int | None = None
@@ -1181,7 +1202,7 @@ class Channel(schemas.Channel):
         if args.volume is None and args.pan is None and args.pitch is None:
             raise errors.invalid_argument("Channel.set_levels", "pass volume, pan, and/or pitch")
         return self._fl._session.set_channel_levels(
-            self.index, volume=args.volume, pan=args.pan, pitch_semitones=args.pitch
+            self._ref, volume=args.volume, pan=args.pan, pitch_semitones=args.pitch
         )
 
     def route(self, mixer_track: int) -> ChannelRoute:
@@ -1191,7 +1212,7 @@ class Channel(schemas.Channel):
             args = _RouteArgs(mixer_track=mixer_track)
         except ValidationError as exc:
             raise errors.invalid_argument("Channel.route", str(exc)) from None
-        return self._fl._session.route_channel(self.index, args.mixer_track)
+        return self._fl._session.route_channel(self._ref, args.mixer_track)
 
 
 class MixerTrack(schemas.MixerTrack):
@@ -1275,18 +1296,20 @@ class MixerTrack(schemas.MixerTrack):
         return Effect._bound(self._fl, self._fl._session.effect(self.index, args.slot))
 
 
-def _from_roll(pattern: int, channel: int, notes: list[Note]) -> list[Note]:
+def _from_roll(pattern: int, channel: int, notes: list[Note], revision: str) -> list[Note]:
     copies = [n.model_copy() for n in notes]
     for i, note in enumerate(copies):
-        note._source = pattern, channel, i, notes[i]
+        note._source = schemas.NoteSource(pattern, channel, i, notes[i], revision)
     return copies
 
 
 class PatternNotes(dict[int, list[Note]]):
     """A snapshot of the pattern's nonempty piano rolls, keyed by channel index."""
 
-    def __init__(self, number: int, rolls: dict[int, list[Note]]) -> None:
-        super().__init__((c, _from_roll(number, c, notes)) for c, notes in rolls.items())
+    def __init__(self, pattern: Pattern, rolls: dict[int, list[Note]]) -> None:
+        self._origin = (pattern._fl, pattern.number)
+        self._baseline = rolls
+        super().__init__((c, _from_roll(pattern.number, c, notes, roll_revision(notes))) for c, notes in rolls.items())
 
     def __missing__(self, channel: int) -> list[Note]:
         raise KeyError(
@@ -1311,7 +1334,8 @@ class PatternNotes(dict[int, list[Note]]):
 
 class Pattern(PatternInfo):
     """One of FL's patterns: fl.pattern(...), fl.new_pattern(...), or an item of fl.patterns.
-    Its number, name and beats are as FL reported them when you got it."""
+    Its number, name and beats are as FL reported them when you got it. After a rename,
+    use the returned pattern or choose it again from fl.patterns."""
 
     _fl: FL = PrivateAttr()
 
@@ -1326,7 +1350,7 @@ class Pattern(PatternInfo):
 
     def track(self, channel: str | int) -> Track:
         """A channel's piano roll in this pattern: the channel as for fl.channel."""
-        return Track(self._fl, self._fl.channel(channel).index, self.number)
+        return Track(self._fl, self._fl.channel(channel), self)
 
     def _rolls(self) -> dict[int, list[Note]]:
         return {c: notes for _, c, notes in self._fl._session.scene_rolls([self.number])}
@@ -1337,7 +1361,26 @@ class Pattern(PatternInfo):
         Print the dict for counts and MIDI ranges. Index it by channel for the actual notes.
         Editing this snapshot leaves FL untouched. Pattern.edit() writes changes back.
         """
-        return PatternNotes(self.number, self._rolls())
+        return PatternNotes(self, self._rolls())
+
+    def diff(self, before: PatternNotes) -> dict[int, NoteDelta]:
+        """Compare this pattern with the state at ``before = p.notes()``, even if you
+        edited your copy. Returns only changed channels with added, removed
+        and moved notes. Nearby changes are paired as possible moves. Like p.notes(),
+        this sees saved notes and confirmed SDK edits. It never writes or plays.
+        """
+        if not isinstance(before, PatternNotes) or before._origin != (self._fl, self.number):
+            raise ValueError("Pass a snapshot from p.notes() on the same pattern and session.")
+        baseline = before._baseline
+        after = self._rolls()
+        changes = {}
+        for channel in sorted(baseline.keys() | after.keys()):
+            old, new = baseline.get(channel, []), after.get(channel, [])
+            if old != new:
+                delta = diff_notes(old, new)
+                if not delta.is_empty():
+                    changes[channel] = delta
+        return changes
 
     @contextmanager
     def edit(self) -> Iterator[PatternNotes]:
@@ -1355,7 +1398,7 @@ class Pattern(PatternInfo):
         writing. Writes are sequential. If FL refuses one, earlier writes remain in FL.
         """
         before = self._rolls()
-        rolls = PatternNotes(self.number, before)
+        rolls = PatternNotes(self, before)
         yield rolls
 
         pending = []
@@ -1365,7 +1408,7 @@ class Pattern(PatternInfo):
             notes = rolls[channel]
             if len(notes) != len(original) or any(
                 not isinstance(n, Note) or n._source is None
-                or n._source[2] != i or n._source[3] is not original[i]
+                or n._source.index != i or n._source.original is not original[i]
                 for i, n in enumerate(notes)
             ):
                 raise ValueError(
@@ -1373,16 +1416,16 @@ class Pattern(PatternInfo):
                     "Use Track.write() to replace them."
                 )
             if notes != original:
-                track = Track(self._fl, channel, self.number)
+                track = Track(self._fl, channel, self)
                 pending.append(track._prepare(notes, "replace"))
         if not pending:
             return
         current = self._rolls()
-        for target, _, _ in pending:
+        for target, _, _, _ in pending:
             if current.get(target.channel) != before[target.channel]:
                 raise ValueError(f"Channel {target.channel} changed during the edit. Read it again.")
-        for index, (target, batch, mode) in enumerate(pending):
-            result = self._fl._session.write_notes(target, batch, mode)
+        for index, (target, batch, mode, check) in enumerate(pending):
+            result = self._fl._session.write_notes(target, batch, mode, check)
             if result.total != len(batch):
                 raise ValueError(
                     f"Stopped at pattern {self.number}, channel {target.channel}. "
@@ -1408,15 +1451,15 @@ class Pattern(PatternInfo):
         Automation that Pattern.automate recorded in the pattern stays too; to cancel it, automate
         the same pattern and span again with the control's original value. Returns one
         WriteResult per track cleared."""
-        return self._fl._session.clear_pattern(self.number)
+        return self._fl._session.clear_pattern(self)
 
     def rename(self, name: str) -> Pattern:
         """Rename this pattern; returns it with the name FL now shows."""
         try:
-            args = _RenamePatternArgs(pattern=self.number, name=name)
+            args = _RenamePatternArgs(name=name)
         except ValidationError as exc:
             raise errors.invalid_argument("Pattern.rename", str(exc)) from None
-        return Pattern._bound(self._fl, self._fl._session.rename_pattern(args.pattern, args.name))
+        return Pattern._bound(self._fl, self._fl._session.rename_pattern(self, args.name))
 
     def place(self, bars: int | Sequence[int]) -> list[PlacedClip]:
         """Put this pattern in the song at each of ``bars``: FL adds a clip
@@ -1429,11 +1472,11 @@ class Pattern(PatternInfo):
         FL newly reports playing at that bar; track None means FL reported none, so that
         clip is not confirmed (FL reports only some clips of notes)."""
         try:
-            args = _PlaceArgs(pattern=self.number, bars=bars if isinstance(bars, int) else list(bars))
+            args = _BarsArgs(bars=bars if isinstance(bars, int) else list(bars))
         except ValidationError as exc:
             raise errors.invalid_argument("Pattern.place", str(exc)) from None
         bars_list = [args.bars] if isinstance(args.bars, int) else args.bars
-        return self._fl._session.place(args.pattern, bars_list)
+        return self._fl._session.place(self, bars_list)
 
     def automate(
         self,
@@ -1471,9 +1514,9 @@ class Pattern(PatternInfo):
             )
         except ValidationError as exc:
             raise errors.invalid_argument("Pattern.automate", str(exc)) from None
-        index = None if channel is None else self._fl.channel(channel).index
+        target = None if channel is None else self._fl.channel(channel)._ref
         take = self._fl._session.automate(
-            args.points, args.bar, self.number, args.param, index, args.mixer_track, args.slot
+            args.points, args.bar, self, args.param, target, args.mixer_track, args.slot
         )
         return take.model_copy(update={"pattern": Pattern._bound(self._fl, take.pattern)})
 
@@ -1481,14 +1524,22 @@ class Pattern(PatternInfo):
 class Track:
     """One channel's piano roll in one pattern: fl.pattern(p).track(channel)."""
 
-    def __init__(self, fl: FL, channel: int, pattern: int = 1) -> None:
+    def __init__(self, fl: FL, channel: int | Channel, pattern: int | PatternInfo = 1) -> None:
+        self._check = schemas.RollCheck(
+            pattern if isinstance(pattern, PatternInfo) else None,
+            channel._ref if isinstance(channel, Channel) else None,
+        )
         try:
-            args = _TargetArgs(channel=channel, pattern=pattern)
+            args = _TargetArgs(
+                channel=self._check.channel.index if self._check.channel else channel,
+                pattern=self._check.pattern.number if self._check.pattern else pattern,
+            )
         except ValidationError as exc:
             raise errors.invalid_argument("Track", str(exc)) from None
         self.channel = args.channel
         self.pattern = args.pattern
         self._fl = fl
+        self._last_read: tuple[Target, str] | None = None
 
     def write(self, notes: Sequence[NoteInput], mode: NoteWriteMode = "merge") -> WriteResult:
         """Write to this channel in this pattern. "merge" adds notes. "replace" replaces only this roll.
@@ -1497,43 +1548,63 @@ class Track:
         keeps their fine pitch, release and other settings. Edit the notes directly
         or use model_copy(). Live writes and fresh notes carry only Note fields.
 
+        Replacing with notes from this roll checks the whole roll against the
+        saved or confirmed version you read. For fresh notes or an empty list,
+        read with t.notes() and replace on the same t to get that check on your
+        next write. Save manual edits in FL to make them visible. After a channel
+        or pattern rename, get the track again before writing.
+
         Returns how many notes were written and the track's total afterwards.
         The notes are in FL when this returns: read them back with notes(),
         hear them with fl.render(). Raises if FL did not take the edit.
         """
-        return self._fl._session.write_notes(*self._prepare(notes, mode))
+        result = self._fl._session.write_notes(*self._prepare(notes, mode))
+        self._last_read = None
+        return result
 
     def _prepare(
         self, notes: Sequence[NoteInput], mode: NoteWriteMode,
-    ) -> tuple[Target, list[Note], NoteWriteMode]:
+    ) -> tuple[Target, list[Note], NoteWriteMode, schemas.RollCheck]:
         target = Target(pattern=self.pattern, channel=self.channel)
+        revision = None
         try:
             normalized_notes = _NOTES.validate_python(notes)
             normalized_mode = _WRITE_MODE.validate_python(mode)
             if normalized_mode == "replace":
                 for i, note in enumerate(normalized_notes):
-                    if note._source is None:
-                        continue
-                    pattern, channel, index, original = note._source
-                    if pattern == self.pattern and channel == self.channel:
+                    source = note._source
+                    if source and source.pattern == self.pattern and source.channel == self.channel:
+                        if revision is not None and source.revision != revision:
+                            raise errors.invalid_argument(
+                                "Track.write", "These notes come from different versions of this roll. Read it again."
+                            )
+                        revision = source.revision
                         normalized_notes[i] = schemas.EditedNote(
-                            **{k: getattr(note, k) for k in Note.model_fields}, index=index, original=original,
+                            **{k: getattr(note, k) for k in Note.model_fields},
+                            index=source.index, original=source.original,
                         )
+                # Filtering out the last note also drops the last NoteSource.
+                if revision is None and self._last_read and self._last_read[0] == target:
+                    revision = self._last_read[1]
         except ValidationError as exc:
             raise errors.invalid_argument("Track.write", str(exc)) from None
-        return target, normalized_notes, normalized_mode
+        return target, normalized_notes, normalized_mode, self._check._replace(revision=revision)
 
     def notes(self) -> list[Note]:
         """The notes on this track's pattern, read as fl's own description says: those in
         the song FL opened, with this session's writes applied."""
         target = Target(pattern=self.pattern, channel=self.channel)
-        return _from_roll(self.pattern, self.channel, self._fl._session.read_notes(target))
+        notes = self._fl._session.read_notes(target)
+        revision = roll_revision(notes)
+        self._last_read = target, revision
+        return _from_roll(self.pattern, self.channel, notes, revision)
 
 
 class Effect(MixerEffect):
     """One mixer effect, live: where it is (``mixer_track``, ``slot``), its ``plugin``, and its
     parameters through ``params()`` and ``set_param()``. fl.mixer[n].effect(slot), fl.mixer's ``effects`` and
-    Channel.load(effect preset).effect all give one."""
+    Channel.load(effect preset).effect all give one. If FL reports a different plugin
+    name in that slot, read the effect again before using its parameters."""
 
     _fl: FL = PrivateAttr()
 
@@ -1550,7 +1621,7 @@ class Effect(MixerEffect):
             args = _ParamsArgs(query=query, limit=limit)
         except ValidationError as exc:
             raise errors.invalid_argument("Effect.params", str(exc)) from None
-        return self._fl._session.effect_params(self.mixer_track, self.slot, query=args.query, limit=args.limit)
+        return self._fl._session.effect_params(self, query=args.query, limit=args.limit)
 
     def set_param(self, param: int | str, value: float | str) -> PluginParam:
         """Set a parameter by index or name to a normalized value (0..1). Returns FL's
@@ -1559,4 +1630,4 @@ class Effect(MixerEffect):
             args = _ParamSetArgs(param=param, value=value)
         except ValidationError as exc:
             raise errors.invalid_argument("Effect.set_param", str(exc)) from None
-        return self._fl._session.set_effect_param(self.mixer_track, self.slot, args.param, args.value)
+        return self._fl._session.set_effect_param(self, args.param, args.value)

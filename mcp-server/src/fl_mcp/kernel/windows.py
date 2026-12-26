@@ -23,9 +23,11 @@ import subprocess
 import sys
 import threading
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, ClassVar, Protocol
+from uuid import uuid4
 
 from fl_mcp.kernel.launch import KERNEL_JOB, JobLimits, Workspace, stock_dirs
 from fl_mcp.user_sounds import user_sample_dirs
@@ -123,6 +125,7 @@ class Win32(Protocol):
         appcontainer_sid: str,
         capabilities: Sequence[str],
         std_handles: tuple[int, int, int],
+        lifetime: ExitStack,
     ) -> tuple[int, int, int]:
         """Start suspended in the AppContainer; return (process, thread, pid)."""
         ...
@@ -168,11 +171,19 @@ class Win32KernelProcess:
     """The KernelProcess protocol over Win32 handles, closed once the kernel is reaped."""
 
     def __init__(
-        self, api: Win32, *, process: int, job: int, pid: int, pipes: tuple[IO[bytes], IO[bytes], IO[bytes]]
+        self,
+        api: Win32,
+        *,
+        process: int,
+        job: int,
+        pid: int,
+        pipes: tuple[IO[bytes], IO[bytes], IO[bytes]],
+        lifetime: ExitStack,
     ) -> None:
         self._api = api
         self._process = process
         self._job = job
+        self._lifetime = lifetime
         self._exit_code: int | None = None
         # kill (a shutdown thread) and reap (the waiting thread) must not race on the handles.
         self._lock = threading.Lock()
@@ -201,9 +212,8 @@ class Win32KernelProcess:
             if self._exit_code is not None:
                 return
             self._exit_code = self._api.exit_code(self._process)
-            self._api.terminate_job(self._job)  # the kernel is gone; take any orphaned child with it
-            self._api.close(self._process)
-            self._api.close(self._job)
+            with self._lifetime:
+                self._api.terminate_job(self._job)  # the kernel is gone; take any orphaned child with it
 
 
 @dataclass(frozen=True)
@@ -247,47 +257,43 @@ class AppContainerLauncher:
                 self.api.grant(workspace.work, sid, WORK_GRANT)
                 self.api.grant(workspace.renders, sid, RENDERS_GRANT)
                 self._granted.add(workspace.root)
-        job = self.api.create_job(limits)
-        pipes = [os.pipe() for _ in range(3)]
-        child_ends = (pipes[0][0], pipes[1][1], pipes[2][1])
-        parent_ends = (pipes[0][1], pipes[1][0], pipes[2][0])
-        process = None
-        try:
+        with ExitStack() as lifetime, ExitStack() as child, ExitStack() as parent:
+            job = self.api.create_job(limits)
+            lifetime.callback(self.api.close, job)
+            handles = []
+            streams = []
+            for mode in ("wb", "rb", "rb"):
+                read, write = os.pipe()
+                remote, local = (read, write) if mode == "wb" else (write, read)
+                child.callback(os.close, remote)
+                streams.append(parent.enter_context(os.fdopen(local, mode)))
+                handles.append(self.api.inheritable_handle(remote))
             process, thread, pid = self.api.create_process(
                 subprocess.list2cmdline(argv),
                 cwd=workspace.work,
                 env_block=env_block(env),
                 appcontainer_sid=sid,
                 capabilities=(INTERNET_CLIENT_SID,),
-                std_handles=(
-                    self.api.inheritable_handle(child_ends[0]),
-                    self.api.inheritable_handle(child_ends[1]),
-                    self.api.inheritable_handle(child_ends[2]),
-                ),
+                std_handles=(handles[0], handles[1], handles[2]),
+                lifetime=lifetime,
             )
+            lifetime.callback(self.api.close, process)
             try:
-                # Suspended until it is in the job, so no child it starts can escape it.
-                self.api.assign(job, process)
-                self.api.resume(thread)
-            finally:
-                self.api.close(thread)
-        except BaseException:
-            if process is not None:
+                with child.pop_all() as startup:
+                    startup.callback(self.api.close, thread)
+                    # Suspended until it is in the job, so no child it starts can escape it.
+                    self.api.assign(job, process)
+                    self.api.resume(thread)
+            except BaseException:
                 self.api.terminate_process(process)
-                self.api.close(process)
-            self.api.close(job)
-            for fd in parent_ends:
-                os.close(fd)
-            raise
-        finally:
-            for fd in child_ends:
-                os.close(fd)
-        streams = (
-            os.fdopen(parent_ends[0], "wb"),  # buffered: a write completes in full
-            os.fdopen(parent_ends[1], "rb"),
-            os.fdopen(parent_ends[2], "rb"),
-        )
-        return Win32KernelProcess(self.api, process=process, job=job, pid=pid, pipes=streams)
+                raise
+            result = Win32KernelProcess(
+                self.api, process=process, job=job, pid=pid,
+                pipes=(streams[0], streams[1], streams[2]),
+                lifetime=lifetime.pop_all(),
+            )
+            parent.pop_all()
+            return result
 
     def _grant_runtime(self, sid: str) -> None:
         """Make every file of the interpreter readable by the container, once per folder.
@@ -392,6 +398,15 @@ def job_limits(job: JobLimits) -> _ExtendedLimitInformation:
 # -- the real API (Windows only; constructed by WindowsPlatform) --------------------
 
 _PVOID = ctypes.c_void_p
+_station_lock = threading.Lock()  # SetProcessWindowStation is process-wide.
+
+
+class _SecurityAttributes(ctypes.Structure):
+    _fields_ = (("size", ctypes.c_uint32), ("descriptor", _PVOID), ("inherit", ctypes.c_int))
+
+
+class _UserObjectFlags(ctypes.Structure):
+    _fields_ = (("inherit", ctypes.c_int), ("reserved", ctypes.c_int), ("flags", ctypes.c_uint32))
 
 
 class _SidAndAttributes(ctypes.Structure):
@@ -502,6 +517,7 @@ class CtypesWin32:
         self._k32 = dll("kernel32", use_last_error=True)
         self._adv = dll("advapi32", use_last_error=True)
         self._env = dll("userenv", use_last_error=True)
+        self._user = dll("user32", use_last_error=True)
         u32, b, hr, p = ctypes.c_uint32, ctypes.c_int, ctypes.c_long, _PVOID
         pp = ctypes.POINTER(_PVOID)
         self._bind(
@@ -518,6 +534,16 @@ class CtypesWin32:
         self._bind(self._env, "DeriveAppContainerSidFromAppContainerName", hr, ctypes.c_wchar_p, pp)
         self._bind(self._adv, "ConvertSidToStringSidW", b, p, ctypes.POINTER(ctypes.c_wchar_p))
         self._bind(self._adv, "ConvertStringSidToSidW", b, ctypes.c_wchar_p, pp)
+        self._bind(
+            self._adv, "ConvertStringSecurityDescriptorToSecurityDescriptorW", b, ctypes.c_wchar_p, u32, pp, p
+        )
+        self._bind(self._user, "GetProcessWindowStation", p)
+        self._bind(self._user, "GetUserObjectInformationW", b, p, b, p, u32, p)
+        self._bind(self._user, "CreateWindowStationW", p, ctypes.c_wchar_p, u32, u32, p)
+        self._bind(self._user, "SetProcessWindowStation", b, p)
+        self._bind(self._user, "CloseWindowStation", b, p)
+        self._bind(self._user, "CreateDesktopW", p, ctypes.c_wchar_p, p, p, u32, u32, p)
+        self._bind(self._user, "CloseDesktop", b, p)
         self._bind(self._adv, "FreeSid", p, p)
         self._bind(self._adv, "GetNamedSecurityInfoW", u32, ctypes.c_wchar_p, ctypes.c_int, u32, pp, pp, pp, pp, pp)
         self._bind(self._adv, "GetAce", b, p, u32, pp)
@@ -661,6 +687,7 @@ class CtypesWin32:
         appcontainer_sid: str,
         capabilities: Sequence[str],
         std_handles: tuple[int, int, int],
+        lifetime: ExitStack,
     ) -> tuple[int, int, int]:
         sids = [self._sid(appcontainer_sid), *(self._sid(c) for c in capabilities)]
         attributes = None
@@ -689,6 +716,7 @@ class CtypesWin32:
                 )
             startup = _StartupInfoEx()
             startup.StartupInfo.cb = ctypes.sizeof(_StartupInfoEx)
+            startup.StartupInfo.lpDesktop = self._kernel_desktop(appcontainer_sid, lifetime)
             startup.StartupInfo.dwFlags = _STARTF_USESTDHANDLES
             startup.StartupInfo.hStdInput, startup.StartupInfo.hStdOutput, startup.StartupInfo.hStdError = (
                 std_handles
@@ -723,6 +751,55 @@ class CtypesWin32:
                 self._k32.DeleteProcThreadAttributeList(attributes)
             for sid in sids:
                 self._k32.LocalFree(sid)
+
+    def _kernel_desktop(self, sid: str, lifetime: ExitStack) -> str | None:
+        """USER32 (even via _ssl) cannot initialize on a service's default desktop.
+
+        Leave interactive sessions alone. Give each service kernel a private,
+        noninteractive station and desktop. Neither handle goes to the child.
+        Windows can bind them lazily, so keep both alive until the job ends.
+        """
+        user = self._user
+        with _station_lock, ExitStack() as descriptors:
+            original = user.GetProcessWindowStation()
+            self._check(original, "GetProcessWindowStation")
+            flags = _UserObjectFlags()
+            self._check(
+                user.GetUserObjectInformationW(original, 1, ctypes.byref(flags), ctypes.sizeof(flags), None),
+                "GetUserObjectInformationW(UOI_FLAGS)",
+            )
+            if flags.flags & 1:  # WSF_VISIBLE
+                return None
+
+            def access(mask: int) -> _SecurityAttributes:
+                # Protected DACL, owner and this package only. Low integrity applies
+                # to the new objects, never to anything on the host's station.
+                sddl = f"D:P(A;;GA;;;OW)(A;;{mask:#x};;;{sid})S:(ML;;NW;;;LW)"
+                sd = _PVOID()
+                self._check(
+                    self._adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl, 1, ctypes.byref(sd), None
+                    ),
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                )
+                descriptors.callback(self._k32.LocalFree, sd)
+                return _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), sd, False)
+
+            station_acl = access(0x20020)  # READ_CONTROL | WINSTA_ACCESSGLOBALATOMS
+            desktop_acl = access(0x81)  # DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS
+            name = "FLMCP-" + uuid4().hex
+            # CWF_CREATE_ONLY rejects collisions instead of opening someone else's station.
+            station = user.CreateWindowStationW(name, 1, 0x2037F, ctypes.byref(station_acl))
+            self._check(station, "CreateWindowStationW")
+            lifetime.callback(user.CloseWindowStation, station)
+            self._check(user.SetProcessWindowStation(station), "SetProcessWindowStation")
+            try:
+                desktop = user.CreateDesktopW("Default", None, None, 0, 0x201FF, ctypes.byref(desktop_acl))
+                self._check(desktop, "CreateDesktopW")
+                lifetime.callback(user.CloseDesktop, desktop)
+            finally:
+                self._check(user.SetProcessWindowStation(original), "restore process window station")
+            return name + "\\Default"
 
     def _sid(self, text: str) -> _PVOID:
         sid = _PVOID()

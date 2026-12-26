@@ -204,6 +204,9 @@ def build_profile(workspace: Workspace, runtime: Iterable[Path], stock: Iterable
 ; and the short sysctl list below; either alone let it through.
 (allow process-fork)
 (allow process-exec {programs})
+; Matplotlib probes fonts through system_profiler on a cold import. Its
+; services are unavailable here. Fail fast so it uses its bundled fonts.
+(deny process-exec (literal "/usr/sbin/system_profiler"))
 (deny process-info*)
 (allow process-info* (target same-sandbox))
 (allow signal (target same-sandbox))

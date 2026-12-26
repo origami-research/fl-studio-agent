@@ -25,6 +25,7 @@ from fl_mcp.schemas import (
     Channel,
     ChannelCheck,
     ChannelLevels,
+    ChannelRef,
     CheckResult,
     ControlResponse,
     MixerEffect,
@@ -48,6 +49,8 @@ from fl_mcp.store import Store
 class FakeControl:
     """Minimal control plane: records ops, flips transport state, fails on demand."""
 
+    announces_hello = False
+
     def __init__(self) -> None:
         self.playing = False
         self.ops: list[str] = []
@@ -66,6 +69,10 @@ class FakeControl:
 
 # A full mixer as mixer.trackCount reports it, the master included (test_session_routing_presets).
 MIXER_TRACK_COUNT = 127
+
+
+def _index(channel):
+    return channel.index if isinstance(channel, ChannelRef) else channel
 
 
 class FakeSession(FLSession):
@@ -93,6 +100,8 @@ class FakeSession(FLSession):
         self._patterns = [PatternInfo(number=1, name="Pattern 1", beats=16.0)]
 
     def _pattern(self, ref):
+        if isinstance(ref, PatternInfo):
+            ref = ref.number
         found = next((p for p in self._patterns if ref in (p.number, p.name)), None)
         if found is None:
             from fl_mcp import errors
@@ -119,7 +128,7 @@ class FakeSession(FLSession):
             )
         return found
 
-    def write_notes(self, target: Target, notes: list[Note], mode: NoteWriteMode) -> WriteResult:
+    def write_notes(self, target: Target, notes: list[Note], mode: NoteWriteMode, check=None) -> WriteResult:
         if self.fail_next_write is not None:
             exc, self.fail_next_write = self.fail_next_write, None
             raise exc
@@ -129,9 +138,6 @@ class FakeSession(FLSession):
         self.store.record_write(target, before, after, mode, "project-write", self._next_id)
         name = next((c.name for c in self._channels if c.index == target.channel), f"Channel {target.channel}")
         return WriteResult(wrote=len(notes), track=name, pattern=target.pattern, mode=mode, total=len(after))
-
-    def clear_notes(self, target: Target) -> WriteResult:
-        return self.write_notes(target, [], "replace")
 
     def read_notes(self, target: Target) -> list[Note]:
         return self.store.notes_at(target) or []
@@ -185,6 +191,7 @@ class FakeSession(FLSession):
         pan: float | None = None,
         pitch_semitones: int | None = None,
     ) -> ChannelLevels:
+        channel = _index(channel)
         self.level_calls.append((channel, volume, pan, pitch_semitones))
         return ChannelLevels(
             channel=channel,
@@ -215,12 +222,12 @@ class FakeSession(FLSession):
         )
 
     def effect_params(
-        self, mixer_track: int, slot: int, *, query: str | None = None, limit: int = 40
+        self, effect: MixerEffect, *, query: str | None = None, limit: int = 40
     ) -> list[PluginParam]:
-        return self.plugin_params(mixer_track, query=query, limit=limit)
+        return self.plugin_params(effect.mixer_track, query=query, limit=limit)
 
-    def set_effect_param(self, mixer_track: int, slot: int, param: int | str, value: float) -> PluginParam:
-        return self.set_plugin_param(mixer_track, param, value)
+    def set_effect_param(self, effect: MixerEffect, param: int | str, value: float) -> PluginParam:
+        return self.set_plugin_param(effect.mixer_track, param, value)
 
     @contextlib.contextmanager
     def _write_guard(self, action: str, *, record: bool = True) -> Iterator[None]:
@@ -388,9 +395,9 @@ class StudioFake(FakeSession):
         ]
 
     # -- notes
-    def write_notes(self, target, notes, mode):
+    def write_notes(self, target, notes, mode, check=None):
         self._written[(target.channel, target.pattern)] = target
-        result = super().write_notes(target, notes, mode)
+        result = super().write_notes(target, notes, mode, check)
         self._fit_pattern(target.pattern)
         return result
 
@@ -426,7 +433,7 @@ class StudioFake(FakeSession):
     def clear_pattern(self, pattern):
         number = self._pattern(pattern).number
         held = sorted(channel for (at, channel), notes in self.store.written().items() if at == number and notes)
-        return [self.clear_notes(Target(pattern=number, channel=channel)) for channel in held]
+        return [self.write_notes(Target(pattern=number, channel=channel), [], "replace") for channel in held]
 
     def rename_pattern(self, pattern, name):
         found = self._pattern(pattern)
@@ -452,6 +459,7 @@ class StudioFake(FakeSession):
     def automate(self, points, bar, param, channel, mixer_track, slot, pattern):
         from fl_mcp.schemas import AutomationTake, PlaylistClip
 
+        channel = _index(channel)
         target = f"mixer track {mixer_track} {param}" if channel is None else f"channel {channel} {param}"
         made = self._pattern(pattern) if pattern is not None else self.new_pattern(target)
         beats = max(points[-1].position, 1.0)
@@ -462,6 +470,7 @@ class StudioFake(FakeSession):
     def route_channel(self, channel, mixer_track):
         from fl_mcp.schemas import ChannelRoute
 
+        channel = _index(channel)
         self._rename(channel, mixer_track=mixer_track)
         return ChannelRoute(channel=channel, mixer_track=mixer_track)
 
@@ -485,6 +494,7 @@ class StudioFake(FakeSession):
     def set_preset(self, channel, preset):
         from fl_mcp.schemas import ChannelPreset
 
+        channel = _index(channel)
         names = self.presets(channel)
         index = preset if isinstance(preset, int) else next(i for i, n in enumerate(names) if preset.lower() in n.lower())
         self._rename(channel, name=names[index])
@@ -522,6 +532,7 @@ class StudioFake(FakeSession):
     def load_sound(self, channel, sound, kind):
         from fl_mcp.schemas import ChannelSound
 
+        channel = _index(channel)
         name = Path(sound).stem
         if kind == "preset" and "/Effects/" in sound:
             track = self._channels[channel].mixer_track
@@ -537,6 +548,7 @@ class StudioFake(FakeSession):
     def load_audio(self, channel, name, audio):
         from fl_mcp.schemas import ChannelSound
 
+        channel = _index(channel)
         self._rename(channel, name=Path(name).stem)
         return ChannelSound(channel=channel, kind="sample", sound=name, name=Path(name).stem)
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import plistlib
 import struct
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -235,6 +236,18 @@ def test_arm64_slice_thin_and_fat(tmp_path):
     assert S.arm64_slice(fat_path) == thin
 
 
+@pytest.mark.parametrize("case", ["truncated", "bounds", "identity", "duplicate"])
+def test_rejects_inconsistent_universal_binary(case, tmp_path):
+    payload = _thin_arm64(b"payload") if case != "identity" else b"not arm64"
+    count = 2 if case == "duplicate" else 1
+    header = struct.pack(">II", 0xCAFEBABE, count)
+    arch = struct.pack(">IIIII", 0x0100000C, 0, 128, len(payload) + int(case == "bounds"), 0)
+    path = tmp_path / "fixture"
+    path.write_bytes(header if case == "truncated" else (header + arch * count).ljust(128, b"x") + payload)
+    with pytest.raises(S.ScrapeError):
+        S.arm64_slice(path)
+
+
 def test_arm64_slice_rejects_non_macho(tmp_path):
     path = tmp_path / "noise.bin"
     path.write_bytes(b"this is not a mach-o image")
@@ -278,6 +291,33 @@ def test_discover_requires_new_bundle_identity_and_drops_unverified_live_claims(
     monkeypatch.setattr(S, "scrape", lambda _: _fake_result(bound=None))
     with pytest.raises(S.ScrapeError, match="dispatcher facts"):
         discover.scrape_into(base, library)
+
+
+def test_missing_dispatcher_is_not_inherited_even_for_the_same_digest(tmp_path, monkeypatch):
+    base = parse_profile(packaged_profiles()[PACKAGED_NAME])
+    library = tmp_path / "Contents/Libs/FLEngine_x64.dylib"
+    library.parent.mkdir(parents=True)
+    (library.parent.parent / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "26.1.5.5384"}))
+    partial = replace(_fake_result(bound=None), dylib_sha256=base.meta.engine_dylib_sha256)
+    monkeypatch.setattr(S, "scrape", lambda _: partial)
+    with pytest.raises(S.ScrapeError, match="dispatcher facts"):
+        discover.scrape_into(base, library)
+
+
+def test_cli_never_merges_another_engines_facts_or_prints_inherited_permissions(tmp_path, monkeypatch, capsys):
+    library = tmp_path / "Contents/Libs/FLEngine_x64.dylib"
+    library.parent.mkdir(parents=True)
+    library.touch()
+    (library.parent.parent / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "26.1.5.5384"}))
+    stored = tmp_path / "saved.json"
+    prior = json.dumps(packaged_profiles()[PACKAGED_NAME])
+    stored.write_text(prior)
+    monkeypatch.setattr(S, "scrape", lambda _: _fake_result())
+    assert S.main(["--dylib", str(library), "--merge", str(stored)]) == 1
+    assert stored.read_text() == prior
+    assert S.main(["--dylib", str(library)]) == 0
+    raw = json.loads(capsys.readouterr().out)
+    assert "capabilities" not in raw and raw["dylib_sha256"] == _fake_result().dylib_sha256
 
 
 def test_merge_updates_scraper_blocks_only():
