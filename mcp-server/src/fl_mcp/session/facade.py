@@ -22,7 +22,7 @@ from typing import Any
 from fl_mcp import errors, flp, scene, stem_model
 from fl_mcp import sounds as stock_sounds
 from fl_mcp.audio import decode_audio
-from fl_mcp.audio_stream import AudioChunk, AudioEndpoint
+from fl_mcp.audio_stream import AudioEndpoint
 from fl_mcp.contract import (
     ENV_AGENT_PROJECT,
     ENV_SPOOL_ROOT,
@@ -280,7 +280,7 @@ class FLSession:
     @property
     def caps(self) -> Capabilities:
         """Fresh per-op evidence; route() consumes it once per operation."""
-        return detect(self.link, self.transport, self.project, self.profile, clock=self._clock)
+        return detect(self.link, self.profile, clock=self._clock)
 
     def prewarm(self) -> None:
         """Prime only the Bridge breaker. Channel selection is per operation,
@@ -337,7 +337,7 @@ class FLSession:
             return
         endpoint = AudioEndpoint(root)
         try:
-            endpoint.start(publish=False)
+            endpoint.start()
             with self._transport_use():
                 command = self.transport.send("stream_start", port=endpoint.udp_port)
                 response = self.transport.await_response(command, timeout=_AUDIO_STREAM_RESPONSE_TIMEOUT_SECONDS)
@@ -462,40 +462,6 @@ class FLSession:
         """One play per stem, the whole set under one write guard, like one render."""
         with self._write_guard("render_wav"):
             return controls.render_stems(self, output, by, start_bar=start_bar, bars=bars, channels=channels)
-
-    @contextmanager
-    def audio_stream(self) -> Iterator[Iterator[AudioChunk]]:
-        """Yield live master-mix chunks; every gap remains visible in metadata."""
-        if self.session_spool_root is None:
-            raise errors.ToolError(
-                "audio_stream_unavailable",
-                "Live audio streaming is only available during a match.",
-                "Use fl.render() to record the mix instead.",
-            )
-        self._require_supported_build("audio_stream")
-        endpoint = AudioEndpoint(self.session_spool_root)
-        endpoint.start(publish=False)
-        with self._transport_use():
-            command = self.transport.send("stream_start", port=endpoint.udp_port)
-            response = self.transport.await_response(command, timeout=5)
-        if not response.ok:
-            endpoint.close()
-            raise errors.ToolError(
-                "audio_stream_unavailable",
-                "FL Studio could not start streaming audio.",
-                "Wait a moment and retry, or use fl.render() to record the mix.",
-                retryable=True,
-            )
-        endpoint.publish(response.sample_rate or 44_100)
-        try:
-            yield endpoint.chunks()
-        finally:
-            try:
-                with self._transport_use():
-                    command = self.transport.send("stream_stop")
-                    self.transport.await_response(command, timeout=5)
-            finally:
-                endpoint.close()
 
     def save_project(self) -> int | None:
         with self._write_guard("save_project"):
@@ -846,11 +812,7 @@ class FLSession:
         snap = self.snapshot()
         channels = state.named_channels(snap.channels)
         guide = self.project_guide([c.name for c in channels])
-        clips = (
-            self._playlist_from_rows(scene.clips_from_project(project_state))
-            if hasattr(self, "_placed")
-            else self.playlist()
-        )
+        clips = self._playlist_from_rows(scene.clips_from_project(project_state))
         return SceneSummary.model_validate(
             scene.summarize(
                 scene.rows_from_notes(self.all_notes(project_state)),

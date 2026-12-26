@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from fl_mcp import errors, flp
 from fl_mcp.contract import FLLicense
@@ -31,6 +31,7 @@ from .detect import (
     BRIDGE_HEARTBEAT_FILE,
     BRIDGE_HEARTBEAT_FRESH_SECONDS,
     BRIDGE_PROTO,
+    Heartbeat,
     heartbeat_live,
     read_heartbeat,
 )
@@ -97,16 +98,8 @@ def tempo(session: FLSession) -> float:
 
 def mixer_tracks(session: FLSession) -> list[MixerTrack]:
     """The controller's ``state.mixer``: the tracks in use, their effects and sends."""
-    payload = session.link.call("state.mixer", timeout=SNAPSHOT_TIMEOUT_SECONDS)
-    try:
-        if isinstance(payload, dict):
-            rows = payload["tracks"]
-            session._mixer_track_total = int(payload["total"])
-        else:
-            rows = payload
-            session._mixer_track_total = None
-    except (KeyError, TypeError, ValueError) as exc:
-        raise errors.fl_api_error("state.mixer", f"malformed mixer payload ({exc!r})") from exc
+    rows = session.link.call("state.mixer", timeout=SNAPSHOT_TIMEOUT_SECONDS)
+    session._mixer_track_total = None
     try:
         return [
             MixerTrack(
@@ -137,50 +130,18 @@ def patterns(session: FLSession) -> list[PatternInfo]:
     (16th steps, four to a beat). patternCount counts only patterns that are not empty
     (box run 2026-11-03: 0 on a fresh song, 1 once pattern 1 had notes), and they need not
     be numbered from 1, so the numbers are found by skipping empty ones."""
+    payload = session.link.call("state.patterns", timeout=SNAPSHOT_TIMEOUT_SECONDS)
     try:
-        return _patterns_from_composite(session.link.call("state.patterns", timeout=SNAPSHOT_TIMEOUT_SECONDS))
-    except errors.ToolError as exc:
-        if exc.category != "fl_api_error" or (
-            "has no 'state.patterns'" not in exc.message and "no handler for state.patterns" not in exc.message
-        ):
-            raise
-    return _patterns_legacy(session)
-
-
-def _patterns_from_composite(payload: Any) -> list[PatternInfo]:
-    try:
-        rows = payload["patterns"] if isinstance(payload, dict) else payload
         return [
             PatternInfo(
                 number=int(row["number"]),
                 name=str(row["name"]),
                 beats=float(row["length_beats"]),
             )
-            for row in rows
+            for row in payload["patterns"]
         ]
     except (KeyError, TypeError, ValueError) as exc:
         raise errors.fl_api_error("state.patterns", f"malformed patterns payload ({exc!r})") from exc
-
-
-def _patterns_legacy(session: FLSession) -> list[PatternInfo]:
-    count = controls._live_int(session, "patterns.patternCount")
-    last = controls._live_int(session, "patterns.patternMax")
-    selected = controls._live_int(session, "patterns.patternNumber")
-    found: list[int] = []
-    n = 1
-    while len(found) < count and n <= last:
-        if not session.link.call("patterns.isPatternDefault", [n]):
-            found.append(n)
-        n += 1
-    numbers = set(found) | ({selected} if 1 <= selected <= last else set())
-    return [
-        PatternInfo(
-            number=n,
-            name=str(session.link.call("patterns.getPatternName", [n])),
-            beats=controls._live_int(session, "patterns.getPatternLength", [n]) / controls.FL_STEPS_PER_BEAT,
-        )
-        for n in sorted(numbers)
-    ]
 
 
 def snapshot(session: FLSession) -> SessionState:
@@ -531,16 +492,15 @@ NO_BRIDGE_FIX = (
 )
 
 
-def _stream_detail(heartbeat: object) -> str | None:
+def _stream_detail(heartbeat: Heartbeat) -> str | None:
     """Keep stream observability in doctor without changing its published shape."""
-    streaming = getattr(heartbeat, "streaming", None)
-    if streaming is None:
+    if heartbeat.streaming is None:
         return None
-    chunks = getattr(heartbeat, "stream_chunks_sent", None)
-    drops = getattr(heartbeat, "stream_chunks_dropped", None)
-    rate = getattr(heartbeat, "stream_sample_rate", None)
-    state = "streaming" if streaming else "not streaming"
-    return f"live audio {state}; chunks={chunks or 0}, drops={drops or 0}, sample_rate={rate or 0}"
+    state = "streaming" if heartbeat.streaming else "not streaming"
+    return (
+        f"live audio {state}; chunks={heartbeat.stream_chunks_sent or 0}, "
+        f"drops={heartbeat.stream_chunks_dropped or 0}, sample_rate={heartbeat.stream_sample_rate or 0}"
+    )
 
 
 def _project_file_status(session: FLSession) -> PlaneStatus:

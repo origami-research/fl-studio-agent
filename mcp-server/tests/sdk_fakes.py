@@ -387,6 +387,9 @@ class StudioFake(FakeSession):
     def playlist(self):
         return list(self._clips)
 
+    def _playlist_from_rows(self, rows):
+        return self.playlist()
+
     def scene_rolls(self, patterns=None, channel=None):
         return [
             (p, c, notes)

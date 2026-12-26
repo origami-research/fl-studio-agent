@@ -1,17 +1,14 @@
-"""Typed platform seam, deliberately unconnected to session behavior."""
+"""The operating-system adapters the session and server start from."""
 
 from __future__ import annotations
 
-import json
 import os
-import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from fl_mcp.core.carriers.wire import MidiControl, windows_midi_control
-from fl_mcp.fl import paths, process
 from fl_mcp.kernel.launch import Launcher, PosixLauncher
 from fl_mcp.kernel.seatbelt import SeatbeltLauncher
 
@@ -37,33 +34,6 @@ class BrokerEndpoint:
     port_file: Path
 
 
-@dataclass(frozen=True)
-class FLInstall:
-    """Authoritative FL locations known to a concrete platform adapter."""
-
-    executable: Path
-    settings_dirs: tuple[Path, ...]
-    app_data_root: Path
-    templates_dir: Path | None = None
-    data_dir: Path | None = None
-    native_plugin_dir: Path | None = None
-    engine_image: Path | None = None
-
-
-class ProcessSweep(Protocol):
-    """Exact-image FL process operations owned by one platform adapter."""
-
-    def pids(self) -> list[int]: ...
-
-    def is_running(self) -> bool: ...
-
-    def kill(self) -> None: ...
-
-    def kill_pid(self, pid: int) -> bool: ...
-
-    def launch(self, project: Path, *, spool_root: Path | None = None) -> int | None: ...
-
-
 @runtime_checkable
 class Platform(Protocol):
     """OS-owned capabilities needed by the runtime boundary."""
@@ -72,45 +42,13 @@ class Platform(Protocol):
 
     def broker_endpoint(self) -> BrokerEndpoint: ...
 
-    def fl_install(self) -> FLInstall: ...
-
-    def sweep_fl(self) -> ProcessSweep: ...
-
     def kernel_launcher(self) -> Launcher:
         """How the run kernel starts; on a production OS this is its security boundary (docs/38)."""
         ...
 
 
-@dataclass(frozen=True)
-class _ExistingProcessSweep:
-    """Compatibility-free adapter over the current canonical process helpers."""
-
-    def pids(self) -> list[int]:
-        return process.fl_pids()
-
-    def is_running(self) -> bool:
-        return process.fl_process_running()
-
-    def kill(self) -> None:
-        process.fl_kill()
-
-    def kill_pid(self, pid: int) -> bool:
-        return process.fl_kill_pid(pid)
-
-    def launch(self, project: Path, *, spool_root: Path | None = None) -> int | None:
-        return process.launch_fl(project, spool_root=spool_root)
-
-
-def _existing_install() -> FLInstall:
-    return FLInstall(
-        executable=paths.fl_app(),
-        settings_dirs=tuple(paths.fl_settings_dirs()),
-        app_data_root=paths.app_data_root(),
-    )
-
-
 class MacPlatform:
-    """macOS adapter backed by the existing, still-unmoved helpers."""
+    """CoreMIDI virtual ports and the Seatbelt sandbox."""
 
     def control_factory(self) -> Callable[[], "ControlCarrier"]:
         return MidiControl
@@ -120,12 +58,6 @@ class MacPlatform:
 
         return default_endpoint()
 
-    def fl_install(self) -> FLInstall:
-        return _existing_install()
-
-    def sweep_fl(self) -> ProcessSweep:
-        return _ExistingProcessSweep()
-
     def kernel_launcher(self) -> Launcher:
         value = os.environ.get(ENV_KERNEL_UNCONFINED, "0")
         if value not in ("0", "1"):
@@ -134,7 +66,7 @@ class MacPlatform:
 
 
 class WindowsPlatform:
-    """Windows adapter; helpers delegate now, host-only seams land later."""
+    """Provisioned MIDI ports and the AppContainer sandbox."""
 
     def control_factory(self) -> Callable[[], "ControlCarrier"]:
         return windows_midi_control
@@ -144,67 +76,12 @@ class WindowsPlatform:
 
         return default_endpoint()
 
-    def fl_install(self) -> FLInstall:
-        return _existing_install()
-
-    def sweep_fl(self) -> ProcessSweep:
-        return _WindowsProcessSweep()
-
     def kernel_launcher(self) -> Launcher:
         # Only the host creates the AppContainer. Loading its Win32 bindings
         # inside the confined child can fail before that child reports Ready.
         from fl_mcp.kernel.windows import AppContainerLauncher, CtypesWin32, icacls_path
 
         return AppContainerLauncher(CtypesWin32(icacls_path(os.environ)))
-
-
-class _WindowsProcessSweep:
-    """Windows ownership is exact FL64.exe plus the launched project marker."""
-
-    def __init__(self) -> None:
-        self._project: Path | None = None
-
-    def pids(self) -> list[int]:
-        if self._project is None:
-            return []
-        # VERIFY-ON-WINDOWS: Get-CimInstance availability and CommandLine access
-        # on the hosting account. The marker is never used without exact image name.
-        script = "Get-CimInstance Win32_Process -Filter \"Name='FL64.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
-        try:
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True, timeout=3
-            )
-            rows = json.loads(result.stdout or "[]")
-        except (OSError, subprocess.SubprocessError, ValueError):
-            return []
-        if isinstance(rows, dict):
-            rows = [rows]
-        marker = str(self._project)
-        return [
-            int(row["ProcessId"])
-            for row in rows
-            if marker in str(row.get("CommandLine", "")) and str(row.get("ProcessId", "")).isdigit()
-        ]
-
-    def is_running(self) -> bool:
-        return bool(self.pids())
-
-    def kill(self) -> None:
-        for pid in self.pids():
-            self.kill_pid(pid)
-
-    def kill_pid(self, pid: int) -> bool:
-        if pid not in self.pids():
-            return False
-        try:
-            subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"], timeout=5)
-        except (OSError, subprocess.SubprocessError):
-            return False
-        return True
-
-    def launch(self, project: Path, *, spool_root: Path | None = None) -> int | None:
-        self._project = project
-        return process.launch_fl(project, spool_root=spool_root)
 
 
 class UnsupportedPlatform:
@@ -222,12 +99,6 @@ class UnsupportedPlatform:
         self._unsupported()
 
     def broker_endpoint(self) -> BrokerEndpoint:
-        self._unsupported()
-
-    def fl_install(self) -> FLInstall:
-        self._unsupported()
-
-    def sweep_fl(self) -> ProcessSweep:
         self._unsupported()
 
     def kernel_launcher(self) -> Launcher:

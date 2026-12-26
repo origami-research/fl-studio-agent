@@ -9,15 +9,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import queue
 import select
 import socket
 import struct
 import threading
 import time
 import wave
-from collections.abc import Iterator, Sequence
-from contextlib import suppress
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -61,7 +59,6 @@ class AudioEndpoint:
         self._tcp.bind(("127.0.0.1", 0))
         self._tcp.listen()
         self._tcp.settimeout(0.1)
-        self._chunks: queue.Queue[AudioChunk] = queue.Queue(maxsize=256)
         self._clients: list[socket.socket] = []
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="fl-mcp-audio", daemon=True)
@@ -74,12 +71,10 @@ class AudioEndpoint:
     def tcp_port(self) -> int:
         return int(self._tcp.getsockname()[1])
 
-    def start(self, *, publish: bool = True, sample_rate: int = 44_100) -> None:
+    def start(self) -> None:
         """Start receiving. ``publish`` follows a successful Bridge start."""
         self.spool_root.mkdir(parents=True, exist_ok=True)
         self._thread.start()
-        if publish:
-            self.publish(sample_rate)
 
     def publish(self, sample_rate: int) -> None:
         """Atomically publish the listener after the Bridge accepted its port."""
@@ -100,13 +95,6 @@ class AudioEndpoint:
         self._udp.close()
         self._tcp.close()
         (self.spool_root / "bridge_audio.json").unlink(missing_ok=True)
-
-    def chunks(self, timeout: float = 1.0) -> Iterator[AudioChunk]:
-        while not self._stop.is_set():
-            try:
-                yield self._chunks.get(timeout=timeout)
-            except queue.Empty:
-                continue
 
     def _run(self) -> None:
         # One select over both sockets: a blocking accept-with-timeout in front of
@@ -133,8 +121,6 @@ class AudioEndpoint:
             chunk = AudioChunk.parse(packet)
             if chunk is None:
                 continue
-            with suppress(queue.Full):
-                self._chunks.put_nowait(chunk)
             wire = chunk.wire()
             alive: list[socket.socket] = []
             for client in self._clients:

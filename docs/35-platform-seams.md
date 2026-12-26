@@ -132,16 +132,14 @@ Lockfile wheel names are packaging metadata rather than platform behavior, and a
 
 ## Boundary design
 
-Add `fl_mcp.platform` as the only runtime module that imports `sys.platform` and owns concrete operating-system adapters. Step 1 creates this package only. Nothing calls it yet, so it changes no session behavior.
+Add `fl_mcp.platform` as the only runtime module that imports `sys.platform` and owns concrete operating-system adapters. `create_session` and the server resolve it once with `platform_for(sys.platform)`.
 
-Keep `fl_mcp.fl.paths` and `fl_mcp.fl.process` as compatibility-free implementation details until their callers move behind the boundary. Use a `Protocol` so callers can use a small typed fake without patching module-global platform state.
+Use a `Protocol` so callers can use a small typed fake without patching module-global platform state.
 
 ```python
 class Platform(Protocol):
     def control_factory(self) -> Callable[[], ControlCarrier]: ...
     def broker_endpoint(self) -> BrokerEndpoint: ...
-    def fl_install(self) -> FLInstall: ...
-    def sweep_fl(self) -> ProcessSweep: ...
     def kernel_launcher(self) -> Launcher: ...
 ```
 
@@ -149,11 +147,11 @@ class Platform(Protocol):
 
 `BrokerEndpoint` is one immutable TCP-loopback value object for every platform: `host="127.0.0.1"`, ephemeral `port`, 128-bit `token`, and `port_file` for discovery. It owns bind, connect, stale-endpoint cleanup, and its identifier, so neither broker side imports `AF_UNIX`. This is the existing proven pattern in `core/carriers/udp.py` and `bridge_udp.json`: one code path, no 104-character socket-path limit, and no Node pipe semantics to preserve because the broker is Python-only. Delete the AF_UNIX endpoint rather than retaining it beside a named pipe. Named pipes are not a target.
 
-`FLInstall` returns the authoritative executable, settings directories, templates directory, data directory, native plugin directory, engine image when supported, and app-data root. `ProcessSweep` lists exact FL process identities, kills either all listed processes or one confirmed PID, reports whether FL is running, and launches a project.
+FL's locations stay in `fl_mcp.fl.paths` and its processes in `fl_mcp.fl.process`; each has one implementation.
 
-`MacPlatform` delegates to the existing CoreMIDI factory, app-bundle resolver, plist executable lookup, exact `pgrep -x`, exact-PID signals, and direct executable spawning. `WindowsPlatform` opens provisioned loopMIDI names, uses the same authenticated loopback-TCP broker endpoint, resolves `FL64.exe`, and scopes process teardown to its launched project marker. Unsupported platforms raise a typed, actionable error on use.
+`MacPlatform` creates CoreMIDI virtual ports. `WindowsPlatform` opens provisioned loopMIDI names. Both use the same authenticated loopback-TCP broker endpoint. Unsupported platforms raise a typed, actionable error on use.
 
-Later, `create_session` receives an optional `platform: Platform | None = None`, resolves `platform_for(sys.platform)` once when absent, and injects the endpoint and control factory. `FLSession` stores no OS name. `FLMCP_SPOOL_ROOT` remains an OS-neutral routing decision.
+`create_session` receives an optional `platform: Platform | None = None`, resolves `platform_for(sys.platform)` once when absent, and injects the endpoint and control factory. `FLSession` stores no OS name. `FLMCP_SPOOL_ROOT` remains an OS-neutral routing decision.
 
 ### MIDI wire decision
 

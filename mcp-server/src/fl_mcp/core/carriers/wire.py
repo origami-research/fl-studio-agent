@@ -29,7 +29,7 @@ import secrets
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -98,13 +98,12 @@ class MidiControl:
         self._midi_error = rtmidi.RtMidiError
         self._call_lock = threading.Lock()  # serializes send_request round trips
         self._lock = threading.Lock()  # port writes
-        self._state_lock = threading.Lock()  # pending/responses/events/listeners across C callback & worker threads
+        self._state_lock = threading.Lock()  # pending/responses/events across C callback & worker threads
         self._pending: dict[int, _Pending] = {}
         self._closed = False
         self.orphan_replies = 0
         self.duplicate_replies = 0
         self._events: deque[dict[str, Any]] = deque(maxlen=EVENT_BUFFER_SIZE)
-        self._event_listeners: list[Callable[[dict[str, Any]], None]] = []
         self._reassembler = Reassembler()
         self._dropped_frames = 0
         self._hello: HelloEvent | None = None
@@ -275,10 +274,6 @@ class MidiControl:
             raise control_plane_unavailable("hello", timeout)
         return hello
 
-    def add_event_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
-        with self._state_lock:
-            self._event_listeners.append(fn)
-
     def drain_events(self) -> list[dict[str, Any]]:
         with self._state_lock:
             events = list(self._events)
@@ -341,7 +336,6 @@ class MidiControl:
             if self._closed:
                 return
             self._events.append(reassembled)
-            listeners = list(self._event_listeners)
         if reassembled.get("op") == "hello":
             try:
                 hello = HelloEvent.model_validate(reassembled)
@@ -353,11 +347,6 @@ class MidiControl:
                     return
                 self._hello = hello
                 self._hello_event.set()
-        for fn in listeners:
-            try:
-                fn(reassembled)
-            except Exception:  # U3: an escaping listener would cross the C boundary
-                log.exception("event listener failed on %r", reassembled.get("op"))
 
     def _correlate(self, response: dict[str, Any]) -> None:
         """Match a response frame to its pending request by id."""

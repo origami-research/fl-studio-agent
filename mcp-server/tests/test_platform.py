@@ -1,4 +1,4 @@
-"""Step-1 proofs for the unconnected platform boundary (docs/35)."""
+"""The platform boundary (docs/35)."""
 
 from __future__ import annotations
 
@@ -14,11 +14,9 @@ from fl_mcp.kernel.seatbelt import SeatbeltLauncher
 from fl_mcp.kernel.windows import AppContainerLauncher
 from fl_mcp.platform import (
     BrokerEndpoint,
-    FLInstall,
     MacPlatform,
     Platform,
     PlatformUnsupportedError,
-    ProcessSweep,
     UnsupportedPlatform,
     WindowsPlatform,
     platform_for,
@@ -37,7 +35,7 @@ def test_platform_for_dispatches_only_supported_platforms(sys_platform, expected
 
 def test_unsupported_platform_names_the_platform_and_remedy():
     with pytest.raises(PlatformUnsupportedError, match="'linux'; use darwin or win32"):
-        platform_for("linux").fl_install()
+        platform_for("linux").control_factory()
 
 
 def test_kernel_child_does_not_import_host_only_dependencies():
@@ -77,35 +75,12 @@ def test_a_mac_developer_can_opt_out_of_the_sandbox_and_nothing_else_does(monkey
         MacPlatform().kernel_launcher()
 
 
-class _FakeSweep:
-    def pids(self) -> list[int]:
-        return []
-
-    def is_running(self) -> bool:
-        return False
-
-    def kill(self) -> None:
-        return None
-
-    def kill_pid(self, pid: int) -> bool:
-        return False
-
-    def launch(self, project: Path, *, spool_root: Path | None = None) -> None:
-        return None
-
-
 class _FakePlatform:
     def control_factory(self) -> Callable[[], ControlCarrier]:
         raise AssertionError("The fake is a type-checking proof, not a live carrier.")
 
     def broker_endpoint(self) -> BrokerEndpoint:
         return BrokerEndpoint("127.0.0.1", 1234, "a" * 32, Path("broker.json"))
-
-    def fl_install(self) -> FLInstall:
-        return FLInstall(Path("FL"), (), Path("data"))
-
-    def sweep_fl(self) -> ProcessSweep:
-        return _FakeSweep()
 
     def kernel_launcher(self) -> Launcher:
         return PosixLauncher()
@@ -124,32 +99,3 @@ def test_darwin_platform_marker_runs_only_on_darwin():
 @pytest.mark.platform("win32")
 def test_windows_platform_marker_runs_only_on_windows():
     assert isinstance(platform_for("win32"), WindowsPlatform)
-
-
-def test_windows_sweep_kills_only_the_project_marked_fl_tree(monkeypatch, tmp_path):
-    import subprocess
-
-    import fl_mcp.platform.runtime as runtime
-
-    project = tmp_path / "ours.flp"
-    calls: list[list[str]] = []
-
-    def run(args, **_kwargs):
-        calls.append(args)
-        if args[0] == "powershell":
-            return subprocess.CompletedProcess(
-                args,
-                0,
-                '[{"ProcessId":11,"CommandLine":"FL64.exe '
-                + str(project)
-                + '"},{"ProcessId":12,"CommandLine":"FL64.exe other.flp"}]',
-            )
-        return subprocess.CompletedProcess(args, 0, "")
-
-    monkeypatch.setattr(runtime.subprocess, "run", run)
-    monkeypatch.setattr(runtime.process, "launch_fl", lambda path, spool_root=None: 11)
-    sweep = WindowsPlatform().sweep_fl()
-    assert sweep.launch(project) == 11
-    sweep.kill()
-    assert ["taskkill", "/PID", "11", "/F", "/T"] in calls
-    assert ["taskkill", "/PID", "12", "/F", "/T"] not in calls

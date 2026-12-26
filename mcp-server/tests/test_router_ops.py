@@ -77,7 +77,7 @@ def caps(**overrides):
     return SimpleNamespace(**base)
 
 
-TARGET = Target(pattern=1, channel=0, track=0)
+TARGET = Target(pattern=1, channel=0)
 
 # -- THE table: every op kind x evidence -> lane. expected None = no lane can
 # serve (route raises). verdict None = the ping gate must never fire.
@@ -173,7 +173,6 @@ def test_route_fits_the_real_session_evidence_and_breaker():
 
     evidence = Capabilities(
         bridge_live=True,
-        bridge_pattern=None,
         bridge_channel=0,
         profile=NO_TARGETING,
         bridge_heartbeat_at=12345.0,

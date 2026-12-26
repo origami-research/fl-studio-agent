@@ -25,8 +25,6 @@ ENV_PROJECT = ENV_AGENT_PROJECT
 ENV_SPOOL = ENV_SPOOL_ROOT
 MARKER_FILE = ".fl-mcp-dev-session.json"
 READY_TIMEOUT_SECONDS = 120.0
-# The broker caps one control request at 60 s; wait for hello in bounded slices.
-HELLO_SLICE_SECONDS = 30.0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

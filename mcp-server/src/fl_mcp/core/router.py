@@ -23,6 +23,7 @@ from enum import Flag, auto
 from typing import Any, Literal, Protocol
 
 from fl_mcp import errors
+from fl_mcp.schemas import Target
 
 from .provenance import CapabilityTag, register
 
@@ -58,19 +59,6 @@ def satisfied(requires: Capability, provided: Capability) -> bool:
 # wire's AddNotesArgs carries the same values). Same literal as
 # schemas.NoteWriteMode - the "Note" prefix there is historical.
 Mode = Literal["merge", "replace"]
-
-
-@dataclass(frozen=True)
-class Target:
-    """A coordinate in the project. An op sets the axes that exist for it:
-    notes at (pattern, channel), levels/params at a channel, mixer
-    at a track, playlist at the arrangement (no axes). Routing reads only
-    ``channel`` (the one evidence-gated axis); lanes and formats read the
-    rest."""
-
-    pattern: int | None = None
-    channel: int | None = None
-    track: int | None = None
 
 
 @dataclass(frozen=True)

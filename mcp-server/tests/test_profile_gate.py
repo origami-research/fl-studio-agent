@@ -172,9 +172,6 @@ def test_windows_session_checks_the_pair_before_writing(tmp_path, monkeypatch, i
         monkeypatch.setattr("fl_mcp.session.facade.AudioEndpoint", lambda _: pytest.fail("started audio"))
         session._start_audio_stream(1234)
         assert session._audio_stream_stop.is_set()
-        with pytest.raises(errors.ToolError) as refused, session.audio_stream():
-            pytest.fail("streamed audio")
-        assert refused.value.category == "unsupported_fl_build"
 
 
 def test_rejected_session_never_prewarms_or_starts_a_stream_worker(monkeypatch, tmp_path):

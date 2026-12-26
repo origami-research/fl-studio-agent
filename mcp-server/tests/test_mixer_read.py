@@ -105,21 +105,26 @@ def test_the_mixer_track_count_is_fls_own():
 def test_the_patterns_are_the_ones_holding_something_plus_the_selected_one():
     """patternCount counts only patterns that are not empty (box, 2026-11-03), and they need
     not be numbered from 1: here 3 and 5 hold notes, 1 is selected and still empty."""
+    asked = []
+
+    def is_default(args):
+        asked.append(args[0])
+        return args[0] not in (3, 5)
+
     handlers = {
         "patterns.patternCount": lambda args: 2,
         "patterns.patternMax": lambda args: 999,
         "patterns.patternNumber": lambda args: 1,
-        "patterns.isPatternDefault": lambda args: args[0] not in (3, 5),
+        "patterns.isPatternDefault": is_default,
         "patterns.getPatternName": lambda args: f"Pattern {args[0]}",
         "patterns.getPatternLength": lambda args: {1: 16, 3: 64, 5: 32}[args[0]],  # 16th steps
     }
-    control = FakeControl(hello=HELLO, handlers=handlers)
-    session, _ = make_session(control=control)
+    session, _ = make_session(control=FakeControl(hello=HELLO, handlers=handlers))
 
     assert session.patterns() == [PatternInfo(number=1, name="Pattern 1", beats=4.0),
                                   PatternInfo(number=3, name="Pattern 3", beats=16.0),
                                   PatternInfo(number=5, name="Pattern 5", beats=8.0)]
-    assert len([op for op, _ in control.calls if op == "patterns.isPatternDefault"]) == 5  # stops at the last one
+    assert asked == [1, 2, 3, 4, 5]  # stops at the last one
 
 
 def test_the_playlist_is_the_opened_songs_clips(monkeypatch, tmp_path):

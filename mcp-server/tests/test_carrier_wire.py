@@ -549,14 +549,12 @@ def test_chunked_response_is_correlated_not_dropped(rig):
 
 def test_chunked_event_still_routes_as_an_event(rig):
     control, midi_in, _midi_out = rig
-    seen: list[dict] = []
-    control.add_event_listener(seen.append)
     fields = {"op": "refresh", "detail": "y" * 2000}
     frames = list(encode_message(TYPE_EVENT, fields, msg_id=7))
     assert len(frames) > 1
     for frame in frames:
         midi_in.deliver(frame)
-    assert seen == [fields]
+    assert control.drain_events() == [fields]
     assert control.dropped_frames == 0  # valid chunk frames are never "dropped"
 
 
@@ -583,12 +581,9 @@ def test_malformed_hello_counts_as_dropped_and_does_not_unblock(rig):
         control.await_hello(timeout=0.05)
 
 
-def test_event_listeners_receive_non_hello_events_and_drain_clears(rig):
+def test_non_hello_events_are_buffered_and_drain_clears(rig):
     control, midi_in, _midi_out = rig
-    seen: list[dict] = []
-    control.add_event_listener(seen.append)
     _deliver_event(midi_in, op="dirty_channel", index=1)
-    assert seen == [{"op": "dirty_channel", "index": 1}]
     assert control.drain_events() == [{"op": "dirty_channel", "index": 1}]
     assert control.drain_events() == []
 
@@ -602,20 +597,6 @@ def test_event_buffer_is_bounded_when_no_consumer_drains_it(rig):
     events = control.drain_events()
     assert len(events) == wire.EVENT_BUFFER_SIZE
     assert events[0]["index"] == 1
-
-
-def test_listener_exception_is_contained_and_later_listeners_still_run(rig):
-    control, midi_in, _midi_out = rig
-    seen: list[dict] = []
-
-    def bad_listener(_event):
-        raise RuntimeError("listener bug")
-
-    control.add_event_listener(bad_listener)
-    control.add_event_listener(seen.append)
-    _deliver_event(midi_in, op="refresh")
-    assert seen == [{"op": "refresh"}]
-    assert control.dropped_frames == 0  # a listener bug is not a wire problem
 
 
 def test_dropped_frames_counts_malformed_frames_only(rig):

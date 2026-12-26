@@ -24,12 +24,13 @@ from fl_mcp import profile as profile_mod
 from fl_mcp.fl import paths as flpaths
 from fl_mcp.profile import (
     BUILTIN_FALLBACK,
+    BuildCheck,
     FLBuild,
     ProfileError,
+    check_build,
     load_profile,
     packaged_profiles,
     parse_profile,
-    profile_gate,
     profile_to_dict,
 )
 
@@ -189,30 +190,30 @@ def test_no_fl_detected_falls_back(pinned_env, caplog):
 
 def test_profile_gate_requires_version_build_and_arch(monkeypatch):
     monkeypatch.setattr(profile_mod, "detect_fl_version", lambda: FLBuild("26.1.5", 5384, "arm64"))
-    assert profile_gate() == (True, "FL 26.1.5 build 5384 (arm64)")
+    assert check_build() == BuildCheck(True, "FL 26.1.5 build 5384 (arm64)", 5384)
     monkeypatch.setattr(profile_mod, "detect_fl_version", lambda: FLBuild("26.1.5", 5384, "x86_64"))
-    supported, detail = profile_gate()
-    assert supported is False
-    assert detail == "unsupported FL 26.1.5 build 5384 (x86_64)"
+    check = check_build()
+    assert check.supported is False
+    assert check.detail == "unsupported FL 26.1.5 build 5384 (x86_64)"
 
 
 def test_existing_bundle_with_invalid_metadata_cannot_skip_the_gate(monkeypatch, tmp_path):
     app = tmp_path / "FL Studio.app"
     monkeypatch.setattr(profile_mod.sys, "platform", "darwin")
     monkeypatch.setenv("FL_APP", str(app))
-    assert not profile_gate()[0]
+    assert not check_build().supported
     monkeypatch.delenv("FLMCP_PROFILE", raising=False)
     monkeypatch.setenv("FLMCP_SPOOL_ROOT", str(tmp_path))
     assert load_profile() is BUILTIN_FALLBACK
     contents = app / "Contents"
     contents.mkdir(parents=True)
-    assert not profile_gate()[0]
+    assert not check_build().supported
     for invalid in (plistlib.dumps([]), plistlib.dumps({})[:-12]):
         (contents / "Info.plist").write_bytes(invalid)
-        assert not profile_gate()[0]
+        assert not check_build().supported
     for text in ("26.2.2", "26.2.2.5735.extra", "26.2.2.invalid", "unknown"):
         (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": text}))
-        assert not profile_gate()[0]
+        assert not check_build().supported
 
 
 def test_packaged_gate_accepts_exactly_the_reviewed_install_identities(monkeypatch, tmp_path):
@@ -243,7 +244,7 @@ def test_packaged_gate_accepts_exactly_the_reviewed_install_identities(monkeypat
             for arch in ("arm64", "x86_64"):
                 monkeypatch.setattr(profile_mod, "_arch", lambda arch=arch: arch)
                 identity = (version, build, arch)
-                assert profile_gate()[0] == (identity in supported), identity
+                assert check_build().supported == (identity in supported), identity
                 if identity in supported:
                     meta = load_profile().meta
                     assert (meta.fl_version, meta.fl_build, meta.arch) == identity
@@ -254,7 +255,7 @@ def test_ambiguous_packaged_build_cannot_enable_a_session(monkeypatch):
     docs["collision"] = docs["fl-26.1.5-5384-arm64.json"]
     monkeypatch.setattr(profile_mod, "packaged_profiles", lambda: docs)
     monkeypatch.setattr(profile_mod, "detect_fl_version", lambda: FLBuild("26.1.5", 5384, "arm64"))
-    assert profile_gate()[0] is False
+    assert check_build().supported is False
 
 
 def test_windows_does_not_mix_revisions_during_read(tmp_path, monkeypatch):
@@ -314,7 +315,8 @@ def test_windows_pair_is_exact_and_cannot_select_a_mac_spool(tmp_path, monkeypat
                     path.unlink(missing_ok=True)
                 else:
                     path.write_bytes(value)
-            ok, detail = profile_gate()
+            check = check_build()
+            ok, detail = check.supported, check.detail
             if (launcher, engine) == (b"launcher", b"engine"):
                 assert ok and detail == "FL 26.1.6 build 5639 (x86_64)"
                 assert load_profile().meta.os == "Windows"
@@ -334,7 +336,7 @@ def test_windows_read_error_does_not_mean_no_install(tmp_path, monkeypatch):
         raise PermissionError
 
     monkeypatch.setattr(profile_mod, "_file_sha256", unreadable)
-    assert profile_gate()[0] is False
+    assert check_build().supported is False
 
 
 def test_builtin_fallback_matches_packaged(packaged_doc):
@@ -350,7 +352,7 @@ def test_builtin_fallback_matches_packaged(packaged_doc):
 def test_offline_facts_can_never_approve_their_own_host(monkeypatch):
     meta = BUILTIN_FALLBACK.meta
     monkeypatch.setattr(profile_mod, "detect_fl_version", lambda: FLBuild(meta.fl_version, meta.fl_build, meta.arch))
-    assert not profile_gate(BUILTIN_FALLBACK)[0]
+    assert not check_build(BUILTIN_FALLBACK).supported
     monkeypatch.setattr(profile_mod, "packaged_profiles", lambda: {PACKAGED_NAME: profile_to_dict(BUILTIN_FALLBACK)})
-    assert not profile_gate()[0]
-    assert not profile_gate(BUILTIN_FALLBACK)[0]
+    assert not check_build().supported
+    assert not check_build(BUILTIN_FALLBACK).supported

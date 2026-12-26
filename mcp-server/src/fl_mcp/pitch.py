@@ -60,9 +60,3 @@ def parse_key(key: Any) -> int:
     if not 0 <= midi <= 127:
         raise NoteError(f"note {key!r} resolves to MIDI {midi}, outside 0-127")
     return midi
-
-
-def key_name(midi: int) -> str:
-    """Inverse of parse_key, for echoing back what we understood."""
-    names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-    return f"{names[midi % 12]}{midi // 12 - 5 + _MIDDLE_C_OCTAVE}"

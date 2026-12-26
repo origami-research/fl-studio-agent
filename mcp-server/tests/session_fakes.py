@@ -18,6 +18,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 from fl_mcp import errors
 from fl_mcp.contract import FLLicense
@@ -96,6 +97,14 @@ TARGET = Target(pattern=1, channel=0)
 NOTES = [Note(key=60, start=0, length=1)]
 
 
+# Composite controller reads, with the FL module and functions each one calls.
+_COMPOSITES = {
+    "state.plugin_params": ("plugins", ("getParamCount", "getParamName", "getParamValue", "getParamValueString")),
+    "state.patterns": ("patterns", ("patternCount", "patternMax", "patternNumber", "isPatternDefault",
+                                    "getPatternName", "getPatternLength")),
+}
+
+
 class FakeControl:
     """The MidiControl surface the session consumes, with scripted answers."""
 
@@ -154,8 +163,8 @@ class FakeControl:
         if op == "state.undo_probe" and op not in self.handlers:  # a history that never moves
             quiet = {"history_pos": 0, "history_count": 0, "history_last": 0, "history_hint": ""}
             return ControlResponse(id=len(self.calls), ok=True, ret=quiet)
-        if op == "state.plugin_params" and op not in self.handlers:
-            return self._plugin_params(args or [])
+        if op in _COMPOSITES and op not in self.handlers:
+            return self._composite(op, args or [])
         if op not in self.handlers:
             return ControlResponse(id=len(self.calls), ok=False, err=f"no handler for {op}")
         ret = self.handlers[op](args or [])
@@ -164,23 +173,20 @@ class FakeControl:
             return ret
         return ControlResponse(id=len(self.calls), ok=True, ret=ret)
 
-    def _plugin_params(self, args: list[Any]) -> ControlResponse:
-        """The controller script's own ``state.plugin_params``, run over the per-op
-        ``plugins.*`` handlers a test scripts, as FL's plugins module would answer them."""
+    def _composite(self, op: str, args: list[Any]) -> ControlResponse:
+        """The controller script's own composite read, run over the per-op handlers
+        a test scripts, as FL's own module would answer them."""
         from fl_mcp.fl_scripts import device_FLMCP as flmcp
 
         def fl_call(name: str) -> Callable[..., Any]:
             def call(*given: Any) -> Any:  # inside the script: no round trip, so not in self.calls
-                return self.handlers[f"plugins.{name}"](list(given))
+                return self.handlers[f"{module}.{name}"](list(given))
 
             return call
 
-        names = ("getParamCount", "getParamName", "getParamValue", "getParamValueString")
-        real, flmcp.plugins = flmcp.plugins, SimpleNamespace(**{n: fl_call(n) for n in names})
-        try:
-            answer = flmcp._dispatch({"id": len(self.calls), "op": "state.plugin_params", "args": args})
-        finally:
-            flmcp.plugins = real
+        module, names = _COMPOSITES[op]
+        with patch.object(flmcp, module, SimpleNamespace(**{n: fl_call(n) for n in names}), create=True):
+            answer = flmcp._dispatch({"id": len(self.calls), "op": op, "args": args})
         return ControlResponse(id=answer["id"], ok=answer["ok"], ret=answer.get("ret"), err=answer.get("err"))
 
 

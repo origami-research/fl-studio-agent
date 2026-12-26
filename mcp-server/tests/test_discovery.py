@@ -19,7 +19,6 @@ from typing import Any
 from fl_re.discovery import (
     Command,
     FileLedger,
-    NullLedger,
     discover,
 )
 from fl_re.passes import (
@@ -308,13 +307,6 @@ def test_file_ledger_ignores_wrong_entry_shape_without_silence(tmp_path: Path, c
         assert FileLedger(ledger_path).get("getters/0") is None
 
     assert any("invalid shape" in record.getMessage() for record in caplog.records)
-
-
-def test_null_ledger_never_skips() -> None:
-    led = NullLedger()
-    assert led.get("getters/0") is None
-    led.record("getters/0", FakeResponse(True, {}))
-    assert led.get("getters/0") is None
 
 
 # --- the CLI's report + non-live run -----------------------------------------

@@ -1027,7 +1027,6 @@ NO_TARGETING = SimpleNamespace(capabilities=SimpleNamespace(channel_targeting_li
 def caps(**overrides) -> Capabilities:
     base = {
         "bridge_live": True,
-        "bridge_pattern": None,
         "bridge_channel": 0,
         "profile": NO_TARGETING,
         "bridge_heartbeat_at": 12345.0,

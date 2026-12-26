@@ -15,15 +15,14 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal
 
 from fl_mcp.core.carriers.spool import spool_roots
+from fl_mcp.core.router import CapabilityProfileLike
 from fl_mcp.profile import load_profile as load_profile  # re-export: facade's one profile seam
 from fl_mcp.schemas import valid_project_epoch
 
 if TYPE_CHECKING:
-    from fl_mcp.core.transport import Transport
-
     from .link import ControlLink
 
 BRIDGE_HEARTBEAT_FILE = "bridge_heartbeat.txt"
@@ -44,21 +43,6 @@ BRIDGE_PING_TIMEOUT_SECONDS = 2.0
 # most this often - one ping wait per interval, not per call (the recycle
 # rate-limit precedent, link.RECYCLE_MIN_INTERVAL_SECONDS).
 REOPEN_PROBE_MIN_INTERVAL_SECONDS = 30.0
-
-
-class ProfileCapabilitiesLike(Protocol):
-    """The capability bits the router reads."""
-
-    channel_targeting_live: bool
-
-
-class CapabilityProfileLike(Protocol):
-    """Only the profile fields L1 reads (docs/27 §4); L2 owns the full
-    CapabilityProfile and this package never hard-imports it."""
-
-    capabilities: ProfileCapabilitiesLike
-
-
 
 
 @dataclass(frozen=True)
@@ -158,7 +142,6 @@ class Capabilities:
     """What the evidence says right now (docs/27 §2); computed per operation."""
 
     bridge_live: bool  # fresh heartbeat + proto match (the ping gate is the breaker's)
-    bridge_pattern: int | None  # the bridge's last-known current pattern (heartbeat pat=)
     bridge_channel: int | None  # the LIVE selected channel, wire-read (R2 §3.2)
     profile: CapabilityProfileLike
     bridge_heartbeat_at: float | None = None  # freshest unix_time= seen; breaker recovery
@@ -188,22 +171,17 @@ def heartbeat_live(heartbeat: Heartbeat) -> bool:
 
 def detect(
     link: ControlLink,
-    transport: Transport,
-    project: Path | None,
     profile: CapabilityProfileLike,
     *,
     clock: Callable[[], float] = time.time,
 ) -> Capabilities:
     """Pure, per-op capability detection: no env var, no globals, nothing a
     human flips. The heartbeat proves the bridge is ticking; the wire proves
-    which channel is selected (the bridge cannot - see _selected_channel).
-    ``spool``/``project`` are the detection surface for future capabilities
-    (spool health, file-lane state)."""
+    which channel is selected (the bridge cannot - see _selected_channel)."""
     best = freshest_heartbeat(clock=clock)
     live = heartbeat_live(best)
     return Capabilities(
         bridge_live=live,
-        bridge_pattern=best.pattern if live else None,
         bridge_channel=_selected_channel(link) if live else None,
         profile=profile,
         bridge_heartbeat_at=best.at if live else None,

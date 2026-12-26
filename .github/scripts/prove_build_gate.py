@@ -98,7 +98,8 @@ def explore(run):
 
 
 def select():
-    accepted, detail = p.profile_gate()
+    check = p.check_build()
+    accepted, detail = check.supported, check.detail
     assert type(accepted) is bool
     return accepted, detail, p.load_profile() if accepted else None
 
@@ -137,7 +138,7 @@ for active in [*catalog, p.BUILTIN_FALLBACK]:
         patch.object(p, "detect_fl_version", return_value=build),
         patch.object(p.FLBuild, "label", return_value="detected build"),
     ):
-        for case, accepted in explore(lambda active=active: p.profile_gate(active)[0]):
+        for case, accepted in explore(lambda active=active: p.check_build(active).supported):
             assert not sat(case, z3.Xor(allowed, accepted))
 print("UNSAT: no cross-build session or offline fallback accepted.")
 

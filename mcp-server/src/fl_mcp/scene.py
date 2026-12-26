@@ -140,12 +140,6 @@ class AutomationRow:
     to_value: float
 
 
-def read_automations(project: Path) -> list[AutomationRow]:
-    """Load automation channels via the flp reader. The test seam."""
-    proj = flp.read(Path(project))
-    return automations_from_project(proj)
-
-
 def automations_from_project(proj: flp.FlpProject) -> list[AutomationRow]:
     """Automation channels from an already parsed project file."""
     return [

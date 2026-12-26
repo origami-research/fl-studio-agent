@@ -115,16 +115,6 @@ class Ledger(Protocol):
     def record(self, key: str, response: Response) -> None: ...
 
 
-class NullLedger:
-    """No persistence: every command is issued fresh. The default."""
-
-    def get(self, key: str) -> Response | None:
-        return None
-
-    def record(self, key: str, response: Response) -> None:
-        return None
-
-
 class FileLedger:
     """A resume ledger backed by one JSON file under the discovery run's dir.
 
@@ -222,7 +212,6 @@ __all__ = [
     "Command",
     "FileLedger",
     "Ledger",
-    "NullLedger",
     "Pass",
     "Response",
     "Transport",

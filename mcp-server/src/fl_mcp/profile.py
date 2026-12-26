@@ -547,11 +547,6 @@ class BuildCheck:
     build: int | None = None
 
 
-def profile_gate(active: CapabilityProfile | None = None) -> tuple[bool, str]:
-    check = check_build(active)
-    return check.supported, check.detail
-
-
 def check_build(active: CapabilityProfile | None = None) -> BuildCheck:
     """Require a known installation and, for a session, its original profile.
 
@@ -613,32 +608,3 @@ def installed_bridge_build() -> str | None:
         return record.read_text(encoding="utf-8").strip() or None
     except OSError:
         return None
-
-
-__all__ = [
-    "BUILTIN_FALLBACK",
-    "BuildCheck",
-    "CapabilityProfile",
-    "DispatcherFacts",
-    "FLBuild",
-    "FlpFacts",
-    "FstFacts",
-    "FstFieldFact",
-    "GetterFact",
-    "ProfileCapabilities",
-    "ProfileError",
-    "ProfileMeta",
-    "StructField",
-    "StructLayout",
-    "TickFacts",
-    "UnsafeFact",
-    "check_build",
-    "detect_fl_version",
-    "installed_bridge_build",
-    "load_profile",
-    "packaged_profiles",
-    "parse_profile",
-    "profile_gate",
-    "profile_to_dict",
-    "windows_pair_build",
-]

@@ -58,7 +58,7 @@ def test_hello_skips_redundant_ping_after_recent_sysex_and_resets_on_failure_or_
     assert session.link._hello is None
 
 
-def test_state_patterns_uses_single_composite_round_trip_and_falls_back_on_outdated_controller(monkeypatch):
+def test_state_patterns_is_one_round_trip_to_the_real_controller(monkeypatch):
     monkeypatch.setattr(
         flmcp,
         "patterns",
@@ -90,27 +90,6 @@ def test_state_patterns_uses_single_composite_round_trip_and_falls_back_on_outda
         PatternInfo(number=4, name="Pat 4", beats=16.0),
     ]
     assert [op for op, _ in fast_control.calls if op != "ping"] == ["state.patterns"]
-
-    # An older installed device_FLMCP.py rejecting state.patterns with unknown composite falls back cleanly.
-    legacy_control = FakeControl(
-        hello=HELLO,
-        handlers={
-            "state.patterns": lambda args: ControlResponse(
-                id=1, ok=False, err="unknown composite op: state.patterns"
-            ),
-            "patterns.patternCount": lambda args: 1,
-            "patterns.patternMax": lambda args: 10,
-            "patterns.patternNumber": lambda args: 1,
-            "patterns.isPatternDefault": lambda args: args[0] != 2,
-            "patterns.getPatternName": lambda args: f"Legacy {args[0]}",
-            "patterns.getPatternLength": lambda args: 32,
-        },
-    )
-    legacy_session, _ = make_session(control=legacy_control)
-    assert legacy_session.patterns() == [
-        PatternInfo(number=1, name="Legacy 1", beats=8.0),
-        PatternInfo(number=2, name="Legacy 2", beats=8.0),
-    ]
 
 
 def test_local_audio_path_crosses_kernel_wire_without_base64_and_blocks_symlink_escape(tmp_path):
