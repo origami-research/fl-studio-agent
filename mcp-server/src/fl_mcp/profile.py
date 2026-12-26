@@ -6,7 +6,10 @@ from FL's own RTTI, the dispatcher surface, the live-probe verdicts, the file
 format facts. This module is the runtime loader for that document, and the
 single home the hardcoded constants migrate into (docs/27 §4).
 
-Offline loader precedence (live sessions prefer a matched package over the spool):
+It also owns reading the installed FL Studio (``read_installation``). Any
+version installs and runs, and a live session reads no fact from here.
+
+Loader precedence:
 
     FLMCP_PROFILE env var           - explicit override, fails loudly if bad
     <spool>/profile.json            - the per-install profile discovery wrote
@@ -29,7 +32,6 @@ import platform
 import plistlib
 import stat
 import sys
-from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from importlib import resources
 from pathlib import Path
@@ -119,16 +121,6 @@ class FstFacts:
 
 
 @dataclass(frozen=True)
-class ProfileCapabilities:
-    """The machine form of the live-probe verdicts (PROBE_VERDICT_2026-08-30)."""
-
-    note_readback_live: bool
-    pattern_targeting_live: bool
-    channel_targeting_live: bool
-    score_edit_push: bool
-
-
-@dataclass(frozen=True)
 class TickFacts:
     mean_ms: float
     max_ms: float
@@ -145,7 +137,6 @@ class CapabilityProfile:
     flp: FlpFacts
     fst: FstFacts
     ppq_default: int
-    capabilities: ProfileCapabilities
     tick: TickFacts
     spool_roots: tuple[str, ...]
 
@@ -171,6 +162,14 @@ class FLBuild:
         return (self.version, self.build, self.arch, self.system) == (
             meta.fl_version, meta.fl_build, meta.arch, meta.os.partition(" ")[0],
         )
+
+
+@dataclass(frozen=True, kw_only=True)
+class Installation(FLBuild):
+    """The FL Studio on disk: its version and the hashes of the files that carry it."""
+
+    engine_sha256: str
+    launcher_sha256: str | None  # FL64.exe on Windows; a Mac bundle has no separate one
 
 
 def _arch() -> str:
@@ -249,12 +248,6 @@ def parse_profile(doc: dict) -> CapabilityProfile:
             wrapper_kind=_wrapper_field(doc["fst"]["wrapper_kind"]),
             wrapper_generator=_wrapper_field(doc["fst"]["wrapper_generator"]),
         )
-        capabilities = ProfileCapabilities(
-            note_readback_live=bool(doc["capabilities"]["note_readback_live"]),
-            pattern_targeting_live=bool(doc["capabilities"]["pattern_targeting_live"]),
-            channel_targeting_live=bool(doc["capabilities"]["channel_targeting_live"]),
-            score_edit_push=bool(doc["capabilities"]["score_edit_push"]),
-        )
         tick = TickFacts(
             mean_ms=float(doc["tick"]["mean_ms"]),
             max_ms=float(doc["tick"]["max_ms"]),
@@ -269,7 +262,6 @@ def parse_profile(doc: dict) -> CapabilityProfile:
             flp=flp,
             fst=fst,
             ppq_default=int(doc["ppq"]["default"]),
-            capabilities=capabilities,
             tick=tick,
             spool_roots=tuple(doc["spool_roots"]),
         )
@@ -307,12 +299,11 @@ def profile_to_dict(profile: CapabilityProfile) -> dict:
         "flp": flp,
         "fst": asdict(profile.fst),
         "spool_roots": list(profile.spool_roots),
-        "capabilities": asdict(profile.capabilities),
     }
 
 
 # Offline defaults must not acquire live evidence from the installation,
-# spool or signed catalog. Load only the reviewed package resource here.
+# or spool. Load only the reviewed package resource here.
 def _offline_profile() -> CapabilityProfile:
     path = resources.files(__package__) / "profiles" / "fl-26.1.5-5384-arm64.json"
     baseline = parse_profile(json.loads(path.read_text(encoding="utf-8")))
@@ -332,7 +323,7 @@ _FALLBACK_FACTS = {
     "flp.note_flags_default": ("0x4000", "flpkit NOTE_FLAGS_DEFAULT"),
     "fst": ("11.5.5, 52-byte wrapper", "git 2ad0d74: native/probe/make_fst.py"),
     "spool_roots": ("Piano roll scripts[/FLMCP]", "fl_mcp/fl/paths.py SPOOL_SUBDIRS"),
-    "capabilities+tick": ("probe verdicts of 2026-08-30", "native/probe/PROBE_VERDICT_2026-08-30.md"),
+    "tick": ("probe verdicts of 2026-08-30", "native/probe/PROBE_VERDICT_2026-08-30.md"),
 }
 
 
@@ -367,25 +358,6 @@ def _file_sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _windows_build(app: Path) -> FLBuild | None:
-    """Identify the reviewed x64 pair without executing or loading either binary.
-
-    The launcher can survive a partial update. Check the sibling engine too.
-    An unrecognized pair must never reach the offline or macOS fallback.
-    """
-    if app.name.lower() != "fl64.exe":
-        return None
-    engine = app.with_name("FLEngine_x64.dll")
-    try:
-        before = _file_stamp(app), _file_stamp(engine)
-        pair = _file_sha256(app), _file_sha256(engine)
-        if before != (_file_stamp(app), _file_stamp(engine)):
-            return None
-        return windows_pair_build(*pair, _approved_profiles())
-    except (OSError, ProfileError):
-        return None
-
-
 def windows_pair_build(launcher_hash: str, engine_hash: str, catalog: dict[str, dict]) -> FLBuild | None:
     """An exact pair must identify a single reviewed Windows installation."""
     matches = []
@@ -407,35 +379,84 @@ def _file_stamp(path: Path) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _mac_digest(engine: Path) -> str:
-    """Read the bytes each time. An in-place rewrite can preserve every stamp field."""
-    stamp = _file_stamp(engine)
-    digest = _file_sha256(engine)
-    if _file_stamp(engine) != stamp:
-        raise OSError("Engine changed while reading")
-    return digest
+def _build_from_version(text: str, arch: str, system: str) -> FLBuild | None:
+    """Split FL's four-part version ("26.2.3.5893") into version and build."""
+    parts = text.split(".")
+    if len(parts) != 4 or not all(part.isascii() and part.isdecimal() for part in parts):
+        return None
+    return FLBuild(".".join(parts[:3]), int(parts[3]), arch, system)
 
 
-def detect_fl_version() -> FLBuild | None:
-    """Resolve a Windows binary pair or the requested slice of a Mac bundle."""
+def _windows_version(path: Path) -> str | None:
+    """The file version Windows records in an executable, read without loading it."""
+    import ctypes
+    from ctypes import wintypes
+
+    api = ctypes.WinDLL("version")
+    api.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p]
+    api.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+    api.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+    api.GetFileVersionInfoW.restype = wintypes.BOOL
+    api.VerQueryValueW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p]
+    api.VerQueryValueW.restype = wintypes.BOOL
+    size = api.GetFileVersionInfoSizeW(str(path), None)
+    if not size:
+        return None
+    block = ctypes.create_string_buffer(size)
+    fixed, length = ctypes.c_void_p(), wintypes.UINT()
+    if not api.GetFileVersionInfoW(str(path), 0, size, block) or not api.VerQueryValueW(
+        block, "\\", ctypes.byref(fixed), ctypes.byref(length)
+    ) or length.value < 16:
+        return None
+    # The head of VS_FIXEDFILEINFO: signature, structure version, file version high and low.
+    signature, _, high, low = ctypes.cast(fixed, ctypes.POINTER(wintypes.DWORD * 4)).contents
+    if signature != 0xFEEF04BD:
+        return None
+    return f"{high >> 16}.{high & 0xFFFF}.{low >> 16}.{low & 0xFFFF}"
+
+
+def require_installation() -> Installation:
+    """Read the installed FL Studio, or raise OSError saying why it cannot be read."""
     app = flpaths.fl_app()
-    if sys.platform == "win32":
-        return _windows_build(app)
-    contents = app / "Contents"
-    plist = contents / "Info.plist"
-    engine = contents / "Libs" / "FLEngine_x64.dylib"
+    windows = sys.platform == "win32"
+    if windows:
+        engine, described_by = app.with_name("FLEngine_x64.dll"), app
+        found = app.name.lower() == "fl64.exe" and app.is_file()
+    elif sys.platform == "darwin":
+        contents = app / "Contents"
+        engine, described_by = contents / "Libs" / "FLEngine_x64.dylib", contents / "Info.plist"
+        found = described_by.is_file()
+    else:
+        raise OSError("FL Studio requires macOS or Windows")
+    if not found:
+        target = "FL64.exe" if windows else "the FL Studio app"
+        raise OSError(f"No FL Studio found at {app}. Install FL Studio, or set FL_APP to the full path of {target}.")
+    unreadable = f"Cannot read the FL Studio version and program files at {app}. Repair FL Studio, then try again."
     try:
-        revision = _file_stamp(plist)
-        build = build_from_plist(plist, _arch())
-        if build is None:
-            return None
-        # Keep an unknown build number for diagnostics. A known version string
-        # cannot vouch for a missing, replaced or partially upgraded library.
-        approved = _approved_match(build)
-        if approved is not None and _mac_digest(engine) != approved.meta.engine_dylib_sha256:
-            return None
-        return build if revision == _file_stamp(plist) else None
-    except OSError:
+        before = _file_stamp(described_by), _file_stamp(engine)
+        if windows:
+            version = _windows_version(app)
+            build = _build_from_version(version, "x86_64", "Windows") if version else None
+        else:
+            build = build_from_plist(described_by, _arch())
+        engine_sha256 = _file_sha256(engine)
+        launcher_sha256 = _file_sha256(app) if windows else None
+        after = _file_stamp(described_by), _file_stamp(engine)
+    except OSError as exc:
+        raise OSError(unreadable) from exc
+    if before != after:
+        raise OSError(f"FL Studio at {app} changed while it was being read. Let its update finish, then try again.")
+    if build is None:
+        raise OSError(unreadable)
+    return Installation(**asdict(build), engine_sha256=engine_sha256, launcher_sha256=launcher_sha256)
+
+
+def read_installation() -> Installation | None:
+    """The installed FL Studio, or None when it cannot be read consistently."""
+    try:
+        return require_installation()
+    except OSError as exc:
+        log.warning("%s", exc)
         return None
 
 
@@ -446,10 +467,7 @@ def build_from_plist(plist: Path, arch: str) -> FLBuild | None:
             doc = plistlib.load(fh)
         if not isinstance(doc, dict):
             return None
-        parts = str(doc["CFBundleShortVersionString"]).split(".")
-        if len(parts) != 4 or not all(part.isascii() and part.isdecimal() for part in parts):
-            return None
-        return FLBuild(".".join(parts[:3]), int(parts[3]), arch)
+        return _build_from_version(str(doc["CFBundleShortVersionString"]), arch, "macOS")
     except (OSError, KeyError, ValueError, IndexError, plistlib.InvalidFileException, ExpatError):
         return None
 
@@ -464,41 +482,28 @@ def packaged_profiles() -> dict[str, dict]:
     return out
 
 
-_pinned_profiles: ContextVar[dict | None] = ContextVar("pinned_profiles", default=None)
-
-
-def _approved_profiles() -> dict[str, dict]:
-    # Catalog verification belongs to the host. The confined SDK needs
-    # profile types without loading the host's native verifier at startup.
-    from fl_mcp import catalog
-
-    pinned = _pinned_profiles.get()
-    return pinned if pinned is not None else catalog.current(packaged_profiles())[1]
-
-
-def _approved_match(build: FLBuild) -> CapabilityProfile | None:
-    found = None
-    for name, doc in sorted(_approved_profiles().items()):
+def _packaged_profile(installation: Installation) -> CapabilityProfile | None:
+    """The one packaged profile reviewed against exactly these files, if any."""
+    matches = []
+    for name, doc in sorted(packaged_profiles().items()):
         try:
             profile = parse_profile(doc)
         except ProfileError as exc:
             log.warning("packaged profile %s is malformed, skipping: %s", name, exc)
             continue
-        if build.matches(profile.meta):
-            if profile.meta.sources == BUILTIN_FALLBACK.meta.sources:
-                return None
-            if found is not None:
-                log.warning("ambiguous packaged profiles for %s", build.label())
-                return None
-            found = profile
-    return found
+        meta = profile.meta
+        if installation.matches(meta) and (meta.engine_dylib_sha256, meta.launcher_sha256) == (
+            installation.engine_sha256, installation.launcher_sha256,
+        ):
+            matches.append(profile)
+    if len(matches) > 1:
+        log.warning("ambiguous packaged profiles for %s", installation.label())
+        return None
+    return matches[0] if matches else None
 
 
-def load_profile(*, live: bool = False) -> CapabilityProfile:
-    """Load offline evidence, preferring a reviewed package over spool data when live.
-
-    A live caller must separately authorize the returned facts with check_build.
-    """
+def load_profile() -> CapabilityProfile:
+    """The FL facts for research and offline tools. Live sessions read none of them."""
     override = os.environ.get("FLMCP_PROFILE")
     if override:
         # An explicit override that does not load is an error, never a fallback:
@@ -507,27 +512,32 @@ def load_profile(*, live: bool = False) -> CapabilityProfile:
         log.info("capability profile: FLMCP_PROFILE=%s", override)
         return profile
 
-    build = detect_fl_version()
-    # A stale local research profile must not strand a working installation.
-    # Explicit overrides remain visible and must independently pass check_build.
-    approved = _approved_match(build) if build else None
-    if live and approved is not None:
-        return approved
+    installation = read_installation()
+    return (
+        _spool_profile(installation)
+        or (installation and _packaged_profile(installation))
+        or _fallback_profile()
+    )
+
+
+def _spool_profile(installation: Installation | None) -> CapabilityProfile | None:
+    """The spool's discovery output, unless it describes a different build."""
     spool_path = _spool_profile_path()
-    if spool_path is not None:
-        try:
-            profile = _load_file(spool_path)
-        except ProfileError as exc:
-            log.warning("spool profile %s unusable (%s); trying packaged profiles", spool_path, exc)
-        else:
-            if build is None or build.matches(profile.meta):
-                log.info("capability profile: spool %s", spool_path)
-                return profile
-            log.warning("ignoring spool profile %s for a different build than %s", spool_path, build.label())
+    if spool_path is None:
+        return None
+    try:
+        profile = _load_file(spool_path)
+    except ProfileError as exc:
+        log.warning("spool profile %s unusable (%s); trying packaged profiles", spool_path, exc)
+        return None
+    if installation is not None and not installation.matches(profile.meta):
+        log.warning("ignoring spool profile %s for a different build than %s", spool_path, installation.label())
+        return None
+    log.info("capability profile: spool %s", spool_path)
+    return profile
 
-    if approved is not None:
-        return approved
 
+def _fallback_profile() -> CapabilityProfile:
     for fact, (value, home) in _FALLBACK_FACTS.items():
         log.warning("capability profile fallback: %s = %s (hardcoded in %s, unverified on this install)",
                     fact, value, home)
@@ -540,64 +550,7 @@ def load_profile(*, live: bool = False) -> CapabilityProfile:
     return BUILTIN_FALLBACK
 
 
-@dataclass(frozen=True)
-class BuildCheck:
-    supported: bool
-    detail: str
-    build: int | None = None
-
-
-def check_build(active: CapabilityProfile | None = None) -> BuildCheck:
-    """Require a known installation and, for a session, its original profile.
-
-    Offline callers may still load profiles without an installation. Only
-    positive, matching evidence may authorize a live operation.
-    """
-    from fl_mcp import catalog
-
-    # Resolve both the on-disk identity and the original session against
-    # one view. An approval arriving during detection must not substitute
-    # for the digest check that an unknown Mac bundle would have skipped.
-    packaged = packaged_profiles()
-    generation, docs = catalog.current(packaged)
-    if generation == -1:
-        return BuildCheck(False, "FL compatibility data unavailable. Re-check the connection.")
-    token = _pinned_profiles.set(docs)
-    try:
-        check = _check_pinned(active)
-    finally:
-        _pinned_profiles.reset(token)
-    if check.supported and generation is not None and catalog.current(packaged) != (generation, docs):
-        return BuildCheck(False, "FL compatibility data changed. Re-check the connection.")
-    return check
-
-
-def _check_pinned(active: CapabilityProfile | None) -> BuildCheck:
-    build = detect_fl_version()
-    if build is None:
-        if sys.platform == "win32":
-            # An install outside Program Files can answer MIDI even when the
-            # default path is absent. Offline profile loading is independent.
-            return BuildCheck(
-                False, "unsupported FL build (cannot verify Windows FL64.exe and FLEngine_x64.dll together). "
-                "For a custom install, set FL_APP to the full path to FL64.exe."
-            )
-        if (flpaths.fl_app() / "Contents").is_dir():
-            return BuildCheck(False, "unsupported FL build (could not verify the installed app version and engine together)")
-        return BuildCheck(False, "unsupported FL build (no FL Studio application detected)")
-    approved = _approved_match(build)
-    if approved is None:
-        return BuildCheck(False, f"unsupported {build.label()}", build.build if build.build > 0 else None)
-    # A local profile may be studied offline. Copying a catalog identity onto
-    # new layouts or capabilities cannot authorize those facts for live use.
-    if active is not None and active != approved:
-        return BuildCheck(
-            False, f"unsupported FL build for this session ({build.label()} does not match its profile)", build.build
-        )
-    return BuildCheck(True, build.label(), build.build)
-
-
-# Written by fl-mcp-install --bridge beside the library; same text as profile_detail.
+# Written by fl-mcp-install --bridge beside the library.
 BRIDGE_BUILD_RECORD = "bridge_installed_for.txt"
 
 

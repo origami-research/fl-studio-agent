@@ -98,16 +98,6 @@ class OpSpec:
 # -- the evidence, consumed structurally ---------------------------------------
 
 
-class ProfileCapabilitiesLike(Protocol):
-    """The one profile bit routing reads (docs/27 §4)."""
-
-    channel_targeting_live: bool
-
-
-class CapabilityProfileLike(Protocol):
-    capabilities: ProfileCapabilitiesLike
-
-
 class Capabilities(Protocol):
     """What the evidence says right now (docs/27 §2), computed per operation
     by session/detect.detect. Structural: only the fields routing reads."""
@@ -115,7 +105,6 @@ class Capabilities(Protocol):
     bridge_live: bool
     bridge_channel: int | None
     bridge_heartbeat_at: float | None
-    profile: CapabilityProfileLike
 
 
 class BreakerLike(Protocol):
@@ -131,7 +120,6 @@ class _DeadEvidence:
     that could not is resting on live evidence, and that is exactly the set
     the breaker gates."""
 
-    profile: CapabilityProfileLike
     bridge_live: bool = False
     bridge_channel: None = None
     bridge_heartbeat_at: None = None
@@ -166,20 +154,12 @@ FILE_PROVIDES = Capability.FILE | Capability.TARGETED
 
 def bridge_provides(op: Operation, caps: Capabilities) -> Capability:
     """What the live bridge provides under this evidence: LIVE when the
-    heartbeat proves it ticking; TARGETED when the profile proves its
-    select-then-verify guard, or when the wire-read selected channel already
-    equals the target."""
+    heartbeat proves it ticking; TARGETED when FL also answers which channel is
+    selected, because the lane selects the target's channel and reads it back
+    before it writes. That check runs in FL itself, so no version is special."""
     if not caps.bridge_live:
         return Capability(0)
-    provided = Capability.LIVE
-    if (
-        caps.profile.capabilities.channel_targeting_live
-        and caps.bridge_channel is not None
-    ) or (
-        op.target.channel is not None and op.target.channel == caps.bridge_channel
-    ):
-        provided |= Capability.TARGETED
-    return provided
+    return Capability.LIVE if caps.bridge_channel is None else Capability.LIVE | Capability.TARGETED
 
 
 # -- the ONE routing rule ---------------------------------------------------------
@@ -218,7 +198,7 @@ def route(
     routing around a dead or ineligible bridge never costs a ping. There is
     no per-feature branch here and never will be: a new capability changes
     ops/ data, not this function."""
-    dead = _DeadEvidence(profile=caps.profile)
+    dead = _DeadEvidence()
     for lane in lanes:
         if not lane.can_serve(op, caps):
             continue

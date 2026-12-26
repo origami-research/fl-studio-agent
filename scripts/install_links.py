@@ -233,7 +233,7 @@ def install_section() -> str:
 
 ## Quick start
 
-You need FL Studio 2026 on macOS or Windows (start FL Studio once first if you never have, so its Settings folder exists, then close it).
+You need FL Studio on macOS or Windows. Any version can be set up; FL Studio 2026 is the one we test. Start FL Studio once first if you never have, so its Settings folder exists, then close it.
 
 ### macOS (one command)
 

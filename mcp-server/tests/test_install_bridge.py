@@ -291,15 +291,12 @@ def test_a_bridge_left_for_the_user_is_not_reported_as_done(monkeypatch, capsys)
 
 @pytest.fixture
 def mac_release(fl, monkeypatch):
-    """Keep real host resolution and profile validation inside a disposable bundle."""
+    """Keep real installation reading inside a disposable bundle."""
     contents = Path(os.environ["FL_APP"]) / "Contents"
     (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "26.2.2.5735"}))
     (contents / "Libs").mkdir()
     engine = contents / "Libs" / "FLEngine_x64.dylib"
     engine.write_bytes(b"fixture engine")
-    catalog = profile.packaged_profiles()
-    catalog["fl-26.2.2-5735-arm64.json"]["meta"]["engine_dylib_sha256"] = hashlib.sha256(engine.read_bytes()).hexdigest()
-    monkeypatch.setattr(profile, "packaged_profiles", lambda: catalog)
     monkeypatch.setattr(profile, "_arch", lambda: "arm64")
     release = release_input(ASSET, b"official")
     monkeypatch.setattr(bridge, "fetch", release)
@@ -367,20 +364,17 @@ def test_desktop_setup_recovers_from_corrupt_bridge_without_switching_controller
     assert (fl / DYLIB).read_bytes() == release.assets[ASSET]
 
 
-@pytest.mark.parametrize("fault", ["different_supported_host", "user_bridge"])
+@pytest.mark.parametrize("fault", ["different_version", "different_engine", "user_bridge"])
 def test_managed_repair_preserves_incoming_changes_at_the_same_path(fl, mac_release, monkeypatch, fault):
     contents = Path(os.environ["FL_APP"]) / "Contents"
     local = b"independent user build"
 
     def swap(url):
         if url.endswith(ASSET):
-            if fault == "different_supported_host":
+            if fault == "different_version":
                 (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "26.1.5.5384"}))
-                engine = contents / "Libs" / "FLEngine_x64.dylib"
-                engine.write_bytes(b"other approved engine")
-                meta = profile.packaged_profiles()["fl-26.1.5-5384-arm64.json"]["meta"]
-                meta["engine_dylib_sha256"] = hashlib.sha256(engine.read_bytes()).hexdigest()
-                assert profile.check_build().supported
+            elif fault == "different_engine":
+                (contents / "Libs" / "FLEngine_x64.dylib").write_bytes(b"updated engine")
             else:
                 fl.mkdir()
                 (fl / DYLIB).write_bytes(local)
@@ -388,13 +382,13 @@ def test_managed_repair_preserves_incoming_changes_at_the_same_path(fl, mac_rele
 
     step = bridge.install_release(swap, repair=True)
     assert step.status == "FAIL" and "changed" in step.detail
-    if fault == "different_supported_host":
+    if fault != "user_bridge":
         assert not fl.exists()
     else:
         assert (fl / DYLIB).read_bytes() == local and not (fl / bridge.SOURCE_RECORD).exists()
 
 
-@pytest.mark.parametrize("fault", ["unsupported", "host_changed", "link", "readback"])
+@pytest.mark.parametrize("fault", ["unreadable", "host_changed", "link", "readback"])
 def test_managed_mac_requires_verified_bridge_before_returning_plan(
     desktop_mac, mac_release, fl, monkeypatch, capsys, fault
 ):
@@ -404,8 +398,8 @@ def test_managed_mac_requires_verified_bridge_before_returning_plan(
     def invalidate():
         plist.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "99.0.0.1"}))
 
-    if fault == "unsupported":
-        invalidate()
+    if fault == "unreadable":
+        plist.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "unknown"}))
     elif fault == "readback":
         monkeypatch.setattr(bridge, "_place", lambda *a, **kw: install.InstallStep(status="OK", detail="no write"))
     else:
@@ -424,7 +418,7 @@ def test_managed_mac_requires_verified_bridge_before_returning_plan(
     steps = json.loads(capsys.readouterr().out)
     assert steps["bridge"]["status"] == "FAIL"
     assert set(steps["controller_plan"]) == {"status", "detail"}
-    assert bool(mac_release.fetched) == (fault != "unsupported")
+    assert bool(mac_release.fetched) == (fault != "unreadable")
     assert not (fl / DYLIB).exists()
     assert desktop_mac.read_bytes() == before
 
@@ -452,7 +446,7 @@ def test_bridge_only_refuses_extra_or_missing_flags(flags, fl, bridge_only):
     [
         "running",
         "missing",
-        "unknown",
+        "unreadable",
         "bad_hash",
         "duplicate",
         "network",
@@ -467,8 +461,8 @@ def test_bridge_only_fails_closed(case, fl, bridge_only, monkeypatch, capsys, tm
         monkeypatch.setattr(bridge, "fl_process_running", lambda: True)
     elif case == "missing":
         (fl.parents[6] / "Contents" / "Info.plist").unlink()
-    elif case == "unknown":
-        monkeypatch.setattr(profile, "check_build", lambda: profile.BuildCheck(False, "unsupported"))
+    elif case == "unreadable":
+        (fl.parents[6] / "Contents" / "Libs" / "FLEngine_x64.dylib").unlink()
     elif case == "bad_hash":
         bridge_only.files[ASSET] = b"corrupt"
     elif case == "duplicate":
@@ -503,16 +497,21 @@ def test_bridge_only_fails_closed(case, fl, bridge_only, monkeypatch, capsys, tm
         assert not (fl / DYLIB).exists()
 
 
+def test_an_unknown_mac_build_gets_the_bridge(fl, bridge_only, capsys):
+    plist = Path(os.environ["FL_APP"]) / "Contents" / "Info.plist"
+    plist.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "99.0.0.1"}))
+    install.main(["--json", "--bridge-only"])
+    assert json.loads(capsys.readouterr().out)["bridge"]["status"] == "OK"
+    check_placed(fl / DYLIB, bridge_only, ASSET, capsys)
+    assert (fl / profile.BRIDGE_BUILD_RECORD).read_text() == "FL 99.0.0 build 1 (arm64)\n"
+
+
 def test_windows_bridge_only_targets_detected_fl_executable(tmp_path, monkeypatch, capsys):
     executable = tmp_path / "FL64.exe"
     executable.write_bytes(b"launcher")
     engine = executable.with_name("FLEngine_x64.dll")
     engine.write_bytes(b"engine")
-    docs = profile.packaged_profiles()
-    meta = docs["fl-26.1.6-5639-x86_64.json"]["meta"]
-    meta["launcher_sha256"] = hashlib.sha256(executable.read_bytes()).hexdigest()
-    meta["engine_dylib_sha256"] = hashlib.sha256(engine.read_bytes()).hexdigest()
-    monkeypatch.setattr(profile, "packaged_profiles", lambda: docs)
+    monkeypatch.setattr(profile, "_windows_version", lambda path: "26.2.3.5893")
     effects = tmp_path / "Plugins" / "Fruity" / "Effects"
     effects.mkdir(parents=True)
     monkeypatch.setenv("FL_APP", str(executable))
@@ -528,12 +527,22 @@ def test_windows_bridge_only_targets_detected_fl_executable(tmp_path, monkeypatc
     check_placed(library, candidate, asset, capsys)
 
     record = effects / "FL MCP Bridge" / profile.BRIDGE_BUILD_RECORD
-    assert record.read_text().strip() == "FL 26.1.6 build 5639 (x86_64)"
-    engine.write_bytes(b"changed")
-    release = Release({bridge.RELEASE_ASSETS["win32"]: b"other"})
+    assert record.read_text().strip() == "FL 26.2.3 build 5893 (x86_64)"
+    release = release_input(asset, b"other")
+
+    def update_fl(url):
+        engine.write_bytes(b"changed")
+        return release(url)
+
+    changed = bridge.install_release(update_fl)
+    assert changed.status == "FAIL" and "changed" in changed.detail
+    check_placed(library, candidate, asset, capsys)
+
+    monkeypatch.setattr(profile, "_windows_version", lambda path: None)
+    release = Release({asset: b"other"})
     monkeypatch.setattr(bridge, "fetch", release)
-    assert bridge.install_release_only().status == "FAIL"
-    assert bridge.install_release(release).status == "FAIL"
+    for step in (bridge.install_release_only(), bridge.install_release(release)):
+        assert step.status == "FAIL" and "Cannot read the FL Studio version" in step.detail
     assert not release.fetched
     check_placed(library, candidate, asset, capsys)
 
@@ -541,7 +550,9 @@ def test_windows_bridge_only_targets_detected_fl_executable(tmp_path, monkeypatc
 def test_windows_setup_returns_a_failed_step_if_fl_starts_during_download(monkeypatch, tmp_path):
     # The regular installer must return JSON even if a restart races the download.
     dest = tmp_path / "FL MCP Bridge"
-    first = bridge._RepairTarget(dest, 5639, bridge.BridgeInstall(installed=False, path=str(dest)))
+    installation = profile.Installation(
+        version="26.2.3", build=5893, arch="x86_64", system="Windows", engine_sha256="e", launcher_sha256="l")
+    first = bridge._RepairTarget(dest, installation, bridge.BridgeInstall(installed=False, path=str(dest)))
     attempts = iter([first, ValueError("FL Studio is running")])
 
     def check():
@@ -606,7 +617,7 @@ def test_plan_reports_prerequisites_before_downloading(fault, code, desktop_mac,
     assert desktop_mac.read_bytes() == b'SCRIPT_VER = "0.2.11"\n'
 
 
-@pytest.mark.parametrize("fault", ["ok", "corrupt", "network", "warm", "unsupported", "changed-settings"])
+@pytest.mark.parametrize("fault", ["ok", "unknown-build", "corrupt", "network", "warm", "changed-fl", "changed-settings"])
 def test_managed_plan_has_zero_device_writes(desktop_mac, mac_release, fl, capsys, monkeypatch, fault):
     """Even a successful plan leaves the complete device set untouched."""
     reg = install.reg_xml_path()
@@ -619,32 +630,40 @@ def test_managed_plan_has_zero_device_writes(desktop_mac, mac_release, fl, capsy
         mac_release.files.clear()
     if fault == "warm":
         monkeypatch.setattr(install, "warm", lambda: install.InstallStep(status="FAIL", detail="failed"))
-    if fault == "unsupported":
-        monkeypatch.setattr(profile, "check_build", lambda *_: profile.BuildCheck(False, "unknown"))
-    if fault == "changed-settings":
+    plist = Path(os.environ["FL_APP"]) / "Contents" / "Info.plist"
+    newer = plistlib.dumps({"CFBundleShortVersionString": "26.9.9.9999"})
+    if fault == "unknown-build":
+        plist.write_bytes(newer)
+    if fault in {"changed-fl", "changed-settings"}:
         def fetch(url):
-            reg.write_bytes(b"user edit")
+            if fault == "changed-fl":
+                plist.write_bytes(newer)
+            else:
+                reg.write_bytes(b"user edit")
             return mac_release(url)
         monkeypatch.setattr(bridge, "fetch", fetch)
 
     args = ["--json", "--plan-devices"]
-    if fault == "ok":
+    if fault in {"ok", "unknown-build"}:
         install.main(args)
     else:
         with pytest.raises(SystemExit) as failure:
             install.main(args)
         assert failure.value.code == 1
     result = json.loads(capsys.readouterr().out)
-    if fault == "ok":
+    if fault in {"ok", "unknown-build"}:
         plan = result["devices"]
-        assert plan["build"] == 5735
+        assert plan["build"] == (5735 if fault == "ok" else 9999)
+        assert plan["host"] == {"engine": hashlib.sha256(b"fixture engine").hexdigest(), "launcher": None}
         assert set(plan["files"]) == {"midi", "notes", "plugin", "source", "binary", "label"}
         assert plan["files"]["midi"]["previous"] == hashlib.sha256(old[reg]).hexdigest()
         assert base64.b64decode(plan["files"]["binary"]["data"]) == mac_release.assets[ASSET]
         assert install._reg_xml_state(base64.b64decode(plan["files"]["midi"]["data"]).decode()) == "ok"
         assert result["controller_plan"]["status"] == "OK"
+        assert result["warm"]["status"] == "OK"
+        assert {"sound_packs", "sound_search"} <= result.keys()
     else:
-        code = "bridge_unavailable" if fault in {"corrupt", "network"} else "incomplete_install"
+        code = "bridge_unavailable" if fault in {"corrupt", "network", "changed-fl"} else "incomplete_install"
         assert result == {"setup": {"status": "FAIL", "code": code}}
     if fault == "changed-settings":
         old[reg] = b"user edit"
@@ -671,12 +690,13 @@ def test_bundled_device_plan_never_contacts_network_or_replaces_local_bridge(
         (fl / DYLIB).write_bytes(b"custom")
     for module in (install.sound_packs, install.sound_search):
         monkeypatch.setattr(module, "install", lambda: pytest.fail("network on offline setup"))
+    monkeypatch.setattr(install, "warm", lambda: pytest.fail("audio compilation during device setup"))
     args = ["--json", "--plan-devices", "--bundle", str(bundle)]
     if fault == "ok":
         install.main(args)
         result = json.loads(capsys.readouterr().out)
         assert base64.b64decode(result["devices"]["files"]["binary"]["data"]) == mac_release.assets[ASSET]
-        assert result["warm"]["status"] == "OK"
+        assert {"warm", "sound_packs", "sound_search"}.isdisjoint(result)
     else:
         with pytest.raises(SystemExit) as failure:
             install.main(args)
@@ -692,3 +712,50 @@ def test_bundle_cannot_turn_into_a_standalone_install(tmp_path, monkeypatch):
         with pytest.raises(SystemExit) as failure:
             install.main([*args, "--bundle", str(tmp_path)])
         assert failure.value.code == 2
+
+
+@pytest.mark.parametrize("bundled", [True, False])
+def test_device_plan_reuses_verified_bytes_but_reads_the_host_again(
+    desktop_mac, mac_release, fl, tmp_path, monkeypatch, capsys, bundled,
+):
+    assert bridge.install_release_only().status == "OK"
+    mac_release.fetched.clear()
+    args = ["--json", "--plan-devices"]
+    reads = []
+    if bundled:
+        bundle = tmp_path / "media"
+        bundle.mkdir()
+        for name, data in mac_release.files.items():
+            (bundle / name).write_bytes(data)
+        args += ["--bundle", str(bundle)]
+        read = device_plan._read
+
+        def observed(path):
+            if path.parent == bundle:
+                reads.append(path.name)
+            return read(path)
+
+        monkeypatch.setattr(device_plan, "_read", observed)
+
+    library = fl / DYLIB
+    verified = mac_release.assets[ASSET]
+    for current in (verified, verified + b"changed"):
+        # Keep the source record identical. Only an actual digest match permits reuse.
+        library.write_bytes(current)
+        install.main(args)
+        binary = json.loads(capsys.readouterr().out)["devices"]["files"]["binary"]
+        assert binary["previous"] == hashlib.sha256(current).hexdigest()
+        assert base64.b64decode(binary["data"], validate=True) == verified
+        assert library.read_bytes() == current
+        expected = ["SHA256SUMS"] if current == verified else ["SHA256SUMS", ASSET]
+        assert reads == (expected if bundled else [])
+        assert [url.rsplit("/", 1)[1] for url in mac_release.fetched] == ([] if bundled else expected)
+        reads.clear()
+        mac_release.fetched.clear()
+
+    library.write_bytes(verified)
+    (Path(os.environ["FL_APP"]) / "Contents/Libs/FLEngine_x64.dylib").write_bytes(b"updated host")
+    install.main(args)
+    host = json.loads(capsys.readouterr().out)["devices"]["host"]
+    assert host["engine"] == hashlib.sha256(b"updated host").hexdigest()
+    assert library.read_bytes() == verified

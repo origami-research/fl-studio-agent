@@ -42,7 +42,7 @@ RENDERS = frozenset({"render_wav", "check", "audition"})
 
 # The writes whose FL steps `general.undoUp` reverts, measured live on FL 2026 (the research note).
 # A write outside it has to leave an inverse (``History.take_back``), or undo refuses to go past it.
-REVERTS = frozenset({"write_notes", "place_sound", "load_sound"})
+REVERTS = frozenset({"write_notes", "clear_pattern", "place_sound", "load_sound"})
 
 
 def _position(read: Any) -> int:

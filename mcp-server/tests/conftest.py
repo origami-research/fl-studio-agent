@@ -20,11 +20,16 @@ from fl_mcp.store import Store
 
 
 @pytest.fixture
-def reviewed_install(monkeypatch):
+def known_install(monkeypatch):
     """Fake-wire tests run against a real packaged identity even on a host with no FL."""
+    meta = profile.packaged_profiles()["fl-26.1.5-5384-arm64.json"]["meta"]
+    installed = profile.Installation(
+        version=meta["fl_version"], build=meta["fl_build"], arch=meta["arch"], system="macOS",
+        engine_sha256=meta["engine_dylib_sha256"], launcher_sha256=None,
+    )
     monkeypatch.delenv("FLMCP_PROFILE", raising=False)
     monkeypatch.setattr(profile, "_spool_profile_path", lambda: None)
-    monkeypatch.setattr(profile, "detect_fl_version", lambda: profile.FLBuild("26.1.5", 5384, "arm64"))
+    monkeypatch.setattr(profile, "require_installation", lambda: installed)
 
 
 def pytest_addoption(parser):

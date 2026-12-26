@@ -201,11 +201,5 @@
   "spool_roots": [
     "Piano roll scripts/FLMCP",
     "Piano roll scripts"
-  ],
-  "capabilities": {
-    "note_readback_live": false,
-    "pattern_targeting_live": false,
-    "channel_targeting_live": false,
-    "score_edit_push": false
-  }
+  ]
 }

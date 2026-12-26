@@ -15,7 +15,7 @@ from fl_mcp import errors, flp
 from fl_mcp.contract import ENV_FL_LICENSE, FLLicense, fl_license_from_env
 from fl_mcp.session import lifecycle
 
-pytestmark = pytest.mark.usefixtures("reviewed_install")
+pytestmark = pytest.mark.usefixtures("known_install")
 
 
 def test_license_defaults_to_licensed_and_rejects_unknown_values():

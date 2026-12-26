@@ -16,7 +16,7 @@ from fl_mcp.schemas import BridgeInstall, PlaneStatus
 from fl_mcp.session import state as state_mod
 from fl_mcp.session.detect import BRIDGE_PROTO
 
-pytestmark = pytest.mark.usefixtures("reviewed_install")
+pytestmark = pytest.mark.usefixtures("known_install")
 
 
 @pytest.fixture(autouse=True)
@@ -163,29 +163,71 @@ def test_doctor_not_ready_names_a_fix_per_plane(tmp_path, monkeypatch):
     assert "make_agent_project" in report.project_file.fix
 
 
-def test_doctor_names_an_unknown_fl_build_and_update_path(tmp_path, monkeypatch):
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    session, _ = make_session()
-    monkeypatch.setattr(profile, "detect_fl_version", lambda: profile.FLBuild("99.0.0", 1, "arm64"))
-    report = session.doctor()
-    assert report.status == "not_ready"
-    assert report.fl_build_supported is False and report.fl_build == 1
-    assert report.note_plane.detail.startswith("unsupported FL 99.0.0")
-    assert "Update FL Studio Agent" in report.note_plane.fix
-    assert "MIDI" in report.note_plane.fix
-    assert "fl_re.discover" not in report.note_plane.fix
+def _ready_bridge(tmp_path, monkeypatch, *, installed_for=None):
+    monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
+    monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == HELLO.fl_pid)
+    monkeypatch.setattr(state_mod, "fl_process_running", lambda: True)
+    monkeypatch.setattr(state_mod, "_bridge_install", lambda: BridgeInstall(
+        installed=True, path="FL MCP Bridge", installed_for=installed_for,
+    ))
+    (tmp_path / "bridge_heartbeat.txt").write_text(
+        bridge_identity() + "unix_time=100\nproto=2\nabi=ok\nrender_rate=1\n"
+    )
+    (tmp_path / "song.flp").write_bytes(b"FLhd")
 
 
-def test_doctor_rejects_a_different_supported_build(tmp_path, monkeypatch):
+def _installation(version, build):
+    return profile.Installation(version, build, "arm64", engine_sha256="0" * 64, launcher_sha256=None)
+
+
+@pytest.mark.parametrize("installed", [None, _installation("26.1.5", 5384)])
+def test_doctor_is_ready_on_any_running_version(tmp_path, monkeypatch, installed):
+    """The running FL answers for itself, whatever is on disk or recorded beside the Bridge."""
+    _ready_bridge(tmp_path, monkeypatch, installed_for="FL 26.1.5 build 5384 (arm64)")
+    monkeypatch.setattr(profile, "read_installation", lambda: installed)
+    control = FakeControl(hello=HELLO.model_copy(update={"fl_version": (99, 0, 0, 1)}))
+    session, _ = make_session(control=control, project=tmp_path / "song.flp", clock=lambda: 101)
+    report = state_mod.doctor(session, clock=lambda: 101)
+    assert report.status == "ok" and report.project_session
+    assert report.fl_build_supported is True and report.fl_build == 1
+    assert report.note_plane.fault is None
+    assert report.bridge.installed_for == "FL 26.1.5 build 5384 (arm64)"
+
+    # The same session never accepts another version in the middle of it.
+    control.hello = control.hello.model_copy(update={"fl_version": (99, 0, 0, 2)})
+    changed = state_mod.doctor(session, clock=lambda: 101)
+    assert changed.status == "not_ready" and not changed.project_session
+    assert not changed.control_plane.connected
+    assert "could not be verified" in changed.control_plane.detail
+
+
+@pytest.mark.parametrize("installed", [None, _installation("99.0.0", 7)])
+def test_doctor_with_fl_closed_refuses_only_when_no_fl_can_be_read(tmp_path, monkeypatch, installed):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(profile, "read_installation", lambda: installed)
     session, _ = make_session()
-    assert session.profile.meta.fl_build == 5384
-    monkeypatch.setattr(profile, "detect_fl_version", lambda: profile.FLBuild("26.2.2", 5735, "arm64"))
     report = session.doctor()
     assert report.status == "not_ready"
-    assert report.fl_build_supported is False and report.fl_build == 5735
-    assert report.note_plane.detail.startswith("unsupported FL build for this session")
+    assert report.fl_build_supported is (installed is not None)
+    assert report.fl_build == (None if installed is None else 7)
     assert not report.note_plane.connected
+    assert ("No FL Studio could be read" in report.note_plane.detail) is (installed is None)
+
+
+def test_doctor_does_not_request_an_unpublished_library(monkeypatch):
+    class Published:
+        @staticmethod
+        def find_spec(name):
+            assert name == "onnxruntime"
+            return None
+
+    monkeypatch.setattr(state_mod, "PathFinder", Published)
+    monkeypatch.setattr(state_mod, "_sound_search", lambda: pytest.fail("requested sound model"))
+    monkeypatch.setattr(state_mod, "_stem_split", lambda: pytest.fail("requested stem model"))
+    session, _ = make_session()
+    report = session.doctor()
+    assert report.sound_search == "by name only: onnxruntime is not ready"
+    assert report.stem_split == "unavailable: onnxruntime is not ready"
 
 
 def test_doctor_readiness_for_every_probe_outcome(monkeypatch, tmp_path):
@@ -205,18 +247,16 @@ def test_doctor_readiness_for_every_probe_outcome(monkeypatch, tmp_path):
     monkeypatch.setattr(state_mod, "_note_plane_status", lambda **_: PlaneStatus(connected=probe(notes), fl_pid=123))
     monkeypatch.setattr(session.link, "project_session", lambda *_: "a" * 64)
     monkeypatch.setattr(state_mod, "_project_file_status", lambda _: PlaneStatus(connected=probe(project)))
-    monkeypatch.setattr(session, "_current_build", lambda: profile.BuildCheck(supported, detail))
-    monkeypatch.setattr(state_mod, "installed_bridge_build", lambda: record)
+    monkeypatch.setattr(profile, "read_installation", lambda: installed)
     outcomes = (True, False, "error")
-    builds = ((True, "known"), (False, "unsupported build"), (False, "unknown identity"))
-    cases = product(
-        outcomes, outcomes, outcomes, (*outcomes, None, "unreadable"), builds, (None, "known", "other")
-    )
+    builds = (_installation("99.0.0", 1), None)
+    cases = product(outcomes, outcomes, outcomes, (*outcomes, None, "unreadable"), builds)
     for case in cases:
-        control, notes, project, pid, (supported, detail), record = case
+        control, notes, project, pid, installed = case
         session.session_spool_root = None if pid is None else tmp_path
         report = session.doctor()
-        bridge_ok = notes is True and supported and record != "other"
+        supported = installed is not None
+        bridge_ok = notes is True and supported
         ready = control is True and project is True and pid in (True, None) and bridge_ok
         assert report.fl_build_supported is supported, case
         assert report.note_plane.connected is bridge_ok, case
@@ -312,7 +352,6 @@ def test_fresh_bridge_heartbeat_checks_owner_abi_and_audio(tmp_path, monkeypatch
     monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == 123 and owner != "dead")
     monkeypatch.setattr(state_mod, "fl_process_running", lambda: True)
 
-    monkeypatch.setattr(state_mod, "installed_bridge_build", lambda: None)
     session, _ = make_session()
     status = state_mod.doctor(session, clock=lambda: 105.0).note_plane
     assert status.connected is (owner != "dead" and abi == "ok" and rate > 0 and proto == BRIDGE_PROTO)
@@ -436,7 +475,7 @@ def test_a_missing_bridge_is_not_ready_with_the_install_command(tmp_path, monkey
 
 
 @pytest.mark.parametrize("state", [
-    "ok", "new-song", "stale-controller", "trial", "configured-trial", "unsupported", "ambiguous",
+    "ok", "new-song", "stale-controller", "trial", "configured-trial", "changed-version", "ambiguous",
     "missing-instances", "two-bridges", "different-pid", "stale-heartbeat", "dead",
 ])
 def test_project_session_requires_one_live_matching_load(tmp_path, monkeypatch, state):
@@ -476,8 +515,8 @@ def test_project_session_requires_one_live_matching_load(tmp_path, monkeypatch, 
         control.hello = HELLO.model_copy(update={"fl_ver": "Trial v26.1.5 [build 5384]"})
     elif state == "ambiguous":
         monkeypatch.setattr(control, "target_pid", lambda: None)
-    elif state == "unsupported":
-        monkeypatch.setattr(session, "_current_build", lambda: profile.BuildCheck(False, "unsupported"))
+    elif state == "changed-version":
+        control.hello = HELLO.model_copy(update={"fl_version": (26, 1, 5, 5385)})
     elif state == "stale-controller":
         control.hello = HELLO.model_copy(update={"script_ver": "0.2.12"})
     assert report().project_session is None
@@ -491,7 +530,6 @@ def test_missing_or_malformed_project_epoch_never_proves_ready(tmp_path, monkeyp
     monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
     monkeypatch.setattr(state_mod, "fl_process_running", lambda: True)
     monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == HELLO.fl_pid)
-    monkeypatch.setattr(state_mod, "installed_bridge_build", lambda: None)
     (tmp_path / "bridge_heartbeat.txt").write_text(
         f"pid=413\ninstances=1\n{epoch_line}\nunix_time=100\nproto=2\nabi=ok\nrender_rate=1\n"
     )
@@ -507,7 +545,6 @@ def test_missing_or_malformed_project_epoch_never_proves_ready(tmp_path, monkeyp
 def test_same_controller_new_bridge_epoch_requires_a_new_session(tmp_path, monkeypatch):
     monkeypatch.setattr(state_mod, "spool_roots", lambda: [tmp_path])
     monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == HELLO.fl_pid)
-    monkeypatch.setattr(state_mod, "installed_bridge_build", lambda: None)
     heartbeat = tmp_path / "bridge_heartbeat.txt"
     running = "unix_time=100\nproto=2\nabi=ok\nrender_rate=1\n"
 
@@ -629,10 +666,10 @@ def test_doctor_reports_a_dead_session_bridge_pid(tmp_path, monkeypatch):
     assert report.control_plane.fl_pid_alive is False
     assert report.status != "ok", "a dead FL pid must never report an ok session"
 
-def test_doctor_silent_wire_fix_names_the_dialog_not_a_restart(tmp_path, monkeypatch):
-    """Ports self-heal now (hot-plug, docs/21 A12), so 'restart FL' is no longer
-    the advice - the remaining silent-wire causes are a blocking dialog or a
-    missing controller assignment."""
+def test_doctor_silent_wire_fix_names_the_dialog_then_setup(tmp_path, monkeypatch):
+    """Ports self-heal (hot-plug, docs/21 A12), so a silent wire is a blocking
+    dialog, a missing controller assignment, or FL's MIDI output switched off;
+    setup repairs the last two and needs FL closed."""
     from fl_mcp.session import link as link_mod
     from fl_mcp.session import state as state_mod
 
@@ -648,4 +685,4 @@ def test_doctor_silent_wire_fix_names_the_dialog_not_a_restart(tmp_path, monkeyp
 
     assert report.control_plane.connected is False
     assert "dialog" in report.control_plane.fix.lower()
-    assert "launch order does not matter" in report.control_plane.fix.lower()
+    assert "quit FL and run fl-mcp-install" in report.control_plane.fix

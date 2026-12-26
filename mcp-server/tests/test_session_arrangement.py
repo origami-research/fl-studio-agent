@@ -23,7 +23,7 @@ from fl_mcp.schemas import AutomationPoint, PatternInfo, PlacedClip
 from fl_mcp.session import WriteRejected
 from fl_mcp.session import arrangement as arrangement_mod
 
-pytestmark = pytest.mark.usefixtures("reviewed_install")
+pytestmark = pytest.mark.usefixtures("known_install")
 
 PPQ = 96
 CHANNELS = ["Kick", "Bass", "Lead", "Pad"]

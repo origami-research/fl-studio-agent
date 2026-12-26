@@ -1,6 +1,6 @@
 [project]
 name = "fl-studio-agent"
-version = "0.1.51"
+version = "0.1.52"
 description = "FL Studio MCP server: Claude, Codex, Cursor or VS Code makes music in your own FL Studio."
 readme = "README.md"
 license = "MIT"
@@ -16,7 +16,6 @@ dependencies = [
     "pip>=24.0",
     # fl-mcp-install's Bridge download verifies HTTPS with the OS (fl/bridge.py).
     "truststore>=0.10",
-    "cryptography>=43",
     # run shows the images a cell displays.
     "pillow>=11.0",
     # The model listens by computing and plotting what it wants in run (docs/38), so the

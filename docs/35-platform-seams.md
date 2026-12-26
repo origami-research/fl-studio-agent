@@ -347,8 +347,9 @@ FL's default startup project has no Bridge, so a box must open the agent project
 The console session's FL launch (logon script and relaunch task) should therefore reset the agent project from the template, start loopMIDI first, and pass the project path to `FL64.exe`.
 
 FL for Windows keeps the MIDI assignment in `HKCU\Software\Image-Line\FL Studio <N>\Devices`, not in a `reg.xml`.
-It rewrites that key on every clean exit (each box stop or reboot) with every port it has seen, and started from the rewrite it links no output to the controller script.
-So the launch must re-apply the assignment (`fl_mcp.fl.install.configure_midi`, FL closed) before every start.
+FL records every MIDI port it has seen there from its first session on, and once one of them has no port, it sends the controller's replies nowhere unless `General\Enable MIDI output` is `1`.
+FL adds that switch itself on a clean exit, as `0` when it was missing.
+Setup (`fl_mcp.fl.install.configure_midi`, FL closed) therefore writes the switch together with the assignment, and FL then keeps both through kills and clean exits (live on 26.2.3, 2026-12-26).
 
 FL for Windows indexes the plugin and host VMTs from the first declared virtual, with no Free Pascal header (`fl_host_abi.h`).
 

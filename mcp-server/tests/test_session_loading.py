@@ -55,7 +55,7 @@ from fl_mcp.session import WriteRejected
 from fl_mcp.session import loading as loading_mod
 from fl_mcp.template import template_path
 
-pytestmark = pytest.mark.usefixtures("reviewed_install")
+pytestmark = pytest.mark.usefixtures("known_install")
 
 KICK = "Packs/Drums/Kicks/808 Kick.wav"
 COWBELL = "Packs/Drums/Percussion/808 Cowbell.wav"
@@ -931,10 +931,9 @@ def test_add_names_the_missing_sampler_preset_before_fl_is_asked(live, patches):
     assert not touched_fl(control, spool)
 
 
-def test_warming_runs_a_sessions_first_calls_so_the_servers_first_place_compiles_nothing(tmp_path, monkeypatch):
-    """warm() works before there are any sound packs, with a real decode and stretch that leave the server's
-    numba cache holding every function place()'s stretch compiles: a stretch in another fresh process (the
-    server's first place() of a loop at another tempo) compiles nothing."""
+@pytest.mark.parametrize("prewarm", [False, True], ids=["bundled", "standalone"])
+def test_first_stretch_uses_or_populates_the_server_cache(tmp_path, monkeypatch, prewarm):
+    """A fresh server can stretch without packs, and never recompiles a warmed stretch."""
     fl = tmp_path / "FL"
     monkeypatch.setenv("FL_APP", str(fl))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -946,12 +945,12 @@ def test_warming_runs_a_sessions_first_calls_so_the_servers_first_place_compiles
         # A cache miss can overwrite the same path.
         return {p: p.stat().st_mtime_ns for p in cache.rglob("*") if p.is_file()}
 
-    step = warm(cache)
-
-    assert step.status == "OK", step.detail
-    assert "NUMBA_OPT" not in os.environ
+    if prewarm:
+        step = warm(cache)
+        assert step.status == "OK", step.detail
+        assert "NUMBA_OPT" not in os.environ
     warmed = compiled()
-    assert any("overlap_add" in p.name for p in warmed)
+    assert any("overlap_add" in p.name for p in warmed) is prewarm
 
     wav = tmp_path / "loop.wav"
     soundfile.write(wav, 0.5 * np.sin(2 * np.pi * 440 * np.arange(44100) / 44100), 44100)
@@ -963,7 +962,10 @@ def test_warming_runs_a_sessions_first_calls_so_the_servers_first_place_compiles
     )
     subprocess.run([sys.executable, "-c", place, str(wav), str(output)], env={**os.environ, "NUMBA_CACHE_DIR": str(cache)}, check=True)
 
-    assert compiled() == warmed
+    if prewarm:
+        assert compiled() == warmed
+    else:
+        assert any("overlap_add" in p.name for p in compiled())
     y, sr = soundfile.read(output)
     assert len(y) == round(sr / 0.8) and np.isfinite(y).all()
     assert np.fft.rfftfreq(len(y), 1 / sr)[np.argmax(abs(np.fft.rfft(y)))] == pytest.approx(440, abs=1)

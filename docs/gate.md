@@ -14,8 +14,7 @@ exact head SHA, then runs the gate there. A PR number is fetched from
 stale tracking branch.
 
 The gate runs `uv sync --locked --python 3.12`, installs the repository root editable into the
-`mcp-server` environment (the e2e tests import `harness`), and runs the same build
-admission proof as CI and public mirror verification. It rehearses publication,
+`mcp-server` environment (the e2e tests import `harness`). It rehearses publication,
 fetches the proprietary SDK, builds and tests native code, then runs `uv run pytest -q` and
 `uvx ruff check`. Native work comes before pytest so the Python/C++ differential
 test is eligible to run. The SDK fetch, build, tests, Python tests, and Ruff are

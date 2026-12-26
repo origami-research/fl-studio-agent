@@ -66,7 +66,6 @@ def scrape_into(profile: CapabilityProfile, dylib: Path) -> CapabilityProfile:
         merged["getters"] = []
         merged["push_events"] = []
         merged["dispatcher"]["inert_in_range"] = []
-        merged["capabilities"] = dict.fromkeys(merged["capabilities"], False)
         merged["tick"] = {"mean_ms": 0, "max_ms": 0, "frontmost_required": True}
     return parse_profile(merged)
 
@@ -128,12 +127,12 @@ def diff_report(baseline: CapabilityProfile, current: CapabilityProfile) -> str:
     """The deliverable a human reads: what changed between two profiles.
 
     Compares the blocks that carry meaning - the dispatcher surface, struct
-    layouts, getters, capabilities - and reports each field-level change by
+    layouts, getters - and reports each field-level change by
     name. An empty diff prints one line; that is itself the answer ("nothing
     moved on this build")."""
     old, new = profile_to_dict(baseline), profile_to_dict(current)
     changes: list[str] = []
-    for block in ("meta", "dispatcher", "structs", "getters", "capabilities", "tick", "flp", "fst"):
+    for block in ("meta", "dispatcher", "structs", "getters", "tick", "flp", "fst"):
         _diff_into(changes, block, old.get(block), new.get(block))
     if not changes:
         return "diff vs baseline: no change"

@@ -152,10 +152,6 @@ python_suite() {
 if ! (cd "$checkout" && python_suite); then
   record_failure "Python sync and test suite failed"
 fi
-begin_check  # installed-build admission and catalog withdrawal
-if ! bash "$checkout/.github/scripts/prove-build.sh"; then
-  record_failure "build admission proof failed"
-fi
 begin_check  # ruff
 if ! (cd "$checkout" && uvx ruff check .); then
   record_failure "ruff failed"

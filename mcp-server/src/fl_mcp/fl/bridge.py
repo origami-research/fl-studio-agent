@@ -27,7 +27,7 @@ import sys
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import truststore
 
@@ -37,6 +37,9 @@ from fl_mcp.schemas import BridgeInstall
 from .paths import bridge_binary_name, bridge_plugin_dir, fl_app
 from .process import fl_process_running
 from .steps import InstallStep
+
+if TYPE_CHECKING:
+    from fl_mcp.profile import Installation
 
 RELEASE_DOWNLOAD = "https://github.com/origami-research/fl-studio-agent/releases/download"
 # Asset names the release workflow (.github/workflows/release.yml) publishes.
@@ -106,7 +109,7 @@ def _place(data: bytes, source: str, *, explicit: bool, dest_dir: Path) -> Insta
     if not dest_dir.parent.is_dir():
         return _needs_user(f"FL Studio's native Effects folder not found: {dest_dir.parent} "
                            "(set FL_APP to FL Studio's app or FL64.exe if it is installed elsewhere)", explicit=explicit)
-    from fl_mcp.profile import BRIDGE_BUILD_RECORD, detect_fl_version
+    from fl_mcp.profile import BRIDGE_BUILD_RECORD, read_installation
 
     try:
         dest_dir.mkdir(exist_ok=True)
@@ -119,9 +122,9 @@ def _place(data: bytes, source: str, *, explicit: bool, dest_dir: Path) -> Insta
         # Capital V matches the field in stock plugins' Plugin.nfo (e.g. Fruity Balance).
         _write_if_changed(dest_dir / "Plugin.nfo", "ps_Vendorname=FL MCP\n", newline="\n")
         _write_if_changed(dest_dir / SOURCE_RECORD, f"{source}\nsha256 {digest}\n")
-        fl_build = detect_fl_version()
-        if fl_build is not None:
-            _write_if_changed(dest_dir / BRIDGE_BUILD_RECORD, f"{fl_build.label()}\n")
+        installation = read_installation()
+        if installation is not None:
+            _write_if_changed(dest_dir / BRIDGE_BUILD_RECORD, f"{installation.label()}\n")
     except OSError as exc:
         with contextlib.suppress(OSError):
             (dest_dir / f".{bridge_binary_name()}.partial").unlink(missing_ok=True)
@@ -161,28 +164,16 @@ def install_built(built: Path) -> InstallStep:
 
 class _RepairTarget(NamedTuple):
     directory: Path
-    build: int
+    installation: Installation
     previous: BridgeInstall
 
 
 def _repair_destination() -> _RepairTarget:
-    """Resolve a supported FL app. Refuse redirected or shared Bridge files."""
-    from fl_mcp.profile import BRIDGE_BUILD_RECORD, check_build
+    """Resolve a readable FL Studio. Refuse redirected or shared Bridge files."""
+    from fl_mcp.profile import BRIDGE_BUILD_RECORD, require_installation
 
-    app = fl_app()
-    if sys.platform == "win32":
-        if app.name.lower() != "fl64.exe" or not app.is_file():
-            raise ValueError("No FL Studio executable detected")
-        root = app.parent
-    elif sys.platform == "darwin":
-        if not (app / "Contents" / "Info.plist").is_file():
-            raise ValueError("No FL Studio app detected")
-        root = app
-    else:
-        raise ValueError("FL Studio requires macOS or Windows")
-    check = check_build()
-    if not check.supported or check.build is None:
-        raise ValueError(check.detail)
+    installation = require_installation()
+    root = fl_app().parent if sys.platform == "win32" else fl_app()
     dest = bridge_plugin_dir()
     if not dest.parent.is_dir() or dest.resolve() != root.resolve() / dest.relative_to(root):
         raise ValueError("Cannot verify FL Studio's native Effects folder")
@@ -193,9 +184,9 @@ def _repair_destination() -> _RepairTarget:
             raise ValueError(f"Unsafe Bridge destination: {leaf}")
     if fl_process_running():
         raise ValueError("FL Studio is running. Leave the Bridge unchanged.")
-    # The same path can now contain a different supported host or a user's
+    # The same path can now contain a different FL Studio or a user's
     # own Bridge. Capture both before leaving the machine to fetch the asset.
-    return _RepairTarget(dest.resolve(), check.build, installed())
+    return _RepairTarget(dest.resolve(), installation, installed())
 
 
 def install_release_only() -> InstallStep:

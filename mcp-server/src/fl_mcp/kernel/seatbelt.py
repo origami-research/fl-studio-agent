@@ -240,7 +240,7 @@ def build_profile(workspace: Workspace, runtime: Iterable[Path], stock: Iterable
 def runtime_paths(python: Path = Path(sys.executable)) -> tuple[Path, ...]:
     """What the engine's interpreter reads at startup: itself, its venv, its base Python, its sys.path."""
     out = subprocess.run(
-        [str(python), "-I", "-c", _RUNTIME_QUERY], capture_output=True, text=True, check=True, timeout=60
+        [str(python), "-IB", "-c", _RUNTIME_QUERY], capture_output=True, text=True, check=True, timeout=60
     ).stdout
     return tuple(Path(entry) for entry in json.loads(out) if entry)
 

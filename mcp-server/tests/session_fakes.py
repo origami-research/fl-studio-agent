@@ -26,7 +26,6 @@ from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION
 from fl_mcp.core.carriers.wire import MidiControl
 from fl_mcp.core.transport import Transport
 from fl_mcp.platform import Platform
-from fl_mcp.profile import CapabilityProfile
 from fl_mcp.schemas import (
     ControlResponse,
     HelloEvent,
@@ -246,7 +245,6 @@ def make_session(
     store: FakeStore | None = None,
     project: Path | None = None,
     session_spool_root: Path | None = None,
-    profile: CapabilityProfile | None = None,
     plugin_param_models: tuple[PluginParamModel, ...] = (),
     platform: FakePlatform | None = None,
     fl_license: FLLicense = FLLicense.LICENSED,
@@ -266,7 +264,6 @@ def make_session(
         # NEVER the real MidiControl in the fast suite (real ports + open FL
         # segfault rtmidi); a recycle in a test yields another silent fake.
         control_factory=cast(Any, lambda: FakeControl(hello=None)),
-        profile=profile,
         plugin_param_models=plugin_param_models,
         platform=cast(Platform, platform or FakePlatform()),
         fl_license=fl_license,

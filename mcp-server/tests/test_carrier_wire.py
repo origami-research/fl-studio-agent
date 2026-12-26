@@ -143,9 +143,9 @@ def host_wire(request, rig, monkeypatch, tmp_path):
         assert not worker.is_alive()
 
 
-@pytest.mark.usefixtures("reviewed_install")
+@pytest.mark.usefixtures("known_install")
 @pytest.mark.parametrize("change", [
-    "stable", "wrong-build", "same-build-restart", "trial", "loading", "loaded", "failed",
+    "stable", "unknown-build", "wrong-build", "same-build-restart", "trial", "loading", "loaded", "failed",
 ])
 def test_save_through_real_codec_and_controller(monkeypatch, host_wire, change):
     """Only FL and the physical ports are fake. Warm the carrier's stale hello first."""
@@ -169,9 +169,11 @@ def test_save_through_real_codec_and_controller(monkeypatch, host_wire, change):
         script.OnIdle()
 
     monkeypatch.setattr(outgoing, "send_message", send)
+    if change == "unknown-build":
+        fields[:4] = [99, 0, 0, 1]
     script.OnInit()
     session, _ = make_session(control=control, session_spool_root=root)
-    assert session._ensure_hello().fl_version == (26, 1, 5, 5384)
+    assert session._ensure_hello().fl_version == tuple(fields[:4])
     if change == "wrong-build":
         fields[:4] = [26, 9, 9, 9999]
     elif change == "same-build-restart":
@@ -188,7 +190,7 @@ def test_save_through_real_codec_and_controller(monkeypatch, host_wire, change):
         with pytest.raises(errors.ToolError) as refused:
             session.set_tempo(142)
         assert refused.value.category == "unsupported_fl_build"
-    if change == "stable":
+    if change in {"stable", "unknown-build"}:
         session.save_project()
         assert events == ["probe", "save", "probe"]
     else:

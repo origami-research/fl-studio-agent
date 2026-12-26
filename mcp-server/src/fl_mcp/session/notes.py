@@ -322,12 +322,16 @@ class BridgeLane:
         before = _before_write(session, op)
         if not notes and mode == "merge":
             return before  # nothing to add: FL is not touched
-        self._select_target_channel(target.channel)
         close_piano_roll(session)
+        ppq = self._ppq() if notes else None
+        # The Bridge writes to whichever channel is selected when the command arrives, so
+        # nothing may run between this confirmed selection and the send. It stays selected.
+        if target.channel is not None:
+            select_only(session, target.channel, unchanged="No notes were written.")
         # The wire writes notes with add_notes and empties a track with clear_notes, so a
         # replace with no notes is a clear, as it is on the file lane.
         if notes:
-            command_id = self._send("add_notes", target=target, notes=notes, mode=mode, ppq=self._ppq())
+            command_id = self._send("add_notes", target=target, notes=notes, mode=mode, ppq=ppq)
         else:
             command_id = self._send("clear_notes", target=target)
         # FHD_AddNotesToPR has no getter. A fresh FL save outranks the acknowledgement.
@@ -335,6 +339,14 @@ class BridgeLane:
         if saved is not None:
             ppq, after = saved
             _verify_roll(op, before or [], notes, after, ppq)
+        elif target.channel is not None and (now := _selected_channel(session.link)) not in (None, target.channel):
+            raise WriteRejected(
+                f"Channel {now} was selected in FL Studio during this edit to channel {target.channel}, "
+                "so the edit may have changed either one.",
+                fix="Ask the user to check both channels, and to undo in FL Studio if the wrong one changed. "
+                    "Do not repeat the edit before that.",
+                retryable=False,
+            )
         elif mode == "replace":
             after = notes
         elif before is not None:
@@ -345,17 +357,6 @@ class BridgeLane:
             log.info("bridge command %d merged onto an unknown baseline; state not recorded", command_id)
             return None
         return _commit(session, op, before or [], after, self.name, command_id)
-
-    def _select_target_channel(self, target_channel: int | None) -> None:
-        """Make the Bridge's selected-channel side effect match the target.
-
-        The router admitted this lane because the profile proves this exact
-        select-then-verify sequence. Selection intentionally remains changed so
-        consecutive channel writes do not thrash FL's visible selection.
-        """
-        if target_channel is None or self._session.caps.bridge_channel == target_channel:
-            return
-        select_only(self._session, target_channel, unchanged="No notes were written.")
 
     def _send(self, op: str, **args: Any) -> int:
         """Spool one command and block for the bridge's response; returns the

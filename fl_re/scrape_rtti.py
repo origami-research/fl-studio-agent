@@ -29,7 +29,7 @@ never guess).
 CLI: ``python -m fl_re.scrape_rtti --dylib <path> [--merge profile.json]``.
 ``--merge`` updates only the scraper-owned blocks (meta hash/arch/sources,
 structs, dispatcher addresses/offsets/bound) and never the live-probe-owned
-ones (unsafe ids, getters, push_events, tick, capabilities) - the two sources
+ones (unsafe ids, getters, push_events, tick) - the two sources
 compose into one profile without clobbering each other.
 """
 
@@ -395,7 +395,7 @@ def merge_scrape(doc: dict, result: ScrapeResult, generated: str) -> dict:
     Scraper-owned: meta.{engine_dylib_sha256, arch, generated, sources},
     structs, dispatcher.{vmt_first_method_offset, host_dispatcher_addr,
     jump_table_addr, handled_max_id}. Live-probe-owned blocks (unsafe ids,
-    inert_in_range, getters, push_events, tick, capabilities) and the format
+    inert_in_range, getters, push_events, tick) and the format
     blocks (flp, fst, ppq, spool_roots) are preserved verbatim.
     handled_max_id / jump_table_addr are left untouched when undetected - the
     caller reports that, this function never erases a fact.

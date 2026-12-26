@@ -78,7 +78,6 @@ class CapabilityProfile:
     flp: FlpFacts
     fst: FstFacts
     ppq_default: int
-    capabilities: ProfileCapabilities
     tick: TickFacts
 ```
 

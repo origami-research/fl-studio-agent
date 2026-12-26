@@ -143,7 +143,7 @@ $flmcpBootstrap = {
         }
         Write-Notice 'Installing uv...'
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        Invoke-RestMethod -Uri $UvInstallUrl | Invoke-Expression
+        Invoke-RestMethod -Uri $UvInstallUrl | Invoke-Expression | Out-Host
         if ($env:USERPROFILE) {
             foreach ($dir in @((Join-Path $env:USERPROFILE '.cargo\bin'), (Join-Path $env:USERPROFILE '.local\bin'))) {
                 if (Test-Path -LiteralPath $dir) {
@@ -342,7 +342,8 @@ $flmcpBootstrap = {
                     Write-Notice "$_"
                 }
             } else {
-                & $uvxExe @uvxArgs
+                # Uncaptured output would join this block's return value, which is the exit code.
+                & $uvxExe @uvxArgs | Out-Host
             }
             $code = if (Test-Path Variable:LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
         } finally {

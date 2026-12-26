@@ -35,7 +35,7 @@ from fl_mcp.kernel import wire
 from fl_mcp.schemas import Note, Target, WriteResult
 from fl_mcp.session import FLSession, NotePlaneUnavailable, WriteRejected
 
-pytestmark = pytest.mark.usefixtures("reviewed_install")
+pytestmark = pytest.mark.usefixtures("known_install")
 
 
 @pytest.fixture(autouse=True)
@@ -326,6 +326,26 @@ def test_clear_pattern_clears_each_track_with_notes_and_never_fls_clear_pattern(
     assert session.read_notes(kick) == [] and session.read_notes(bass) == []
     assert keys(session.read_notes(other)) == keys(NOTES), "another pattern keeps its notes"
     assert "patterns.clearPattern" not in [op for op, _ in control.calls]
+
+
+def test_one_undo_takes_back_a_pattern_cleared_on_several_channels(project, no_reload):
+    """Live on FL 26.1.6 and 26.2.3 (2026-12-26): one undo brought back only the last channel cleared."""
+    control = live_template()
+    undone = []
+    control.handlers |= {
+        "patterns.patternMax": lambda args: 1,
+        "state.undo_probe": lambda args: {"history_pos": len(no_reload), "history_last": len(undone)},
+        "general.undoUp": lambda args: undone.append(1),
+    }
+    session, _ = make_session(control=control, project=project)
+    for channel in (0, 1):
+        session.write_notes(Target(pattern=1, channel=channel), NOTES, "replace")
+    before = session.undo_mark()
+
+    assert len(session.clear_pattern(1)) == 2
+    assert session.undo_mark() == before + 2, "FL made one step for each channel"
+    assert session.undo() == 1
+    assert session.undo_mark() == before
 
 
 def test_clear_pattern_older_snapshot_cannot_erase_a_later_addition(project, no_reload):

@@ -5,15 +5,15 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from importlib.machinery import PathFinder
 from typing import TYPE_CHECKING
 
-from fl_mcp import errors, flp
+from fl_mcp import errors, flp, profile
 from fl_mcp.contract import FLLicense
 from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION, controller_protocol_matches
 from fl_mcp.core.carriers.spool import spool_roots
 from fl_mcp.fl.paths import fl_user_data_dir, log_dir
 from fl_mcp.fl.process import bridge_pid, fl_process_running, pid_alive
-from fl_mcp.profile import installed_bridge_build
 from fl_mcp.schemas import (
     BridgeInstall,
     Channel,
@@ -205,24 +205,18 @@ def doctor(session: FLSession, *, clock: Callable[[], float] = time.time) -> Doc
     except Exception as exc:  # noqa: BLE001 - doctor must report failed probes
         control_plane = failed_probe("control plane", exc)
 
-    check = session._current_build()
-    supported, profile_detail = check.supported, check.detail
+    # The running FL Studio speaks for itself; the installed one answers while FL is closed.
+    # Neither is compared with a list: finding no FL Studio at all is the only refusal.
+    running = session.link.fl_version if control_plane.connected else None
+    installed = None if running else profile.read_installation()
+    build = running[3] if running else installed.build if installed and installed.build > 0 else None
+    supported = running is not None or installed is not None
     if not supported:
         note_plane = PlaneStatus(
             connected=False,
-            detail=profile_detail,
-            fix="Update FL Studio Agent and restart your client. If this build is still unsupported, "
-            "send the FL version, build and architecture to support. Reconfiguring MIDI won't fix it.",
-        )
-    installed_for = installed_bridge_build()
-    if installed_for is not None and supported and installed_for != profile_detail:
-        detail = f"Bridge installed for {installed_for}, running {profile_detail}"
-        note_plane = PlaneStatus(
-            connected=False,
-            fault="bridge_mismatch",
-            detail=detail,
-            fix="Rerun fl-mcp-install after an FL update; if the Bridge still does not answer, "
-            "build it for this FL build (SETUP.md, 'Build the Bridge yourself').",
+            detail="No FL Studio could be read: none has answered and no installation was found.",
+            fix="Install or open FL Studio. For a custom location, set FL_APP to FL Studio's app "
+            "or FL64.exe, then re-check.",
         )
 
     try:
@@ -250,20 +244,33 @@ def doctor(session: FLSession, *, clock: Callable[[], float] = time.time) -> Doc
         except Exception as exc:  # noqa: BLE001 - doctor must report failed probes
             control_plane = failed_probe("project session", exc)
             live = False
+    search, stems = _audio_status()
     return DoctorReport(
         status="ok" if live and project_file.connected else "not_ready",
         fl_build_supported=supported,
-        fl_build=check.build,
+        fl_build=build,
         fl_license="trial" if session.link.trial_observed else None,
         project_session=project_session,
         control_plane=control_plane,
         note_plane=note_plane,
         project_file=project_file,
         bridge=bridge,
-        sound_search=_sound_search(),
-        stem_split=_stem_split(),
+        sound_search=search,
+        stem_split=stems,
         logs=str(log_dir()),
     )
+
+
+def _audio_status() -> tuple[str, str]:
+    # A managed import hook can wait for an optional library to be unpacked.
+    # Doctor and checkpoint verification run before that worker can start.
+    # Query published paths only. Actual tool calls still use the import hook.
+    try:
+        if PathFinder.find_spec("onnxruntime") is None:
+            return "by name only: onnxruntime is not ready", "unavailable: onnxruntime is not ready"
+        return _sound_search(), _stem_split()
+    except Exception as exc:  # noqa: BLE001 - optional inventory cannot veto a connection
+        return f"sound search probe failed: {exc}", f"unavailable: {exc}"
 
 
 def _sound_search() -> str:
@@ -316,9 +323,7 @@ def _control_plane_status(session: FLSession, liveness: dict[str, int | bool | N
         stale_controller = not controller_protocol_matches(hello.script_ver)
         if not stale_controller:
             try:
-                hello = session.link.confirm_host(
-                    session.profile.meta.fl_version, session.profile.meta.fl_build, recycle_limit=DOCTOR_RECYCLE_SECONDS,
-                )
+                hello = session.link.confirm_host(recycle_limit=DOCTOR_RECYCLE_SECONDS)
             except errors.ToolError as exc:
                 return PlaneStatus(connected=False, detail=exc.message, fix=exc.fix, **liveness)
         return PlaneStatus(
@@ -359,9 +364,9 @@ def _control_plane_status(session: FLSession, liveness: dict[str, int | bool | N
         return PlaneStatus(
             connected=False,
             detail="FL Studio is running but the controller script has not said hello",
-            fix="Close any dialog in FL (its welcome screen blocks the controller), and "
-            "confirm the FLMCP controller script is assigned in FL's MIDI settings "
-            "(`python -m fl_mcp.fl.install`). Ports self-heal; launch order does not matter.",
+            fix="Close any dialog in FL (its welcome screen blocks the controller). If it stays "
+            "silent, quit FL and run fl-mcp-install, which assigns the controller and turns on "
+            "FL's MIDI output, then open FL again.",
             **liveness,
         )
     return PlaneStatus(

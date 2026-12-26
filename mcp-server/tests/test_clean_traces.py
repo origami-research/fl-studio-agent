@@ -47,7 +47,7 @@ from fl_mcp.kernel.launch import PosixLauncher, Workspace
 from fl_mcp.schemas import Note, SpoolResponse, Target
 from fl_mcp.store import Store
 
-pytestmark = pytest.mark.usefixtures("reviewed_install")
+pytestmark = pytest.mark.usefixtures("known_install")
 
 # The engine's internals, as the models in those runs quoted them back.
 INTERNAL_WORDS = re.compile(

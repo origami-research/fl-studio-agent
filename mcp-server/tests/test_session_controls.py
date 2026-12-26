@@ -30,7 +30,7 @@ from fl_mcp.schemas import ControlResponse, MixerEffect, PluginParamModel, Plugi
 from fl_mcp.session import FLSession, WriteRejected, controls
 from fl_mcp.session import facade as facade_mod
 
-pytestmark = pytest.mark.usefixtures("reviewed_install")
+pytestmark = pytest.mark.usefixtures("known_install")
 
 
 @pytest.fixture()

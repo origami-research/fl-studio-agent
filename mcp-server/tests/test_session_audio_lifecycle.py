@@ -21,7 +21,7 @@ from fl_mcp.session import detect as detect_mod
 from fl_mcp.session import state as state_mod
 from fl_mcp.session.detect import read_heartbeat
 
-pytestmark = pytest.mark.usefixtures("reviewed_install")
+pytestmark = pytest.mark.usefixtures("known_install")
 
 # The session's wall clock, pinned to the heartbeat's own stamp. Heartbeat
 # freshness is wall-clock age (the Bridge stamps unix_time), so a host that

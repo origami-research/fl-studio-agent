@@ -32,10 +32,8 @@ def test_reconstructs_header_and_only_compares_measured_fields():
     assert report["catalog"] == "exact"
     assert report["action"] == "review"
     assert report["changes"] == {"dispatcher.handled_max_id": {"before": 109, "after": 111}}
-    assert "live_capabilities" in report["observation"]["gaps"]
     assert candidate == generate(LATER)
     assert lab.plan(observed(ORIGINAL), header=HEADER)[1] == HEADER
-    assert "capabilities" not in report["observation"]
 
 
 def test_an_unseen_build_gets_triage_but_no_header():
@@ -44,10 +42,12 @@ def test_an_unseen_build_gets_triage_but_no_header():
     item = replace(old, build=replace(old.build, build=7777), engine_sha256="a" * 64, profile=newer)
     report, output = lab.plan(item, header=HEADER)
     assert report["catalog"] == "unknown" and report["action"] == "review"
+    assert report["matching_layout_builds"] == [5735]
     assert output is None
     changed = replace(newer, dispatcher=replace(newer.dispatcher, vmt_first_method_offset=208))
     report, output = lab.plan(replace(item, profile=changed), header=HEADER)
     assert report["action"] == "rebuild" and output is None
+    assert report["matching_layout_builds"] == []
 
 
 @pytest.mark.skipif(

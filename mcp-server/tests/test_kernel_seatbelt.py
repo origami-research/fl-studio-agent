@@ -15,6 +15,7 @@ import contextlib
 import os
 import socket
 import time
+import venv
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -47,6 +48,18 @@ network = pytest.mark.skipif(os.environ.get("FLMCP_NETWORK_TESTS") != "1", reaso
 @pytest.fixture
 def workspace(tmp_path) -> Workspace:
     return Workspace.create(tmp_path / "kernel")
+
+
+def test_runtime_discovery_never_writes_into_the_interpreter(tmp_path):
+    # The path query runs outside Seatbelt. -I ignores PYTHONDONTWRITEBYTECODE.
+    venv.create(tmp_path, symlinks=os.name != "nt")
+    (packages,) = tmp_path.glob("Lib/site-packages" if os.name == "nt" else "lib/python*/site-packages")
+    python = tmp_path / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    # A .pth line imports it at startup. Ubuntu's own sitecustomize would shadow one written here.
+    (packages / "flmcp_probe.py").write_text('import sys; sys.path.append("probe-visible")')
+    (packages / "flmcp_probe.pth").write_text("import flmcp_probe")
+    assert Path("probe-visible") in seatbelt.runtime_paths(python)
+    assert not (packages / "__pycache__").exists()
 
 
 # -- the generated profile ------------------------------------------------------------------

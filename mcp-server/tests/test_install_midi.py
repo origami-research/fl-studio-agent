@@ -542,9 +542,11 @@ def test_windows_device_plan_preserves_unknown_settings_and_active_devices():
     assert json.dumps(reg.keys) == snapshot
 
 
-def test_windows_assignment_resets_the_newest_fl_settings_key_to_the_installer_set():
-    """FL started from its own exit rewrite links no output to the controller;
-    the installer's key set (the fields FL writes for a hand assignment) links."""
+def test_windows_assignment_survives_the_devices_fl_remembers():
+    """Live, 26.2.3 and 26.1.6, 2026-12-26: with the switch missing, the reply
+    port as an input or a Microsoft output without a port each left the controller
+    silent on every start. With it on, FL's own rewrite linked after kills and
+    clean exits, so the outputs FL remembers stay as they are."""
     reg = _FakeRegistry([rf"{IL}\FL Studio 21\General", rf"{IL}\FL Studio 26\General", rf"{IL}\Shared\Paths"])
     for sub, values in _FL_PERSISTED_DEVICES.items():
         reg.keys[rf"{IL}\FL Studio 26\Devices\{sub}"] = dict(values)
@@ -557,7 +559,9 @@ def test_windows_assignment_resets_the_newest_fl_settings_key_to_the_installer_s
         r"MIDI output\FLMCP Res": {"Port": "1", "IDString": "-"},
         # Parked off the control port, or FL links it to the script and the replies loop back.
         r"MIDI output\FLMCP Req": {"Port": "2", "IDString": "-"},
+        **{name: values for name, values in _FL_PERSISTED_DEVICES.items() if "Microsoft" in name},
     }
+    assert reg.values(rf"{IL}\FL Studio 26\General") == {"Enable MIDI output": "1"}
     assert not any("FL Studio 21\\Devices" in k for k in reg.keys)
 
 
@@ -572,6 +576,18 @@ def test_windows_assignment_keeps_a_device_someone_assigned():
     assert install.configure_midi_registry(reg).status == "OK"
     assert reg.values(keyboard_in) == {"Type": "0", "Port": "-1", "Enabled": "1"}
     assert reg.values(synth_out) == {"Port": "3", "IDString": "-"}
+
+
+def test_windows_turns_on_the_reply_switch_fl_wrote_as_off():
+    from fl_mcp.fl.device_plan import registry_plan
+
+    general = rf"{IL}\FL Studio 26\General"
+    reg = _FakeRegistry()
+    reg.keys[general] = {"Enable MIDI output": "0", "Run counter": "3"}
+    row = next(row for row in registry_plan(reg, 26) if row["key"] == general)
+    assert (row["before"], row["after"]) == ({"Enable MIDI output": "0"}, {"Enable MIDI output": "1"})
+    assert install.configure_midi_registry(reg).status == "OK"
+    assert reg.values(general) == {"Enable MIDI output": "1", "Run counter": "3"}
 
 
 def test_windows_assignment_warns_when_fl_never_ran_for_this_user():

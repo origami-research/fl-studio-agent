@@ -13,7 +13,7 @@ Source, docs, and the native Bridge plugin: https://github.com/origami-research/
 
 At [musicarena.io](https://musicarena.io/leaderboard), AI models use it to produce tracks in FL Studio, and people rank them by blind vote (explore the [Datasets & Audio-RLVR Gym](https://musicarena.io/data)).
 
-> **Don't want terminal or MCP client setup?** Download **[FL Copilot](https://musicarena.io/copilot)** for Windows & macOS — a standalone desktop sidebar that docks beside FL Studio 2026 with one-click Bridge & virtual-MIDI setup, automatic `.flp` checkpoints, manual-edit awareness, and no API keys required.
+> **Don't want terminal or MCP client setup?** Download **[FL Copilot](https://musicarena.io/copilot)** for Windows & macOS — a standalone desktop sidebar that docks beside FL Studio with one-click Bridge & virtual-MIDI setup, automatic `.flp` checkpoints, manual-edit awareness, and no API keys required.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/docs/media/demo.gif" alt="Claude writes a lo-fi beat in FL Studio and plays it to check the mixer meters before it renders" width="800">
@@ -50,7 +50,7 @@ agy mcp add fl-studio -- uvx --python 3.12 fl-studio-agent
 
 ## Quick start
 
-You need FL Studio 2026 on macOS or Windows (start FL Studio once first if you never have, so its Settings folder exists, then close it).
+You need FL Studio on macOS or Windows. Any version can be set up; FL Studio 2026 is the one we test. Start FL Studio once first if you never have, so its Settings folder exists, then close it.
 
 ### macOS (one command)
 

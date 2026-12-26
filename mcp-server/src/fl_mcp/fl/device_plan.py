@@ -38,13 +38,14 @@ def registry_plan(registry: install.FLRegistry, major: int) -> list[dict]:
     root = f"{install.IMAGE_LINE_KEY}\\{name}"
     if name not in registry.subkeys(install.IMAGE_LINE_KEY):
         raise PlanError("fl_not_initialized", "Start FL once to create MIDI settings")
-    keys = dict.fromkeys(install._stale_device_keys(registry, root + r"\Devices"))
-    keys.update({f"{root}\\{suffix}": values for suffix, values in install.WINDOWS_ASSIGNMENT.items()})
-    keys.update({f"{root}\\{suffix}": values for suffix, values in install.FL_OPTIONS.items()})
+    owned = {**install.WINDOWS_ASSIGNMENT, **install.FL_OPTIONS}
+    if install.RES_PORT_NAME in registry.subkeys(rf"{root}\Devices\MIDI input"):
+        owned = {install.RES_INPUT: None, **owned}
+    keys = {f"{root}\\{suffix}": values for suffix, values in owned.items()}
     result = []
     for path, after in keys.items():
         before = registry.values(path)
-        if path.endswith(r"\General\StepSeqForm"):
+        if path.removeprefix(f"{root}\\") in install.FL_OPTIONS:
             before = {key: before[key] for key in after if key in before}
         missing = []
         probe = path
@@ -96,11 +97,8 @@ def _bundled_release(bundle: Path) -> bridge.Release:
 
 
 def prepare(bundle: Path | None = None) -> dict:
-    """Downloads and cache warmup may occur. No FL project, preferences, plugin or controller writes."""
-    approved = profile.load_profile(live=True)
-    check = profile.check_build(approved)
-    if not check.supported or not check.build:
-        raise OSError("Check this FL Studio installation before setup")
+    """Plan device changes without publishing them. A bundle needs no audio setup."""
+    installation = profile.require_installation()
     if install.fl_process_running():
         raise PlanError("busy", "Close FL Studio before setup")
     try:
@@ -124,8 +122,8 @@ def prepare(bundle: Path | None = None) -> dict:
         "label": plugin / profile.BRIDGE_BUILD_RECORD,
     }
     # FL keeps old settings after an upgrade or uninstall. Configure the
-    # host whose binaries passed the build check, even with a newer key.
-    major = int(approved.meta.fl_version.split(".")[0])
+    # version that is installed, even with a newer key.
+    major = int(installation.version.split(".")[0])
     windows = sys.platform == "win32"
     if not windows:
         paths["midi"] = install.reg_xml_path()
@@ -152,16 +150,21 @@ def prepare(bundle: Path | None = None) -> dict:
         raise OSError("FL application changed")
     digest = hashlib.sha256(release.data).hexdigest()
     after.update(binary=release.data, source=f"{release.source}\nsha256 {digest}\n".encode(),
-                 plugin=b"ps_Vendorname=FL MCP\n", label=f"{check.detail}\n".encode())
-    steps = {"warm": install.warm}
+                 plugin=b"ps_Vendorname=FL MCP\n", label=f"{installation.label()}\n".encode())
+    # Desktop verifies the staged server separately. Leave time stretching
+    # to the first mismatched loop instead of compiling it on every repair.
     if bundle is None:
-        steps.update(sound_packs=install.sound_packs.install, sound_search=install.sound_search.install)
-    for name, run in steps.items():
-        step = run()
-        if step.status == "FAIL" or (name == "warm" and step.status != "OK"):
-            raise OSError(step.detail)
-        report[name] = step.model_dump()
-    if profile.check_build(approved) != check or bridge.bridge_plugin_dir() != plugin or any(
+        steps = {
+            "warm": install.warm,
+            "sound_packs": install.sound_packs.install,
+            "sound_search": install.sound_search.install,
+        }
+        for name, run in steps.items():
+            step = run()
+            if step.status == "FAIL" or (name == "warm" and step.status != "OK"):
+                raise OSError(step.detail)
+            report[name] = step.model_dump()
+    if profile.read_installation() != installation or bridge.bridge_plugin_dir() != plugin or any(
         _read(path) != snapshot[key] for key, path in paths.items()
     ):
         raise OSError("FL changed while preparing setup")
@@ -169,8 +172,8 @@ def prepare(bundle: Path | None = None) -> dict:
     report["controller_plan"] = plan.model_dump()
     report.update({key: {"status": "OK"} for key in ("note_script", "bridge", "midi_assignment")})
     report["devices"] = {
-        "build": check.build, "library": str(library), "registry": registry,
-        "host": {"engine": approved.meta.engine_dylib_sha256, "launcher": approved.meta.launcher_sha256},
+        "build": installation.build, "library": str(library), "registry": registry,
+        "host": {"engine": installation.engine_sha256, "launcher": installation.launcher_sha256},
         "files": {
             key: {"previous": hashlib.sha256(old).hexdigest() if old is not None else None,
                   "data": base64.b64encode(after[key]).decode()}

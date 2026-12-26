@@ -466,42 +466,27 @@ WINDOWS_ASSIGNMENT: dict[str, dict[str, str]] = {
 
 
 # FL options the engine depends on, as FL stores them under FL Studio <N> (REG_SZ
-# on Windows, Type="2" in reg.xml). With "Auto switch display filter" on, placing
-# an audio clip switches the channel rack to its "Audio clips" group, and FL then
-# selects no channel outside that group, so every later note write or sound load
-# fails (live on a box, 2026-12-04).
+# on Windows, Type="2" in reg.xml).
+# With "Auto switch display filter" on, placing an audio clip switches the channel
+# rack to its "Audio clips" group, and FL then selects no channel outside that
+# group, so every later note write or sound load fails (live on a box, 2026-12-04).
+# With "Enable MIDI output" missing or off, FL sends the controller's replies
+# nowhere once it remembers any device without a port, which it does from its first
+# session on. FL writes the switch itself on a normal exit, as off when it was
+# missing, so an off on Windows is not the user's choice (docs/35).
 FL_OPTIONS: dict[str, dict[str, str]] = {
     r"General\StepSeqForm": {"AutoSwitchChanFilter": "0"},
+    "General": {"Enable MIDI output": "1"},
 }
 
 
-# A fresh macOS profile can assign both ports yet leave controller replies
-# disabled. Only initialize a missing switch. Never override an explicit off.
-_MAC_SETTINGS = {**MACOS_ASSIGNMENT, **FL_OPTIONS, "General": {"Enable MIDI output": "1"}}
+# macOS asks before overriding an explicit off (_reg_xml_state "midi_disabled").
+_MAC_SETTINGS = {**MACOS_ASSIGNMENT, **FL_OPTIONS}
 
 
-# FL for Windows rewrites Devices on every clean exit with an entry for every
-# MIDI port it has seen, and started from that rewrite it links no output to
-# the controller script (docs/35). So the assignment owns its ports' keys
-# outright and drops outputs FL remembers without a port; an output with a
-# port (a real device someone assigned) is kept.
-NO_PORT = "-1"
-
-
-def _stale_device_keys(registry: FLRegistry, devices: str) -> list[str]:
-    """Keys under ``devices`` FL must not start with: entries for our ports that
-    are not the assignment's own, and outputs remembered without a port."""
-    stale: list[str] = []
-    for section in ("MIDI input", "MIDI output"):
-        for name in registry.subkeys(f"{devices}\\{section}"):
-            if rf"Devices\{section}\{name}" in WINDOWS_ASSIGNMENT:
-                continue
-            path = f"{devices}\\{section}\\{name}"
-            ours = name in (REQ_PORT_NAME, RES_PORT_NAME)
-            portless = section == "MIDI output" and registry.values(path).get("Port", NO_PORT) == NO_PORT
-            if ours or portless:
-                stale.append(path)
-    return stale
+# loopMIDI lists our reply port as an input too. Setup drops what FL keeps there,
+# or a controller someone assigned to it by hand would answer as a second one.
+RES_INPUT = rf"Devices\MIDI input\{RES_PORT_NAME}"
 
 
 def _newest_fl_key(registry: FLRegistry) -> str | None:
@@ -527,17 +512,13 @@ def fl_settings(section: str, registry: FLRegistry | None = None) -> dict[str, s
 
 
 def configure_midi_registry(registry: FLRegistry) -> InstallStep:
-    """Make the newest ``FL Studio <N>`` settings key hold exactly the FLMCP
-    controller assignment and nothing FL remembered that unlinks it, and
-    FL_OPTIONS, then read both back. FL reads them at startup and rewrites them
-    on a clean exit, so the caller closes FL first, and a box re-applies them
-    before every FL launch."""
+    """Give the newest ``FL Studio <N>`` settings key the FLMCP controller
+    assignment and FL_OPTIONS, then read both back. FL reads them at startup and
+    rewrites them on a clean exit, so the caller closes FL first."""
     root = _newest_fl_key(registry)
     if root is None:
         return _warn(f"no HKCU\\{IMAGE_LINE_KEY}\\FL Studio <N> key; start FL once as this user, then rerun the install")
-    devices = f"{root}\\Devices"
-    for path in _stale_device_keys(registry, devices):
-        registry.delete_key(path)
+    registry.delete_key(f"{root}\\{RES_INPUT}")
     for subkey, values in {**WINDOWS_ASSIGNMENT, **FL_OPTIONS}.items():
         path = f"{root}\\{subkey}"
         if subkey in WINDOWS_ASSIGNMENT:  # the assignment owns its keys; an option shares its key with FL's own
@@ -893,8 +874,6 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--defer-controller requires --json --no-clients and optionally --no-bridge")
     if args.bridge_only and sorted(argv) != ["--bridge-only", "--json"]:
         parser.error("--bridge-only requires --json and accepts no other options")
-    from fl_mcp.catalog import refresh_if_due
-    refresh_if_due()
     if args.bridge_only:
         results = {"bridge": bridge.install_release_only()}
     else:

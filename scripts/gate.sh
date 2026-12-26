@@ -82,7 +82,6 @@ printf 'Gating head: %s\n' "$head_sha"
 cd "$checkout/mcp-server"
 run_phase "uv sync" uv sync --locked --python 3.12
 run_phase "editable root install (harness)" uv pip install --python .venv/bin/python -e ..
-run_phase "build admission proof" bash ../.github/scripts/prove-build.sh
 
 cd "$checkout"
 run_phase "publication rehearsal" bash scripts/oss/test-publish.sh

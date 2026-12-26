@@ -33,7 +33,7 @@ from fl_mcp.session import lifecycle as lifecycle_mod
 from fl_mcp.session import link as link_mod
 from fl_mcp.session.link import ControlLink
 
-pytestmark = pytest.mark.usefixtures("reviewed_install")
+pytestmark = pytest.mark.usefixtures("known_install")
 
 
 @pytest.fixture(autouse=True)
@@ -692,7 +692,7 @@ def test_cold_dispatch_under_combined_faults(monkeypatch, op):
             link = ControlLink(wire, lambda: pytest.fail("unexpected recycle"), clock=clock, sleep=clock.sleep)
             try:
                 if op == "ctl.save":
-                    link.confirm_host("26.1.5", 5384)
+                    link.confirm_host()
                     ok = link.request(op, timeout=1).ok
                 else:
                     ok = link.probe(op) is not None
@@ -714,12 +714,12 @@ def test_virtual_ports_settle_before_first_operation(monkeypatch, entry):
     if entry == "reconnect":
         link.reconnect()
     if entry == "write":
-        assert link.confirm_host("26.1.5", 5384) == HELLO
+        assert link.confirm_host() == HELLO
     else:
         assert link.hello() == HELLO
     assert wire.frames == ["ctl.hello"] * 6
     assert clock() - 5 < link_mod.LIVE_ANSWER_SECONDS
-    assert link.confirm_host("26.1.5", 5384) == HELLO
+    assert link.confirm_host() == HELLO
     assert wire.frames == ["ctl.hello"] * 7  # only one fresh identity check once settled
 
 
@@ -732,7 +732,7 @@ def test_cold_virtual_port_cannot_switch_identity(delta):
     wire = VirtualPorts(clock, HELLO, HELLO.model_copy(update=delta))
     link = ControlLink(wire, lambda: pytest.fail("changed identity recycled"), clock=clock, sleep=clock.sleep)
     with pytest.raises(errors.ToolError) as refused:
-        link.confirm_host("26.1.5", 5384)
+        link.confirm_host()
     assert refused.value.category == ("fl_api_error" if "script_ver" in delta else "unsupported_fl_build")
     assert wire.frames == ["ctl.hello", "ctl.hello"]
     assert link.project_session(413, "epoch") is None
@@ -748,6 +748,23 @@ def test_cold_virtual_port_never_trusts_a_lone_reply_or_extends_deadline(monkeyp
     assert set(wire.frames) == {"ctl.hello"}
 
 
+@pytest.mark.parametrize("version", [(26, 1, 5, 5384), (99, 0, 0, 1)])
+def test_the_first_hello_fixes_the_version_until_a_reconnect(version):
+    """A read's hello binds it: an edit never adopts whatever answers later."""
+    first = HELLO.model_copy(update={"fl_version": version})
+    wire, fresh = FakeControl(hello=first), FakeControl()
+    link = ControlLink(wire, lambda: fresh)
+    assert link.hello() == first and link.fl_version == version
+    assert link.confirm_host() == first
+    wire.hello = fresh.hello = first.model_copy(update={"fl_version": (*version[:3], version[3] + 1)})
+    with pytest.raises(errors.ToolError) as refused:
+        link.confirm_host()
+    assert refused.value.category == "unsupported_fl_build"
+    link.reconnect()
+    assert link.fl_version is None
+    assert link.confirm_host() == fresh.hello
+
+
 @pytest.mark.parametrize("when", ["announcement", "first", "second"])
 def test_transient_trial_hello_vetoes_a_cold_save(when):
     clock = FakeClock()
@@ -756,7 +773,7 @@ def test_transient_trial_hello_vetoes_a_cold_save(when):
     if when == "announcement":
         wire.hello = trial
     link = ControlLink(wire, lambda: wire, clock=clock, sleep=clock.sleep)
-    link.confirm_host("26.1.5", 5384)
+    link.confirm_host()
     with pytest.raises(errors.ToolError) as refused:
         link.request("ctl.save", timeout=1)
     assert refused.value.category == "fl_trial_unsupported"

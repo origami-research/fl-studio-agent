@@ -498,7 +498,7 @@ class PlaneStatus(BaseModel):
     # instruction to add a second Bridge to a song.
     fault: Literal[
         "bridge_missing", "bridge_unloaded", "bridge_stalled", "bridge_starting",
-        "bridge_abi", "bridge_mismatch", "heartbeat_incomplete", "audio_offline", "song_unverified",
+        "bridge_abi", "heartbeat_incomplete", "audio_offline", "song_unverified",
     ] | None = None
     detail: str | None = None
     fix: str | None = None

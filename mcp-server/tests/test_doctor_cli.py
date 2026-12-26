@@ -19,12 +19,12 @@ from fl_mcp.schemas import BridgeInstall, DoctorReport, PlaneStatus
     ("--version", 0, f"fl-mcp-doctor {__version__}"),
     ("--hel", 2, "unrecognized arguments"),
 ])
-def test_offline_cli_never_loads_the_catalog_or_session(flag, code, text):
-    # Block the two boundaries before importing the entry point. Even if argument
+def test_offline_cli_never_loads_the_session(flag, code, text):
+    # Block the session boundary before importing the entry point. Even if argument
     # parsing regresses, this test cannot accidentally open the machine's MIDI ports.
     program = """
 import sys
-sys.modules["fl_mcp.catalog"] = sys.modules["fl_mcp.session"] = None
+sys.modules["fl_mcp.session"] = None
 from fl_mcp.doctor import main
 raise SystemExit(main())
 """

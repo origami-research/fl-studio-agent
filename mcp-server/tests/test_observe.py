@@ -66,7 +66,7 @@ def arm64_image(bound=113):
     return bytes(image)
 
 
-def test_explicit_bundle_cannot_inherit_live_capabilities_or_touch_the_spool(mac, monkeypatch):
+def test_explicit_bundle_cannot_inherit_live_probe_facts_or_touch_the_spool(mac, monkeypatch):
     app, engine, plist = mac
     monkeypatch.setenv("FLMCP_PROFILE", str(app / "missing"))
     monkeypatch.setenv("FLMCP_SPOOL_ROOT", str(app / "spool"))
@@ -82,11 +82,10 @@ def test_explicit_bundle_cannot_inherit_live_capabilities_or_touch_the_spool(mac
     assert p.meta.sources == ("rtti", "vmt")
     assert p.dispatcher.handled_max_id == 113 and p.dispatcher.vmt_first_method_offset == 208
     assert p.dispatcher.unsafe and not p.dispatcher.inert_in_range
-    assert not p.capabilities.pattern_targeting_live and not p.capabilities.channel_targeting_live
     assert not p.getters and not p.push_events and p.tick.mean_ms == 0
     report = result.report()
     assert report["provenance"]["field_names"] == "sdk_position_or_ordinal"
-    assert "live_capabilities" in report["gaps"]
+    assert "getters" in report["gaps"]
     assert app.name not in json.dumps(report, ensure_ascii=False)
     with pytest.raises(ProfileError):
         parse_profile(report)

@@ -285,7 +285,6 @@ def test_discover_requires_new_bundle_identity_and_drops_unverified_live_claims(
     assert (fresh.meta.fl_version, fresh.meta.fl_build, fresh.meta.arch) == ("26.2.2", 5735, "arm64")
     assert fresh.meta.sources == ("rtti", "vmt")
     assert not fresh.getters and not fresh.push_events
-    assert not fresh.capabilities.channel_targeting_live and not fresh.capabilities.pattern_targeting_live
     assert fresh.dispatcher.unsafe == base.dispatcher.unsafe
     assert fresh.dispatcher.handled_max_id == 111
     monkeypatch.setattr(S, "scrape", lambda _: _fake_result(bound=None))
@@ -317,7 +316,7 @@ def test_cli_never_merges_another_engines_facts_or_prints_inherited_permissions(
     assert stored.read_text() == prior
     assert S.main(["--dylib", str(library)]) == 0
     raw = json.loads(capsys.readouterr().out)
-    assert "capabilities" not in raw and raw["dylib_sha256"] == _fake_result().dylib_sha256
+    assert "getters" not in raw and raw["dylib_sha256"] == _fake_result().dylib_sha256
 
 
 def test_merge_updates_scraper_blocks_only():
@@ -330,7 +329,7 @@ def test_merge_updates_scraper_blocks_only():
     assert "rtti" in merged["meta"]["sources"] and "vmt" in merged["meta"]["sources"]
     assert list(merged["structs"]) == ["TNoteParams"]
     # live-probe-owned blocks are preserved verbatim
-    for block in ("getters", "push_events", "tick", "capabilities", "flp", "fst", "spool_roots", "ppq"):
+    for block in ("getters", "push_events", "tick", "flp", "fst", "spool_roots", "ppq"):
         assert merged[block] == doc[block]
     assert merged["dispatcher"]["unsafe"] == doc["dispatcher"]["unsafe"]
     assert merged["dispatcher"]["inert_in_range"] == doc["dispatcher"]["inert_in_range"]

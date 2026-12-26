@@ -188,7 +188,7 @@ def test_native_actions_distinguish_observation_from_reuse(doc):
     result = compare(base, current)
     assert result["action"] == "review"
     assert result["changed"] == sorted(
-        ["capabilities", "dispatcher.handled_max_id", "dispatcher.inert_in_range", "getters", "push_events"]
+        ["dispatcher.handled_max_id", "dispatcher.inert_in_range", "getters", "push_events"]
     )
     assert result["reasons"] == sorted([*result["changed"], "candidate.live-probe"])
     assert compare(current, current)["action"] == "review"

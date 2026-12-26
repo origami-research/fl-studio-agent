@@ -18,8 +18,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from fl_mcp.core.carriers.spool import spool_roots
-from fl_mcp.core.router import CapabilityProfileLike
-from fl_mcp.profile import load_profile as load_profile  # re-export: facade's one profile seam
 from fl_mcp.schemas import valid_project_epoch
 
 if TYPE_CHECKING:
@@ -143,7 +141,6 @@ class Capabilities:
 
     bridge_live: bool  # fresh heartbeat + proto match (the ping gate is the breaker's)
     bridge_channel: int | None  # the LIVE selected channel, wire-read (R2 §3.2)
-    profile: CapabilityProfileLike
     bridge_heartbeat_at: float | None = None  # freshest unix_time= seen; breaker recovery
 
 
@@ -171,7 +168,6 @@ def heartbeat_live(heartbeat: Heartbeat) -> bool:
 
 def detect(
     link: ControlLink,
-    profile: CapabilityProfileLike,
     *,
     clock: Callable[[], float] = time.time,
 ) -> Capabilities:
@@ -183,7 +179,6 @@ def detect(
     return Capabilities(
         bridge_live=live,
         bridge_channel=_selected_channel(link) if live else None,
-        profile=profile,
         bridge_heartbeat_at=best.at if live else None,
     )
 

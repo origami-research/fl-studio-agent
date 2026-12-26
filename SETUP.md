@@ -3,7 +3,7 @@
 The [README quick start](README.md#quick-start) sets up the released package in one command: `curl -fsSL https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.sh | sh` on macOS, or `irm https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.ps1 | iex` in PowerShell on Windows (it prompts for Administrator privileges if needed, installs uv and loopMIDI if missing, adds the `FLMCP Req` and `FLMCP Res` ports, runs `fl-mcp-install`, and configures detected MCP clients: Claude Desktop, Claude Code, Codex, Antigravity, OpenCode, Cursor, VS Code, and Windsurf), then open `FLMCP Agent.flp` in FL Studio.
 This page covers what `fl-mcp-install` does on each OS, the Bridge plugin the server requires, and working from a source checkout.
 
-**Requirements:** FL Studio 2026 on macOS or Windows, and [uv](https://docs.astral.sh/uv/).
+**Requirements:** FL Studio on macOS or Windows, and [uv](https://docs.astral.sh/uv/). Any version can be set up; FL Studio 2026 is the one we test.
 The server works on the live session, so FL must be open with the agent project.
 
 ## What `fl-mcp-install` does

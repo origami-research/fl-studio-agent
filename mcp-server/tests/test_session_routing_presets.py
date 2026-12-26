@@ -24,7 +24,7 @@ from fl_mcp.kernel import wire
 from fl_mcp.schemas import ChannelPreset, ChannelRoute, ControlResponse, MixerLevels, MixerSend, Sound
 from fl_mcp.session import WriteRejected
 
-pytestmark = pytest.mark.usefixtures("reviewed_install")
+pytestmark = pytest.mark.usefixtures("known_install")
 
 MIXER_TRACKS = 127  # a full mixer as mixer.trackCount reports it, the master included
 DEFAULT_SEND_LEVEL = 0.8  # FL's level for a send just turned on (live)

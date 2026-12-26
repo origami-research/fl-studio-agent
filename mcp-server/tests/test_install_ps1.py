@@ -98,3 +98,17 @@ def test_install_ps1_enforces_elevation_fl_closed_nondestructive_ports_and_uvx_f
     assert "'--python', '3.12', '--from', 'fl-studio-agent@latest', 'fl-mcp-install'" in text
     assert "ValueFromRemainingArguments = $true" in text
     assert "$LASTEXITCODE" in text
+
+
+def test_install_ps1_returns_only_the_exit_code_from_its_bootstrap_block():
+    # The block's caller casts its whole output stream to [int], so every child whose output
+    # would otherwise join that stream must send it to the host.
+    lines = [line.strip() for line in INSTALL_PS1.read_text(encoding="utf-8").splitlines()]
+    uvx_runs = [i for i, line in enumerate(lines) if line.startswith("& $uvxExe @uvxArgs")]
+    assert len(uvx_runs) == 2
+    logged, console = uvx_runs
+    assert lines[logged].endswith("| ForEach-Object {") and lines[logged + 1] == 'Write-Notice "$_"'
+    assert lines[console].endswith("| Out-Host")
+    assert [line for line in lines if "| Invoke-Expression" in line] == [
+        "Invoke-RestMethod -Uri $UvInstallUrl | Invoke-Expression | Out-Host"
+    ]

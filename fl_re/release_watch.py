@@ -15,7 +15,8 @@ from html.parser import HTMLParser
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 
-from fl_mcp.catalog import target_digest
+from fl_mcp import __version__
+from fl_mcp.controller_version import controller_script_bytes
 from fl_mcp.profile import FLBuild, packaged_profiles, parse_profile, windows_pair_build
 
 HOST = "www.image-line.com"
@@ -92,6 +93,16 @@ def fetch_page() -> str:
         if len(body) > 2**20 or (isinstance(response.length, int) and response.length):
             raise ValueError("Oversized or truncated download page")
         return body.decode("utf-8")
+
+
+def target_digest(packaged: dict) -> str:
+    """Bind a request to this package version, controller and reviewed profiles."""
+    document = {
+        "version": __version__,
+        "controller": hashlib.sha256(controller_script_bytes()).hexdigest(),
+        "templates": packaged,
+    }
+    return hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _digest(value: str) -> bool:

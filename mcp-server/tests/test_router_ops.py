@@ -62,16 +62,11 @@ class FakeBreaker:
         return self.verdict
 
 
-NO_TARGETING = SimpleNamespace(capabilities=SimpleNamespace(channel_targeting_live=False))
-LIVE_TARGETING = SimpleNamespace(capabilities=SimpleNamespace(channel_targeting_live=True))
-
-
 def caps(**overrides):
     base = {
         "bridge_live": True,
         "bridge_channel": 0,
         "bridge_heartbeat_at": 12345.0,
-        "profile": NO_TARGETING,
     }
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -102,15 +97,9 @@ def test_route_uses_the_first_serving_lane_for_any_kind(kind, available, expecte
 TABLE = [
     pytest.param(notes.WRITE, {}, True, "bridge", id="notes.write/full-evidence"),
     pytest.param(notes.WRITE, {}, False, "project-write", id="notes.write/breaker-refuses"),
-    pytest.param(notes.WRITE, {"bridge_channel": 3}, None, "project-write", id="notes.write/chan-mismatch"),
+    pytest.param(notes.WRITE, {"bridge_channel": 3}, True, "bridge", id="notes.write/another-channel-selected"),
     pytest.param(notes.WRITE, {"bridge_live": False}, None, "project-write", id="notes.write/bridge-down"),
-    pytest.param(
-        notes.WRITE,
-        {"bridge_channel": None, "profile": LIVE_TARGETING},
-        None,
-        "project-write",
-        id="notes.write/profile-needs-wire-readback",
-    ),
+    pytest.param(notes.WRITE, {"bridge_channel": None}, None, "project-write", id="notes.write/no-channel-readback"),
     pytest.param(notes.CLEAR, {}, True, "bridge", id="notes.clear/full-evidence"),
     pytest.param(notes.CLEAR, {"bridge_live": False}, None, "project-write", id="notes.clear/bridge-down"),
 ]
@@ -191,7 +180,6 @@ def test_route_fits_the_real_session_evidence_and_breaker():
     evidence = Capabilities(
         bridge_live=True,
         bridge_channel=0,
-        profile=NO_TARGETING,
         bridge_heartbeat_at=12345.0,
     )
     breaker = BridgeBreaker(lambda: True)

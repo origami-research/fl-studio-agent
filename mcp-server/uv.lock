@@ -721,12 +721,11 @@ wheels = [
 
 [[package]]
 name = "fl-studio-agent"
-version = "0.1.51"
+version = "0.1.52"
 source = { editable = "." }
 dependencies = [
     { name = "av", version = "18.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "av", version = "19.0.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "cryptography" },
     { name = "flpkit" },
     { name = "librosa", version = "0.11.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "librosa", version = "1.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -759,7 +758,6 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "av", specifier = ">=14.0,!=18.1.0,!=19.0.0,!=19.0.1" },
-    { name = "cryptography", specifier = ">=43" },
     { name = "flpkit", specifier = "==0.9.0" },
     { name = "librosa", specifier = ">=0.10" },
     { name = "matplotlib", specifier = ">=3.8" },

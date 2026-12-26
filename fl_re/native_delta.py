@@ -89,7 +89,6 @@ def _surface(profile: CapabilityProfile) -> dict:
         "dispatcher.inert_in_range": sorted(profile.dispatcher.inert_in_range),
         "getters": sorted((g.id, g.name, g.convention) for g in profile.getters),
         "push_events": profile.push_events,
-        "capabilities": profile.capabilities,
         "tick.frontmost_required": profile.tick.frontmost_required,
     }
 

@@ -50,12 +50,10 @@ from fl_mcp.session.detect import (
 )
 from fl_mcp.session.notes import BridgeLane, FileLane
 
-pytestmark = pytest.mark.usefixtures("reviewed_install")
+pytestmark = pytest.mark.usefixtures("known_install")
 
 PING_OK = SpoolResponse(id=0, ok=True, op="ping")
 BRIDGE_OK = SpoolResponse(id=0, ok=True, op="add_notes", notes_written=999)  # 999: a lying echo
-
-LIVE_PROFILE = SimpleNamespace(capabilities=SimpleNamespace(channel_targeting_live=True))
 
 
 def write_heartbeat(path: Path, *, unix_time: int | None = None, proto: int | None = 2, abi: str | None = "ok") -> None:
@@ -103,7 +101,11 @@ def bridge_env(tmp_path, monkeypatch):
 
 def selected_channel_control(channel: int = 0) -> FakeControl:
     """A live wire answering the R2 §3.2 guard: which channel is selected."""
-    return FakeControl(hello=HELLO, handlers={"channels.selectedChannel": lambda args: channel})
+    selected = {"channel": channel}
+    return FakeControl(hello=HELLO, handlers={
+        "channels.selectedChannel": lambda args: selected["channel"],
+        "select_channels": lambda args: selected.update(channel=args[0][0]),
+    })
 
 
 def rewrite(project: Path) -> None:
@@ -468,16 +470,64 @@ def test_unspoken_heartbeat_proto_refuses_a_note_write(monkeypatch, tmp_path, br
     assert_refused_without_writing(session, spool, writes, no_reload)
 
 
-def test_matching_target_channel_skips_selection(monkeypatch, tmp_path, bridge_env, no_reload):
-    """The selected target needs no control mutation before its Bridge write."""
+def test_a_target_selected_beside_another_channel_becomes_the_only_one(
+    monkeypatch, tmp_path, bridge_env, no_reload
+):
+    """The first selected channel matching the target does not prove it is the only one."""
     project = project_flp(monkeypatch, tmp_path)
-    control = selected_channel_control(0)
+    selected = [0, 5]
+    control = FakeControl(hello=HELLO, handlers={
+        "channels.selectedChannel": lambda args: selected[min(args[1], len(selected) - 1)],
+        "select_channels": lambda args: selected.__setitem__(slice(None), args[0]),
+    })
     spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK})
     session, _ = make_session(control=control, transport=spool, project=project)
 
     session.write_notes(TARGET, NOTES, "merge")
     assert routed(session) == "bridge"
-    assert "select_channels" not in [op for op, _ in control.calls]
+    assert selected == [0]
+
+
+@pytest.mark.parametrize("notes", [NOTES, []])
+def test_nothing_runs_between_the_confirmed_selection_and_the_write(
+    monkeypatch, tmp_path, bridge_env, no_reload, notes
+):
+    """A click during any later step would send the edit to the clicked channel."""
+    project = project_flp(monkeypatch, tmp_path)
+    control = selected_channel_control(3)
+    spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK, "clear_notes": BRIDGE_OK})
+    before_send: list[list[str]] = []
+    real_send = spool.send
+    spool.send = lambda op, **args: (before_send.append([c for c, _ in control.calls]), real_send(op, **args))[1]
+    session, _ = make_session(
+        control=control, transport=spool, project=project, fl_license=FLLicense.TRIAL
+    )
+
+    session.write_notes(TARGET, notes, "replace")
+    assert before_send[-1][-3:] == ["select_channels", "channels.selectedChannel", "channels.selectedChannel"]
+
+
+def test_a_click_during_an_edit_nobody_can_read_back_is_reported(monkeypatch, tmp_path, bridge_env, no_reload):
+    """A Trial cannot save, so the selection after the write is the only evidence of where it went."""
+    project = project_flp(monkeypatch, tmp_path)
+    control = selected_channel_control(0)
+    spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK})
+    real_send = spool.send
+
+    def click_then_send(op, **args):
+        if op == "add_notes":
+            control.handlers["select_channels"]([[5]])
+        return real_send(op, **args)
+
+    spool.send = click_then_send
+    session, store = make_session(
+        control=control, transport=spool, project=project, fl_license=FLLicense.TRIAL
+    )
+
+    with pytest.raises(errors.WriteRejected, match=r"Channel 5 was selected.*channel 0") as refusal:
+        session.write_notes(TARGET, NOTES, "replace")
+    assert refusal.value.retryable is False
+    assert store.last_action() is None
 
 
 def test_an_open_piano_roll_is_closed_before_the_bridge_writes(monkeypatch, tmp_path, bridge_env, no_reload):
@@ -496,6 +546,7 @@ def test_an_open_piano_roll_is_closed_before_the_bridge_writes(monkeypatch, tmp_
         hello=HELLO,
         handlers={
             "channels.selectedChannel": lambda args: 0,
+            "select_channels": lambda args: None,
             "ui.getVisible": lambda args: visible["piano roll"] if args == [3] else 0,
             "ui.hideWindow": hide,
         },
@@ -592,14 +643,15 @@ def test_wire_down_cannot_authorize_a_project_write(
     assert spool.sent == no_reload == []
 
 
-def test_profile_live_channel_targeting_widens_eligibility(monkeypatch, tmp_path, bridge_env, no_reload):
-    """The live profile admits a mismatch only when the guard can select it."""
+@pytest.mark.parametrize("version", [(26, 1, 6, 5639), (26, 2, 3, 5893), (99, 0, 0, 1)])
+def test_another_selected_channel_never_costs_a_reload(monkeypatch, tmp_path, bridge_env, no_reload, version):
+    """On any version, FL selects the target's channel and confirms it, then the Bridge writes."""
     project = project_flp(monkeypatch, tmp_path)
     spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK})
     selected = {"channel": 3}
     session, _ = make_session(
         control=FakeControl(
-            hello=HELLO,
+            hello=HELLO.model_copy(update={"fl_version": version}),
             handlers={
                 "channels.selectedChannel": lambda args: selected["channel"],
                 "select_channels": lambda args: selected.update(channel=args[0][0]),
@@ -609,9 +661,10 @@ def test_profile_live_channel_targeting_widens_eligibility(monkeypatch, tmp_path
         project=project,
     )
 
-    assert session.profile.capabilities.channel_targeting_live
     session.write_notes(TARGET, NOTES, "merge")
     assert routed(session) == "bridge"
+    assert selected == {"channel": TARGET.channel}
+    assert no_reload == []
 
 
 # -- the breaker at the session seam ------------------------------------------
@@ -789,7 +842,7 @@ def test_bridge_writes_without_a_project_file_count_from_this_sessions_writes(
     snapshot = {"tempo": 100000, "ppq": 96, "playing": False, "current_pattern": 1, "mixer": [],
                 "channels": [{"idx": 0, "name": "Kick", "vol": 0.78, "pan": 0.0, "muted": False, "target_mixer_track": 1}]}
     control = FakeControl(
-        hello=HELLO, handlers={"channels.selectedChannel": lambda args: 0, "state.snapshot": lambda args: snapshot}
+        hello=HELLO, handlers={"channels.selectedChannel": lambda args: 0, "select_channels": lambda args: None, "state.snapshot": lambda args: snapshot}
     )
     spool = FakeSpool(responses={"ping": PING_OK, "add_notes": BRIDGE_OK})
     session, _ = make_session(control=control, transport=spool, project=None)
@@ -1021,14 +1074,11 @@ def test_breaker_open_needs_a_heartbeat_newer_than_the_failure():
 
 # -- routing notes through core.router.route with the REAL lanes' can_serve --
 
-NO_TARGETING = SimpleNamespace(capabilities=SimpleNamespace(channel_targeting_live=False))
-
 
 def caps(**overrides) -> Capabilities:
     base = {
         "bridge_live": True,
         "bridge_channel": 0,
-        "profile": NO_TARGETING,
         "bridge_heartbeat_at": 12345.0,
     }
     base.update(overrides)
@@ -1046,9 +1096,9 @@ def pick(capabilities: Capabilities, breaker: BridgeBreaker) -> str:
 def test_pick_routes_bridge_only_on_full_evidence():
     breaker = BridgeBreaker(ScriptedPing(True, True))
     assert pick(caps(), breaker) == "bridge"
+    assert pick(caps(bridge_channel=3), breaker) == "bridge"
 
     assert pick(caps(bridge_live=False), breaker) == "project-write"
-    assert pick(caps(bridge_channel=3), breaker) == "project-write"
     assert pick(caps(bridge_channel=None), breaker) == "project-write"
 
 
@@ -1056,11 +1106,5 @@ def test_pick_never_pings_when_cheaper_evidence_already_fails():
     ping = ScriptedPing()  # any call would raise IndexError
     breaker = BridgeBreaker(ping)
     assert pick(caps(bridge_live=False), breaker) == "project-write"
-    assert pick(caps(bridge_channel=1), breaker) == "project-write"
+    assert pick(caps(bridge_channel=None), breaker) == "project-write"
     assert ping.calls == 0
-
-
-def test_pick_honors_profile_channel_targeting():
-    breaker = BridgeBreaker(ScriptedPing(True))
-    assert pick(caps(bridge_channel=3, profile=LIVE_PROFILE), breaker) == "bridge"
-    assert pick(caps(bridge_channel=None, profile=LIVE_PROFILE), breaker) == "project-write"

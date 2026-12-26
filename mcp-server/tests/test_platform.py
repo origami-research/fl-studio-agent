@@ -43,7 +43,7 @@ def test_kernel_child_does_not_import_host_only_dependencies():
     subprocess.run(
         [sys.executable, "-I", "-B", "-c",
          "import sys, fl_mcp.kernel.child; "
-         "assert not {'fl_mcp.kernel.windows', 'fl_mcp.catalog'}.intersection(sys.modules)"],
+         "assert 'fl_mcp.kernel.windows' not in sys.modules"],
         check=True,
     )
 

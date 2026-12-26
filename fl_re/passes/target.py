@@ -4,8 +4,7 @@ Plants one uniquely-keyed note per (pattern, channel) step (``wp_target``) so a
 later file readback can attribute every landed note to exactly one target. The
 live host call returns nothing meaningful - FHD_AddNotesToPR is void - so this
 pass CANNOT decide the verdict from its own responses. It only plants; the
-verdict (``capabilities.pattern_targeting_live`` / ``channel_targeting_live``) is
-set by the orchestrator's Cmd+S + flpkit readback, the non-negotiable live-
+verdict is set by the orchestrator's Cmd+S + flpkit readback, the non-negotiable live-
 acceptance gate (#63). ``fold`` therefore carries the profile through unchanged,
 by design - see the RUNBOOK's readback step.
 """

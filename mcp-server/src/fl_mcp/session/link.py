@@ -179,6 +179,8 @@ class ControlLink:
         self._pid_checked_at = float("-inf")
         self._hello: HelloEvent | None = None
         self._controller_id: str | None = None
+        # FL's version and process as the first readable hello gave them.
+        self._host: tuple[tuple[int, int, int, int], int] | None = None
         self._target_pid: int | None = None
         self.trial_observed = False
         self._last_ok_at: float = float("-inf")
@@ -291,8 +293,14 @@ class ControlLink:
                 return fresh
         raise errors.control_plane_unavailable("ctl.hello", LIVE_ANSWER_SECONDS)
 
-    def confirm_host(self, version: str, build: int, *, recycle_limit: float | None = None) -> HelloEvent:
-        """Read numeric FL identity from the recipient, bypassing both carrier caches."""
+    @property
+    def fl_version(self) -> tuple[int, int, int, int] | None:
+        """The version the FL Studio of this session reported, or None before it did."""
+        return None if self._host is None else self._host[0]
+
+    def confirm_host(self, *, recycle_limit: float | None = None) -> HelloEvent:
+        """Read FL's identity from the recipient, bypassing both carrier caches. Any version
+        is accepted; the version, process and controller must stay the ones first seen."""
         if self.control is None:
             raise errors.control_plane_unavailable("ctl.hello", 0)
         if self.stale_controller is not None:
@@ -311,10 +319,9 @@ class ControlLink:
         # carrier this avoids running a process-list command for every edit.
         target = self._target_pid or self.control.target_pid()
         if (
-            hello.fl_version is None or not hello.controller_id
+            not hello.controller_id or hello.controller_id != self._controller_id
             or target is None or hello.fl_pid != target
-            or hello.fl_version != (*map(int, version.split(".")), build)
-            or hello.controller_id != self._controller_id
+            or self._host != (hello.fl_version, hello.fl_pid)
         ):
             raise self._unverified_host()
         self._target_pid = target
@@ -355,6 +362,11 @@ class ControlLink:
         stale = not controller_protocol_matches(hello.script_ver)
         if not stale and self._controller_id is None:
             self._controller_id = hello.controller_id
+        # FL reports four numbers; a zero major or build is no version at all.
+        version = hello.fl_version
+        if (not stale and self._host is None and hello.fl_pid
+                and version and min(version) >= 0 and version[0] and version[3]):
+            self._host = (version, hello.fl_pid)
         self.stale_controller = hello.script_ver if stale else None
         if stale:
             self._history.append({"phase": "identity", "result": "stale"})
@@ -535,6 +547,7 @@ class ControlLink:
         self._record_error()
         self._hello = None
         self._controller_id = None
+        self._host = None
         self._target_pid = None
         self.control.close()
         try:

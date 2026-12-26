@@ -105,6 +105,18 @@ def plan(observed: Observation, *, header: str | None = None) -> tuple[dict, str
         r for r in delta["reasons"]
         if r in changes or r in ("dispatcher.unsafe", "ppq.default") or r.startswith(("candidate.", "baseline."))
     ]
+    # A new release may resemble a shipped layout more closely than the compiled
+    # baseline. This only chooses controls for the lab, never an adapter to load.
+    if identity == "unknown" and delta["action"] != "unverified":
+        controls = []
+        for doc in catalog.values():
+            control = parse_profile(doc)
+            comparison = compare(control, observed.profile)
+            if comparison["action"] not in ("validate", "review"):
+                continue
+            if _measurements(control) == current:
+                controls.append(control.meta.fl_build)
+        report["matching_layout_builds"] = sorted(controls)
     if exact is None or delta["action"] == "unverified":
         return report, None
     generated = generate(exact)

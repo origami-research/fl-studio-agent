@@ -63,9 +63,6 @@ jobs:
       - if: matrix.shard == 1
         run: .venv/bin/ruff check ..
       - if: matrix.shard == 1
-        name: Prove exact FL build selection
-        run: bash ../.github/scripts/prove-build.sh
-      - if: matrix.shard == 1
         name: Rehearse interrupted publication offline
         run: bash ../scripts/oss/test-publish.sh
       # No filter: the release check runs this same suite, and live tests skip themselves without FL_E2E.

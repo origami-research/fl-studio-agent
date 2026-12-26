@@ -17,7 +17,6 @@ from fl_mcp.profile import (
     CapabilityProfile,
     DispatcherFacts,
     FLBuild,
-    ProfileCapabilities,
     ProfileError,
     ProfileMeta,
     TickFacts,
@@ -43,7 +42,7 @@ class Observation:
 
     def report(self) -> dict:
         """Stable path-free evidence. Omit placeholders, addresses and executable instructions."""
-        gaps = ["live_capabilities", "getters", "push_events", "tick", "inert_ids"]
+        gaps = ["getters", "push_events", "tick", "inert_ids"]
         if self.launcher_sha256 is not None:
             identity = "packaged_sha256_pair" if self.build else "unknown_pair"
         else:
@@ -142,7 +141,6 @@ def _project(build: FLBuild, result: rtti.ScrapeResult) -> CapabilityProfile | N
         fst=base.fst,
         ppq_default=base.ppq_default,
         spool_roots=base.spool_roots,
-        capabilities=ProfileCapabilities(False, False, False, False),
         tick=TickFacts(0, 0, True),
     )
 

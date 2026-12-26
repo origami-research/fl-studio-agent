@@ -62,7 +62,7 @@ def test_load_bundled_param_models_rejects_malformed_json(bundled_models_dir):
         load_bundled_param_models()
 
 
-@pytest.mark.usefixtures("reviewed_install")
+@pytest.mark.usefixtures("known_install")
 def test_create_session_uses_bundled_models_for_display_values(monkeypatch, bundled_models_dir):
     _write_model(bundled_models_dir)
     state = {0: 0.0}

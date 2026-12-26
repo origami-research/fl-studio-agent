@@ -25,7 +25,7 @@ CONTRACT_PATH = Path(__file__).resolve().parents[2] / "contracts" / "fl-mcp.json
 def test_diagnostic_and_install_imports_do_not_load_the_mcp_server():
     probe = """
 import sys
-import fl_mcp.session, fl_mcp.catalog, fl_mcp.fl.install
+import fl_mcp.session, fl_mcp.fl.install
 assert 'mcp.server' not in sys.modules
 """
     subprocess.run([sys.executable, "-c", probe], check=True)

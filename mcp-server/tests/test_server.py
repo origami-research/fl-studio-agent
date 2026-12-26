@@ -60,7 +60,7 @@ def _ctx(fl: Any = None, session: Any = None, kernel: Any = None) -> Any:
     )
 
 
-@pytest.mark.usefixtures("reviewed_install")
+@pytest.mark.usefixtures("known_install")
 @pytest.mark.parametrize("mode", ["legacy", "auto"])
 @pytest.mark.parametrize("case", [
     "ok", "stale", "new-song", "bridge-reloaded", "changed-during-save", "trial", "wrong-code", "blank", "short",
@@ -75,7 +75,6 @@ def test_desktop_checkpoint_receipt_is_trusted_and_local(mode, case, tmp_path, m
     session, _ = make_session(control=control, clock=lambda: stamp)
     monkeypatch.setattr(state, "spool_roots", lambda: [tmp_path])
     monkeypatch.setattr(state, "pid_alive", lambda pid: pid == HELLO.fl_pid)
-    monkeypatch.setattr(state, "installed_bridge_build", lambda: None)
     key = session.doctor().project_session
     assert key
     changed = HELLO.model_copy(update={"controller_id": "2" * 32})

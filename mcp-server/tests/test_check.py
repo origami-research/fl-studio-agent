@@ -24,7 +24,7 @@ from fl_mcp.schemas import ControlResponse, Note, Target
 from fl_mcp.session.check import METER_DECAY_SECONDS, PEAK_POLL_SECONDS
 from fl_mcp.session.controls import overlaps_looped
 
-pytestmark = pytest.mark.usefixtures("reviewed_install")
+pytestmark = pytest.mark.usefixtures("known_install")
 
 
 @pytest.fixture(autouse=True)

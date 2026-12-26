@@ -42,7 +42,6 @@ from fl_mcp.observer import Observer
 from fl_mcp.ops import notes as ops_notes
 from fl_mcp.platform import Platform, platform_for
 from fl_mcp.plugin_models import load_bundled_param_models
-from fl_mcp.profile import BuildCheck, CapabilityProfile, check_build
 from fl_mcp.schemas import (
     AudioBytes,
     Audition,
@@ -94,7 +93,6 @@ from .detect import (
     detect,
     freshest_heartbeat,
     heartbeat_live,
-    load_profile,
     read_heartbeat,
 )
 from .history import History
@@ -202,7 +200,6 @@ class FLSession:
     project: Path | None
     link: ControlLink
     breaker: BridgeBreaker
-    profile: CapabilityProfile
     plugin_param_models: tuple[PluginParamModel, ...]
 
     def __init__(
@@ -215,7 +212,6 @@ class FLSession:
         platform: Platform,
         fl_license: FLLicense,
         control_factory: Callable[[], ControlCarrier],
-        profile: CapabilityProfile | None = None,
         plugin_param_models: tuple[PluginParamModel, ...] = (),
         session_spool_root: Path | None = None,
         clock: Callable[[], float] = time.time,
@@ -234,7 +230,6 @@ class FLSession:
         self.transport = transport
         self.store = store
         self.project = project
-        self.profile = profile if profile is not None else load_profile(live=True)
         self.breaker = BridgeBreaker(ping=self._bridge_ping, clock=clock)
         self.file_lane = FileLane(self)
         self.bridge_lane = BridgeLane(self)
@@ -242,9 +237,6 @@ class FLSession:
         self.session_spool_root = session_spool_root
         self._configured_license = fl_license
         self.platform = platform
-        self._initial_build = check_build(self.profile)
-        if not self._initial_build.supported:
-            log.warning("%s", self._initial_build.detail)
         self._write_lock = threading.Lock()
         # A session has one Bridge transport.  Its staged send/await API must
         # stay one transaction at this boundary: the optional audio worker is
@@ -280,20 +272,18 @@ class FLSession:
     @property
     def caps(self) -> Capabilities:
         """Fresh per-op evidence; route() consumes it once per operation."""
-        return detect(self.link, self.profile, clock=self._clock)
+        return detect(self.link, clock=self._clock)
 
     def prewarm(self) -> None:
         """Prime only the Bridge breaker. Channel selection is per operation,
         so sampling MIDI here just races port attachment and discards the answer."""
-        if not self._initial_build.supported:
-            return
         heartbeat = freshest_heartbeat(clock=self._clock)
         if heartbeat_live(heartbeat):
             self.breaker.admit(heartbeat.at)
 
     def start_audio_stream_lifecycle(self) -> None:
         """Publish session audio once a live Bridge is ready, when enabled."""
-        if not self._initial_build.supported or os.environ.get(ENV_AUDIO_STREAM) != "1" or self.session_spool_root is None:
+        if os.environ.get(ENV_AUDIO_STREAM) != "1" or self.session_spool_root is None:
             return
         if self._audio_stream_thread is not None:
             return
@@ -330,10 +320,6 @@ class FLSession:
     def _start_audio_stream(self, pid: int) -> None:
         root = self.session_spool_root
         if root is None:
-            return
-        if not self._current_build().supported:
-            # A rejected session needs a restart. Do not hash the DLL on every poll.
-            self._audio_stream_stop.set()
             return
         endpoint = AudioEndpoint(root)
         try:
@@ -382,18 +368,24 @@ class FLSession:
         check: RollCheck = RollCheck(),
     ) -> WriteResult:
         with self._write_guard("write_notes"):
-            self._require_note_path()
-            # The concurrency rule (docs/27 §5): never clobber a mid-edit user
-            # note. Merge writes are purely additive, so they skip the guard.
-            if mode != "merge":
-                self.observer.guard_write(target)
-            if check.pattern and arrangement.check_pattern(self, check.pattern) != target.pattern:
-                raise errors.invalid_argument("Track.write", "select the intended pattern again")
-            if check.channel and controls.channel_index(self, check.channel) != target.channel:
-                raise errors.invalid_argument("Track.write", "select the intended channel again")
-            track = check.channel.name if check.channel else self.track_name(target.channel)
-            after = ops_notes.write_notes(self, target, notes, mode, check.revision)
-            return self._write_result(track, target, mode, len(notes), after)
+            return self._write_roll(target, notes, mode, check)
+
+    def _write_roll(
+        self, target: Target, notes: list[EditedNote | Note], mode: NoteWriteMode, check: RollCheck
+    ) -> WriteResult:
+        """One roll's write, inside the caller's write guard."""
+        self._require_note_path()
+        # The concurrency rule (docs/27 §5): never clobber a mid-edit user
+        # note. Merge writes are purely additive, so they skip the guard.
+        if mode != "merge":
+            self.observer.guard_write(target)
+        if check.pattern and arrangement.check_pattern(self, check.pattern) != target.pattern:
+            raise errors.invalid_argument("Track.write", "select the intended pattern again")
+        if check.channel and controls.channel_index(self, check.channel) != target.channel:
+            raise errors.invalid_argument("Track.write", "select the intended channel again")
+        track = check.channel.name if check.channel else self.track_name(target.channel)
+        after = ops_notes.write_notes(self, target, notes, mode, check.revision)
+        return self._write_result(track, target, mode, len(notes), after)
 
     def read_notes(self, target: Target) -> list[Note]:
         return note_ops.read_notes(self, target)
@@ -538,21 +530,23 @@ class FLSession:
         number = arrangement.resolve_pattern(self, "Pattern.clear", pattern)
         rolls = self.scene_rolls([number])
         cleared = []
-        for _, channel, notes in rolls:
-            target = Target(pattern=number, channel=channel)
-            try:
-                check = RollCheck(pattern if isinstance(pattern, PatternInfo) else None, revision=roll_revision(notes))
-                cleared.append(self.write_notes(target, [], "replace", check))
-            except errors.ToolError as exc:
-                if not cleared:
-                    raise
-                raise errors.ToolError(
-                    exc.category,
-                    f"Cleared {len(cleared)} of {len(rolls)} rolls in pattern {number} before stopping "
-                    f"at channel {channel}. {exc.message}",
-                    f"Read fl.pattern({number}).notes() before deciding which rolls still need clearing.",
-                    candidates=exc.candidates,
-                ) from exc
+        # One guard for every roll: one fl call is one undo.
+        with self._write_guard("clear_pattern"):
+            for _, channel, notes in rolls:
+                target = Target(pattern=number, channel=channel)
+                try:
+                    check = RollCheck(pattern if isinstance(pattern, PatternInfo) else None, revision=roll_revision(notes))
+                    cleared.append(self._write_roll(target, [], "replace", check))
+                except errors.ToolError as exc:
+                    if not cleared:
+                        raise
+                    raise errors.ToolError(
+                        exc.category,
+                        f"Cleared {len(cleared)} of {len(rolls)} rolls in pattern {number} before stopping "
+                        f"at channel {channel}. {exc.message}",
+                        f"Read fl.pattern({number}).notes() before deciding which rolls still need clearing.",
+                        candidates=exc.candidates,
+                    ) from exc
         return cleared
 
     def rename_pattern(self, pattern: PatternTarget, name: str) -> PatternInfo:
@@ -917,24 +911,7 @@ class FLSession:
         with self._transport_lock:
             yield
 
-    def _current_build(self) -> BuildCheck:
-        # A session created without a suitable profile needs a restart.
-        # Recheck an approved install because FL can update under a long-lived client.
-        if not self._initial_build.supported:
-            return self._initial_build
-        return check_build(self.profile)
-
-    def _require_supported_build(self, action: str) -> None:
-        check = self._current_build()
-        if not check.supported:
-            raise errors.ToolError(
-                "unsupported_fl_build",
-                f"Live operation '{action}' refused: {check.detail}",
-                "Update FL Studio Agent and restart your client. If still unsupported, report the exact FL build.",
-            )
-
     def _require_write_host(self, action: str) -> None:
-        self._require_supported_build(action)
         # Observe the Bridge BEFORE the controller. A load between these two reads
         # invalidates the controller ID or the Bridge epoch at native dispatch.
         heartbeat = freshest_heartbeat(clock=self._clock)
@@ -948,7 +925,16 @@ class FLSession:
                 "I lost the connection to the open song.",
                 "Check which song is open and reconnect before editing.",
             )
-        hello = self.link.confirm_host(self.profile.meta.fl_version, self.profile.meta.fl_build)
+        hello = self.link.confirm_host()
+        # The Bridge checks the running FL before it says abi=ok. A failed check writes one
+        # heartbeat and stops, so this process's verdict counts however old it is.
+        if heartbeat.pid == hello.fl_pid and heartbeat.abi != "ok":
+            raise errors.ToolError(
+                "note_plane_unavailable",
+                f"FL MCP has not passed its check of this FL Studio, so '{action}' was not run.",
+                "Let FL Studio finish loading and retry. If it repeats, update FL Studio Agent "
+                "and report your FL Studio version.",
+            )
         if bridge and hello.fl_pid != heartbeat.pid:
             raise errors.ToolError(
                 "note_plane_unavailable",

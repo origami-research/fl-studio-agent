@@ -48,10 +48,8 @@ def main(argv: list[str] | None = None) -> int:
     options = parser.parse_args(argv)
 
     # Help, version checks and argument errors must never probe the live host.
-    from fl_mcp.catalog import refresh_if_due
     from fl_mcp.session import create_session
 
-    refresh_if_due()
     # Only --trace simulates ordinary startup. Doctor probes both planes itself. Warming the write path first can
     # spend a full cold-boot deadline before the diagnostic even begins.
     session = create_session(prewarm=options.trace)
