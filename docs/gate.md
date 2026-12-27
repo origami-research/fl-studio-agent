@@ -15,8 +15,8 @@ stale tracking branch.
 
 The gate runs `uv sync --locked --python 3.12`, installs the repository root editable into the
 `mcp-server` environment (the e2e tests import `harness`). It rehearses publication,
-fetches the proprietary SDK, builds and tests native code, then runs `uv run pytest -q` and
-`uvx ruff check`. Native work comes before pytest so the Python/C++ differential
+fetches the proprietary SDK, builds and tests native code, then runs `scripts/check.sh` (the
+whole pytest suite in parallel shards, and Ruff). Native work comes before pytest so the Python/C++ differential
 test is eligible to run. The SDK fetch, build, tests, Python tests, and Ruff are
 all required: any failure exits non-zero. Its final `PASS` or `FAIL` line records
 the gated SHA plus pytest passed and skipped counts; compare that SHA with the
