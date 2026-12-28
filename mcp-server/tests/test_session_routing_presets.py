@@ -197,27 +197,9 @@ def test_a_send_applies_its_routing_change_then_its_level_and_reads_both_back():
     assert ops(control)[-5:] == [
         "mixer.setRouteTo",
         "mixer.afterRoutingChanged",
-        "mixer.setRouteToLevel",
         "mixer.getRouteSendActive",
+        "mixer.setRouteToLevel",
         "mixer.getRouteToLevel",
-    ]
-
-
-def test_a_send_notes_the_writes_that_put_back_the_send_it_replaced():
-    """Undo runs them last to first: the send on, FL told, then its level."""
-    mixer = FakeMixer()
-    mixer.sends[(2, 5)] = True
-    mixer.levels[(2, 5)] = 0.3
-    session, _ = session_with(mixer)
-
-    with session._history.record("set_send"):
-        session.set_send(2, 5, on=False)
-        noted = list(session._history._inverse)
-
-    assert noted == [
-        ("mixer.setRouteToLevel", [2, 5, 0.3]),
-        ("mixer.afterRoutingChanged", []),
-        ("mixer.setRouteTo", [2, 5, True]),
     ]
 
 
@@ -244,6 +226,70 @@ def test_a_send_fl_leaves_off_raises():
 
     with pytest.raises(WriteRejected, match="left the send from mixer track 2 to mixer track 5 off"):
         session.set_send(2, 5, on=True)
+
+
+class LoopingMixer(FakeMixer):
+    """FL refuses a send that would close a loop: setRouteTo answers -1 and the send stays off
+    (live, 26.2.3: 3 to 5 while 5 reaches 3 through 119 and 116)."""
+
+    def __init__(self, routes: dict[int, int]) -> None:
+        super().__init__()
+        self.sends = {(source, target): True for source, target in routes.items()}
+
+    def reaches(self, start: int, end: int) -> bool:
+        return start == end or any(on and a == start and self.reaches(b, end) for (a, b), on in self.sends.items())
+
+    def handlers(self) -> dict[str, Any]:
+        handlers = super().handlers()
+        switch = handlers["mixer.setRouteTo"]
+
+        def set_route(args):
+            source, target, on = args
+            if on and self.reaches(target, source):
+                return -1
+            switch(args)
+            return 1
+
+        def mixer_tracks(args):
+            rows: dict[int, list[list[float]]] = {}
+            for (source, target), on in self.sends.items():
+                if on:
+                    rows.setdefault(source, []).append([target, self.levels.get((source, target), DEFAULT_SEND_LEVEL)])
+            silent = {"name": "", "vol": 0.8, "pan": 0.0, "muted": False, "solo": False, "effects": []}
+            return [{"idx": track, "sends": sends, **silent} for track, sends in rows.items()]
+
+        return {**handlers, "mixer.setRouteTo": set_route, "state.mixer": mixer_tracks}
+
+
+def test_a_send_that_would_loop_is_refused_naming_the_loop_and_changes_nothing():
+    mixer = LoopingMixer({5: 119, 119: 116, 116: 3})
+    before = dict(mixer.sends)
+    session, control = session_with(mixer)
+
+    with pytest.raises(WriteRejected, match="nothing was changed") as raised:
+        session.set_send(3, 5, on=True, level=0.5)
+
+    assert "would be a loop: mixer track 5 sends to mixer track 119 sends to mixer track 116" in raised.value.message
+    assert "answered -1" in raised.value.message and not raised.value.retryable
+    assert mixer.sends == before and not mixer.levels
+    assert "mixer.setRouteToLevel" not in ops(control)
+
+
+def test_the_same_two_tracks_take_a_send_the_way_that_closes_no_loop():
+    mixer = LoopingMixer({5: 119, 119: 116, 116: 3})
+    session, _ = session_with(mixer)
+
+    assert session.set_send(5, 3, on=True, level=0.5) == MixerSend(source=5, target=3, on=True, level=0.5)
+
+
+def test_a_refusal_fls_routing_does_not_explain_is_not_called_a_loop():
+    mixer = LoopingMixer({})
+    session, control = session_with(mixer)
+    control.handlers["mixer.setRouteTo"] = lambda args: -1
+
+    with pytest.raises(WriteRejected, match=r"left the send from mixer track 2 to mixer track 5 off") as raised:
+        session.set_send(2, 5, on=True, level=0.5)
+    assert "loop" not in raised.value.message
 
 
 def test_a_refused_level_says_the_send_itself_landed():
@@ -273,10 +319,8 @@ def test_a_mixer_tracks_volume_and_pan_are_set_then_both_read_back():
     session, control = session_with(mixer)
 
     assert session.set_mixer_levels(4, volume=0.7, pan=-0.25) == MixerLevels(mixer_track=4, volume=0.7, pan=-0.25)
-    assert ops(control)[-6:] == [
-        "mixer.getTrackVolume",
+    assert ops(control)[-4:] == [
         "mixer.setTrackVolume",
-        "mixer.getTrackPan",
         "mixer.setTrackPan",
         "mixer.getTrackVolume",
         "mixer.getTrackPan",

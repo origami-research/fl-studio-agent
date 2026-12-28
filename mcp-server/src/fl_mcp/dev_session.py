@@ -17,12 +17,10 @@ from pathlib import Path
 from fl_mcp import sdk
 from fl_mcp.contract import ENV_AGENT_PROJECT, ENV_SPOOL_ROOT
 from fl_mcp.core.carriers.udp import PORT_FILE, BridgeEndpoint, discover
-from fl_mcp.fl.process import fl_kill_pid, launch_fl
+from fl_mcp.fl.process import bridged_pids, fl_kill_pid, launch_fl
 from fl_mcp.kernel.cell import new_namespace, run_cell
 from fl_mcp.template import template_path
 
-ENV_PROJECT = ENV_AGENT_PROJECT
-ENV_SPOOL = ENV_SPOOL_ROOT
 MARKER_FILE = ".fl-mcp-dev-session.json"
 READY_TIMEOUT_SECONDS = 120.0
 
@@ -94,14 +92,14 @@ def _spool(spool: Path | None) -> tuple[Path, bool]:
 
 
 def _prepare(spool: Path, marker: Path, token: str) -> None:
-    (spool / PORT_FILE).unlink(missing_ok=True)
     marker.write_text(json.dumps({"token": token}) + "\n", encoding="utf-8")
 
 
 def _wait_for_bridge(spool: Path) -> BridgeEndpoint:
     deadline = time.monotonic() + READY_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
-        if endpoint := discover([spool]):
+        pids = bridged_pids(spool)
+        if len(pids) == 1 and (endpoint := discover([spool / str(pids[0])])):
             return endpoint
         time.sleep(0.2)
     raise TimeoutError(f"FL did not publish {PORT_FILE} under {spool} within {READY_TIMEOUT_SECONDS:g}s")
@@ -127,8 +125,7 @@ def _wait_for_hello(spool: Path) -> None:
                 return
             time.sleep(1.0)
     finally:
-        if session.control is not None:
-            session.control.close()
+        session.link.close()
     raise TimeoutError(
         f"no controller hello within {READY_TIMEOUT_SECONDS:g}s (FL up, wire silent after recycles)"
     )
@@ -136,13 +133,13 @@ def _wait_for_hello(spool: Path) -> None:
 
 @contextlib.contextmanager
 def _session_environment(project: Path, spool: Path) -> Iterator[None]:
-    old_project, old_spool = os.environ.get(ENV_PROJECT), os.environ.get(ENV_SPOOL)
-    os.environ[ENV_PROJECT], os.environ[ENV_SPOOL] = str(project), str(spool)
+    old_project, old_spool = os.environ.get(ENV_AGENT_PROJECT), os.environ.get(ENV_SPOOL_ROOT)
+    os.environ[ENV_AGENT_PROJECT], os.environ[ENV_SPOOL_ROOT] = str(project), str(spool)
     try:
         yield
     finally:
-        _restore_environment(ENV_PROJECT, old_project)
-        _restore_environment(ENV_SPOOL, old_spool)
+        _restore_environment(ENV_AGENT_PROJECT, old_project)
+        _restore_environment(ENV_SPOOL_ROOT, old_spool)
 
 
 def _restore_environment(name: str, value: str | None) -> None:

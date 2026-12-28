@@ -257,14 +257,11 @@ int main() {
     CHECK(drained.size() + ring.dropped() == pushed);
   }
 
-  // --- 7. heartbeat carries proto=2 and the pat/chan lines L1 parses ----------
+  // --- 7. heartbeat carries the proto= line L1 matches ------------------------
   {
     bridge_core::HeartbeatState hb;
     hb.tick = 42;
     hb.pid = 1234;
-    hb.proto = bridge_core::kProtoVersion;
-    hb.pattern = 3;    // learned from a bridge write's SetCurrentPattern
-    hb.channel = -1;   // no getter exists -> always unknown
     hb.event_seq = 9;
     hb.abi = "ok";
     hb.render_blocks = 12;
@@ -274,9 +271,7 @@ int main() {
     hb.stream_chunks_dropped = 2;
     hb.stream_sample_rate = 48000;
     std::string text = bridge_core::FormatHeartbeat(hb);
-    CHECK(Contains(text, "proto=2\n"));
-    CHECK(Contains(text, "pat=3\n"));
-    CHECK(Contains(text, "chan=-1\n"));
+    CHECK(Contains(text, "proto=7\n"));
     CHECK(Contains(text, "backend=bridge\n"));
     CHECK(Contains(text, "tick=42\n"));
     CHECK(Contains(text, "event_seq=9\n"));
@@ -287,9 +282,6 @@ int main() {
     CHECK(Contains(text, "stream_chunks_sent=8\n"));
     CHECK(Contains(text, "stream_chunks_dropped=2\n"));
     CHECK(Contains(text, "stream_sample_rate=48000\n"));
-    // Unknown pattern is -1, the same sentinel L1 maps to None.
-    bridge_core::HeartbeatState fresh;
-    CHECK(Contains(bridge_core::FormatHeartbeat(fresh), "pat=-1\n"));
   }
 
   if (g_failures == 0) {

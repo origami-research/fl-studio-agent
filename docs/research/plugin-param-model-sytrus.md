@@ -24,14 +24,10 @@ plugin's UI semantics.
 1. Open a disposable FL project with **Sytrus as generator on channel 2**, and
    connect the FLMCP controller/control lane. Do not run this against a user
    project.
-2. From the repository root, run:
+2. Over the control wire, read `plugins.getPluginName` and `plugins.getParamCount` for the channel (slot -1), then
+   `plugins.getParamName` and `plugins.getParamValue` for every index.
 
-   ```sh
-   PYTHONPATH=mcp-server/src python experiments/capture_plugin_param_model.py \
-     --channel 2 --out /tmp/sytrus-param-surface.json
-   ```
-
-3. Attach `/tmp/sytrus-param-surface.json` to this PR/task. It is an
+3. Attach that dump to the task. It is a
    read-only full dump: index, FL name, and live normalized value for every
    parameter, plus the plugin identity.
 4. To finish this research artifact, provide a similarly programmatic source

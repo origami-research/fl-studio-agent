@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,16 +25,33 @@ import anyio
 import pytest
 from mcp.client import Client
 from mcp.types import CallToolResult
-from session_fakes import BRIDGE_EPOCH, HELLO, FakeControl, live_untargeted_bridge, make_session
+from session_fakes import (
+    BRIDGE_EPOCH,
+    FIVE_CHANNEL_PROJECT,
+    HELLO,
+    TEMPLATE_CHANNELS,
+    FakeControl,
+    live_untargeted_bridge,
+    mailbox,
+    make_session,
+    report_song,
+    rewrites,
+    snapshot_answer,
+)
 
-from fl_mcp import __version__, logs, server
-from fl_mcp.contract import build_version
+from fl_mcp import __version__, errors, logs, server
+from fl_mcp.contract import RunResult, build_version
+from fl_mcp.core.carriers import spool as spool_mod
 from fl_mcp.fl import paths as flpaths
 from fl_mcp.kernel.host import ENV_RUN_BUDGET, RUN_BUDGET_SECONDS, KernelHost
 from fl_mcp.kernel.launch import PosixLauncher, Workspace
 from fl_mcp.platform import MacPlatform
-from fl_mcp.schemas import Target
+from fl_mcp.schemas import ControlResponse, Target
 from fl_mcp.session import state
+
+PROJECT_SESSION = "origamiresearch.co/project_session"
+SAVED_SONG = "origamiresearch.co/saved_song"
+SONG_CHANGED = "origamiresearch.co/song_changed"
 
 
 class _FakeSession:
@@ -44,6 +62,9 @@ class _FakeSession:
         self.platform = MacPlatform()
         self.audio_stream_started = False
         self.closed = False
+
+    def ticking_song(self) -> None:
+        """No FL is open."""
 
     def start_audio_stream_lifecycle(self) -> None:
         self.audio_stream_started = True
@@ -60,41 +81,27 @@ def _ctx(fl: Any = None, session: Any = None, kernel: Any = None) -> Any:
     )
 
 
-@pytest.mark.usefixtures("known_install")
-@pytest.mark.parametrize("mode", ["legacy", "auto"])
-@pytest.mark.parametrize("case", [
-    "ok", "stale", "new-song", "bridge-reloaded", "changed-during-save", "trial", "wrong-code", "blank", "short",
-    "missing-ack",
-])
-def test_desktop_checkpoint_receipt_is_trusted_and_local(mode, case, tmp_path, monkeypatch):
-    """Even a cell redefining fl.save cannot forge an acknowledgement."""
-    from fl_mcp import errors
-
-    control = FakeControl(hello=HELLO)
+def _desktop_session(tmp_path, monkeypatch, *, opened="song", chosen=False):
+    """A session as Desktop holds one, its FL, and the key Desktop was given for the open song."""
+    control = FakeControl(hello=HELLO, handlers={"state.snapshot": lambda _: snapshot_answer(TEMPLATE_CHANNELS)})
     stamp = live_untargeted_bridge(monkeypatch, tmp_path)
+    report_song(opened)
     session, _ = make_session(control=control, clock=lambda: stamp)
-    monkeypatch.setattr(state, "spool_roots", lambda: [tmp_path])
+    if chosen:
+        session.host_file = control.song = Path(shutil.copyfile(FIVE_CHANNEL_PROJECT, tmp_path / "song.flp"))
+        control.handlers["ctl.save"] = rewrites(control.song)
+        report_song(opened, file=control.song)  # FL opened it with its Bridge
+    monkeypatch.setattr(spool_mod, "spool_roots", lambda: [tmp_path])
     monkeypatch.setattr(state, "pid_alive", lambda pid: pid == HELLO.fl_pid)
     key = session.doctor().project_session
     assert key
-    changed = HELLO.model_copy(update={"controller_id": "2" * 32})
-    if case == "new-song":
-        control.hello = changed
-    elif case == "bridge-reloaded":
-        heartbeat = tmp_path / "bridge_heartbeat.txt"
-        heartbeat.write_text(heartbeat.read_text().replace(BRIDGE_EPOCH, "b" * 32))
-    elif case == "trial":
-        control.hello = HELLO.model_copy(update={"fl_ver": "Trial v26.1.5 [build 5384]"})
-    elif case == "changed-during-save":
-        control.handlers["ctl.save"] = lambda _: setattr(control, "hello", changed)
-    elif case == "missing-ack":
-        def lost(_):
-            raise errors.control_plane_unavailable("ctl.save", 1.0)
-        control.handlers["ctl.save"] = lost
-    meta_key = "origamiresearch.co/project_session"
-    expected = {"stale": "0" * 64, "blank": "", "short": "1"}.get(case, key)
+    return session, control, key
+
+
+def _desktop_asks(session, code, expected, mode, tmp_path, monkeypatch):
+    """What Desktop gets for ``code`` with the key, from the server itself; no cell may run."""
     host = KernelHost(session, Workspace.create(tmp_path / "kernel"), PosixLauncher(), {})
-    monkeypatch.setattr(host, "run", lambda _: pytest.fail("checkpoint ran user code"))
+    monkeypatch.setattr(host, "run", lambda _: pytest.fail("it ran user code"))
 
     @asynccontextmanager
     async def lifespan(*args, **kwargs):
@@ -102,27 +109,248 @@ def test_desktop_checkpoint_receipt_is_trusted_and_local(mode, case, tmp_path, m
 
     monkeypatch.setattr(server, "lifespan", lifespan)
 
-    async def save():
+    async def ask():
         async with Client(server.create_server(), mode=mode) as client:
-            code = "fl.save()" if case != "wrong-code" else "fl.save(); pass"
-            return await client.call_tool("run", {"code": code}, meta={meta_key: expected})
+            return await client.call_tool("run", {"code": code}, meta={PROJECT_SESSION: expected})
 
-    result = anyio.run(save)
+    result = anyio.run(ask)
     host.close()
-    saved = [op for op, _ in control.calls if op == "ctl.save"]
-    assert len(saved) == int(case in {"ok", "changed-during-save", "missing-ack"})
+    return result.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
+def _named_file(wire, song):
+    """Desktop compares the file the reply names with the one it selected: exactly these fields and types."""
+    named = wire["_meta"].pop(SAVED_SONG)
+    size, modified = song.stat().st_size, song.stat().st_mtime_ns
+    assert named == {"saved": True, "path": str(song), "size": size, "modified_ns": modified}
+    assert [type(value) for value in named.values()] == [bool, str, int, int]
+    assert Path(named["path"]).is_absolute()
+
+
+def _refused(wire):
+    assert wire["isError"] and not {PROJECT_SESSION, SAVED_SONG} & set(wire.get("_meta", {}))
+
+
+def _other_load(control, tmp_path, case):
+    """FL opens another song, or reloads the Bridge, or turns out to be the trial."""
+    if case == "new-song":
+        control.hello = HELLO.model_copy(update={"controller_id": "2" * 32})
+    elif case == "bridge-reloaded":
+        heartbeat = mailbox(tmp_path) / "bridge_heartbeat.txt"
+        heartbeat.write_text(heartbeat.read_text().replace(BRIDGE_EPOCH, "b" * 32))
+    elif case == "trial":
+        control.hello = HELLO.model_copy(update={"fl_ver": "Trial v26.1.5 [build 5384]"})
+
+
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+@pytest.mark.parametrize("changed", [False, True, None])
+def test_the_app_not_the_model_is_told_whether_the_song_changed(changed, mode, tmp_path, monkeypatch):
+    """``run`` with no key, as the app sends each step of its model."""
+    host = KernelHost(None, Workspace.create(tmp_path / "kernel"), PosixLauncher(), {})
+    done = RunResult(outcome="ok", stdout="3", actions=[]).with_song_changed(changed)
+    monkeypatch.setattr(host, "run", lambda _: done)
+
+    @asynccontextmanager
+    async def lifespan(*args, **kwargs):
+        yield {"kernel": host}
+
+    monkeypatch.setattr(server, "lifespan", lifespan)
+
+    async def ask():
+        async with Client(server.create_server(), mode=mode) as client:
+            return await client.call_tool("run", {"code": "1 + 2"})
+
+    result = anyio.run(ask)
+    host.close()
     wire = result.model_dump(mode="json", by_alias=True, exclude_none=True)
-    if case == "ok":
-        assert wire["_meta"].pop(meta_key) == key
+    told = {k: v for k, v in wire.get("_meta", {}).items() if k.startswith("origamiresearch.co/")}
+    assert told == ({} if changed is None else {SONG_CHANGED: changed})
+    assert "song_changed" not in json.dumps([wire["content"], wire["structuredContent"]])
+    assert wire["structuredContent"]["stdout"] == "3" and not wire.get("isError")
+
+
+@pytest.mark.usefixtures("known_install")
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+@pytest.mark.parametrize("case", [
+    "never-saved", "stale", "new-song", "bridge-reloaded", "changed-during-save", "trial", "wrong-code", "blank", "short",
+    "missing-ack", "host-file",
+    "host-file-linked",  # the host named its file through a link; FL's lists give the file itself
+    "another-file",  # FL has a song open that is not the file the host opened and copied
+    "same-name",  # Save As put the song in another folder: FL would write there, and names it as before
+    "same-name-changed",  # and the user has changed it since
+    "same-name-unseen",  # a save the Bridge saw no file of
+    "open-before-fl-mcp",  # nothing shows which file it is
+    "twin-opened",  # another file of the same name is open
+    "file-changed",  # another program wrote the file FL has open
+])
+def test_desktop_checkpoint_receipt_is_trusted_and_local(mode, case, tmp_path, monkeypatch):
+    """Even a cell redefining fl.save cannot forge an acknowledgement."""
+    session, control, key = _desktop_session(
+        tmp_path, monkeypatch, opened="other" if case == "another-file" else "song", chosen=case != "never-saved")
+    if case == "host-file-linked":
+        session.host_file = tmp_path / "linked.flp"
+        session.host_file.symlink_to(control.song)
+    _other_load(control, tmp_path, case)
+    song, other = tmp_path / "song.flp", tmp_path / "elsewhere" / "song.flp"
+    if case.startswith(("same-name", "twin")):
+        session.live.look()
+        other.parent.mkdir()
+        shutil.copyfile(song, other)
+        control.handlers["ctl.save"] = rewrites(other)
+        control.saves = int(case.startswith("same-name"))
+        report_song("song", (1, control.saves), None if case == "same-name-unseen" else other)
+    if case == "open-before-fl-mcp":
+        report_song("song")
+    if case == "file-changed":
+        rewrites(song)([])
+    if case == "same-name-changed":
+        seen = {**control._undo_state(), "clean": False}
+        monkeypatch.setattr(control, "_undo_state", lambda: seen)
+    was = [(path.read_bytes(), path.stat().st_mtime_ns) for path in (song, other) if path.exists()]
+    if case == "changed-during-save":
+        control.handlers["ctl.save"] = lambda _: _other_load(control, tmp_path, "new-song")
+    elif case == "missing-ack":
+        def lost(_):
+            raise errors.control_plane_unavailable("ctl.save", 1.0)
+        control.handlers["ctl.save"] = lost
+    expected = {"stale": "0" * 64, "blank": "", "short": "1"}.get(case, key)
+    code = "fl.save()" if case != "wrong-code" else "fl.save(); pass"
+    wire = _desktop_asks(session, code, expected, mode, tmp_path, monkeypatch)
+    saved = [op for op, _ in control.calls if op == "ctl.save"]
+    assert len(saved) == int(
+        case in {"host-file", "host-file-linked", "changed-during-save", "missing-ack"})
+    if case in {"host-file", "host-file-linked"}:
+        assert wire["_meta"].pop(PROJECT_SESSION) == key
+        _named_file(wire, tmp_path / "song.flp")
         assert wire["structuredContent"]["actions"] == ["Saved the song"]
     else:
-        assert wire["isError"] and meta_key not in wire.get("_meta", {})
+        _refused(wire)
+        assert was == [(path.read_bytes(), path.stat().st_mtime_ns) for path in (song, other) if path.exists()]
+        assert not {op for op, _ in control.calls} & {"ctl.edit", "general.saveUndo"}
+        if case.startswith("same-name") or case in {"twin-opened", "open-before-fl-mcp"}:
+            assert OTHER_SONG in json.dumps(wire)
+        if case == "file-changed":
+            assert OTHER_FILE in json.dumps(wire)
     assert key not in json.dumps(wire)
+
+
+UNSAVED = "The open song may have unsaved work: "
+CHANGED = f"{UNSAVED}the song may have changes that its file does not. Nothing was changed."
+OTHER_SONG = "Could not verify the open FL Studio song."
+OTHER_FILE = "FL Studio does not say which folder the open song is in"
+FLAGS = {"unsaved": 1, "flag-2": 2, "flag-minus": -1, "flag-unknown": None, "flag-false": False, "flag-float": 0.0,
+         "flag-text": "0"}  # only the integer 0 is FL saying the file holds everything
+
+
+@pytest.mark.usefixtures("known_install")
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+@pytest.mark.parametrize(("case", "category", "message"), [
+    ("saved", None, None),
+    ("linked", None, None),
+    *[(flag, "operation_unsafe", CHANGED) for flag in FLAGS],
+    ("flag-absent", "fl_api_error", "getChangedFlag"),
+    ("same-name", "operation_unsafe", OTHER_SONG),
+    ("saved-twice", None, None),  # by hand, since fl last looked
+    ("two-saves", "operation_unsafe", OTHER_SONG),  # the first here, the last in another folder
+    ("same-name-unseen", "operation_unsafe", OTHER_SONG),  # a save the Bridge saw no file of
+    ("twin-opened", "operation_unsafe", OTHER_SONG),  # another file of the same name is open
+    ("file-changed", "operation_unsafe", OTHER_FILE),  # by another program, since FL opened it
+    ("open-before-fl-mcp", "operation_unsafe", OTHER_SONG),
+    ("file-replaced", "operation_unsafe", f"{UNSAVED}the song's file was just saved or replaced. Nothing was changed."),
+    ("file-missing-during", "operation_unsafe", f"{UNSAVED}the song's file could not be found. Nothing was changed."),
+    ("file-missing", "operation_unsafe", OTHER_SONG),
+    ("never-saved", "operation_unsafe", OTHER_SONG),
+    ("silent", "control_plane_unavailable", "did not answer in time"),
+    ("stale", "operation_unsafe", OTHER_SONG),
+    ("new-song", "operation_unsafe", OTHER_SONG),
+    ("new-song-during", "operation_unsafe", OTHER_SONG),
+    ("bridge-reloaded", "operation_unsafe", OTHER_SONG),
+    ("another-file", "operation_unsafe", OTHER_SONG),
+    ("trial", "operation_unsafe", OTHER_SONG),
+    ("wrong-code", "invalid_argument", "Invalid request for the open song."),
+    ("blank", "invalid_argument", "Invalid request for the open song."),
+    ("short", "invalid_argument", "Invalid request for the open song."),
+])
+def test_desktop_restores_only_over_a_song_with_nothing_unsaved(mode, case, category, message, tmp_path, monkeypatch):
+    """Desktop puts back an older copy only once FL says, in one turn, that the file it copied holds everything."""
+    from fl_mcp.fl_scripts import device_FLMCP as flmcp
+
+    session, control, key = _desktop_session(
+        tmp_path, monkeypatch, opened="other" if case == "another-file" else "song", chosen=case != "never-saved")
+    song, twin = tmp_path / "song.flp", tmp_path / "elsewhere" / "song.flp"
+    if case == "linked":
+        session.host_file = tmp_path / "linked.flp"
+        session.host_file.symlink_to(song)
+    general = {f"getUndoHistory{end}": lambda: 0 for end in ("Pos", "Count", "Last")} | {
+        "getUndoLevelHint": lambda: "", "getChangedFlag": lambda: FLAGS.get(case, 0)}
+    if case == "flag-absent":
+        del general["getChangedFlag"]
+    monkeypatch.setattr(flmcp, "general", SimpleNamespace(**general), raising=False)
+    heard = []  # the saves the Bridge has seen
+    counts = {"_edits": 0, "_outside": 0, "_seen": None, "_clean": False,
+              "_ask_saves": lambda: [1, len(heard)]}
+    for name, value in counts.items():
+        monkeypatch.setattr(flmcp, name, value)
+
+    def script(op, args):
+        said = flmcp._dispatch({"id": 1, "op": op, "args": args})
+        return ControlResponse(id=1, ok=said["ok"], ret=said.get("ret"), err=said.get("err"))
+
+    def answer(args):
+        if case == "silent":
+            raise errors.control_plane_unavailable("state.saved", 1.0)
+        if case == "file-replaced":  # by a save, between the engine's look at the file and FL's turn
+            os.utime(song, ns=(1, 1))
+        if case == "file-missing-during":
+            song.unlink()
+        if case == "new-song-during":
+            _other_load(control, tmp_path, "new-song")
+        return script("state.saved", args)
+
+    control.handlers["state.saved"] = answer
+    monkeypatch.setattr(control, "_undo_state", lambda: script("state.undo_probe", []))
+    if case.startswith(("twin", "same-name")) or case == "two-saves":
+        twin.parent.mkdir()
+        shutil.copyfile(song, twin)
+    if case.startswith("twin"):
+        report_song("song", file=twin)
+    if case == "open-before-fl-mcp":
+        report_song("song")
+    if case == "file-changed":
+        rewrites(song)([])
+    if case.startswith("same-name") or case in {"two-saves", "saved-twice"}:
+        session.live.look()
+        for _ in range(1 if case.startswith("same-name") else 2):
+            heard.append(1)
+        if not case.startswith("same-name"):
+            rewrites(song)([])
+        last = {"saved-twice": song, "same-name-unseen": None}.get(case, twin)
+        report_song("song", (1, len(heard)), last)
+    _other_load(control, tmp_path, case)
+    if case == "file-missing":
+        song.unlink()
+    before = song.read_bytes() if song.exists() else None
+    control.calls.clear()
+
+    expected = {"stale": "0" * 64, "blank": "", "short": "1"}.get(case, key)
+    code = "fl.require_saved()" if case != "wrong-code" else "fl.require_saved(); fl.tempo(90)"
+    wire = _desktop_asks(session, code, expected, mode, tmp_path, monkeypatch)
+
+    asked = {op for op, _ in control.calls}
+    assert not asked & {"ctl.save", "ctl.edit", "general.saveUndo", "general.setChangedFlag"}, asked
+    assert case == "file-missing-during" or (song.read_bytes() if song.exists() else None) == before
+    if category is None:
+        assert not wire.get("isError") and wire["_meta"].pop(PROJECT_SESSION) == key
+        _named_file(wire, song)
+        assert wire["structuredContent"]["outcome"] == "ok" and wire["structuredContent"]["actions"] == []
+    else:
+        _refused(wire)
+        assert message in json.dumps(wire) and category in json.dumps(wire)
 
 
 def test_explicit_null_checkpoint_cannot_run_as_a_cell():
     ctx = _ctx(kernel=SimpleNamespace(run=lambda _: pytest.fail("checkpoint ran user code")))
-    ctx.request_context.params = {"_meta": {"origamiresearch.co/project_session": None}}
+    ctx.request_context.params = {"_meta": {PROJECT_SESSION: None}}
     assert server.run("fl.save()", ctx).is_error
 
 

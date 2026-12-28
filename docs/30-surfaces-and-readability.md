@@ -6,8 +6,8 @@ This is the readability contract for the generic pipelines in [docs/29](29-gener
 
 To understand a capability, read exactly two things:
 
-1. The feature file: `fl_mcp/ops/<capability>.py` and, for file-backed capabilities, `flpkit/formats/<capability>.py`.
-2. The one pipeline it flows through: codec, transport, router, discovery, reverse, or provenance.
+1. The feature file: its module in `fl_mcp/session/` or, for file-backed capabilities, `flpkit/formats/<capability>.py`.
+2. The one pipeline it flows through: codec, transport, discovery, reverse, or provenance.
 
 If a feature needs a third explanatory file or a special-case branch, fix the pipeline or the feature shape.
 
@@ -35,25 +35,14 @@ class Carrier(Protocol):
     def is_live(self) -> bool: ...
 
 class Transport:
-    def request(self, cmd: Command, timeout: float) -> Response: ...
+    def send(self, op: str, **args) -> Command: ...  # what edits nothing
+    def await_response(self, cmd: Command, timeout: float) -> Response: ...
+    def offer(self, cmd: Command) -> str: ...  # an edit, for the controller script's turn
 ```
 
-## Surface 3: Operation / lane / router
+## Surface 3: Live note writes
 
-```python
-@dataclass(frozen=True)
-class Operation:
-    kind: str
-    target: Target
-    requires: Capability
-
-class Lane(Protocol):
-    name: str
-    def can_serve(self, op: Operation, caps: Capabilities) -> bool: ...
-    def apply(self, op: Operation, data: Sequence[Any]) -> Receipt: ...
-
-def route(op: Operation, caps: Capabilities, lanes: Sequence[Lane], breaker) -> Lane: ...
-```
+`NoteWriter.write` in `fl_mcp/session/notes.py` is the one path for notes in the open song ([docs/27 §1](27-shared-surfaces.md#1-note-writer)). It writes through the Bridge or refuses.
 
 ## Surface 4: Discovery pass
 
@@ -84,4 +73,4 @@ class CapabilityTag:
 
 ## Example trace
 
-Playlist write is a file-backed capability. `flpkit/formats/playlist.py` describes the playlist bytes and verifier. The router chooses the file lane, and the file lane calls `codec.patch`. No capability-specific writer is allowed outside that path.
+Playlist write is a file-backed capability. `flpkit/formats/playlist.py` describes the playlist bytes and verifier. It only patches files FL does not have open, through `codec.patch`. No capability-specific writer is allowed outside that path.

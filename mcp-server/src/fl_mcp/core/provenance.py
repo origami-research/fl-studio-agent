@@ -4,8 +4,7 @@ A ``CapabilityTag`` travels with each capability so no result ever claims
 more than its evidence: ``status`` says HOW it was verified, ``verified_fl``
 says against WHICH FL, ``evidence`` says where to read the proof. The
 registry is the queryable index - the coverage map (docs/24) and the scene
-consult it instead of restating verification facts in prose, and an op
-binding (``fl_mcp/ops/*``) registers its tag at import.
+consult it instead of restating verification facts in prose.
 
 Statuses, strongest first:
   live    - confirmed against a running FL Studio (closed loop, FL's readback)
@@ -57,14 +56,16 @@ def tags() -> tuple[CapabilityTag, ...]:
     return tuple(_REGISTRY[name] for name in sorted(_REGISTRY))
 
 
-# What we can prove TODAY for capabilities WITHOUT an op binding, seeded from
-# the coverage map (docs/24) and the probe verdict. A capability with a
-# binding in fl_mcp/ops/ registers its tag THERE (Operation.spec does it at
-# import) - never here too, or register() raises on the conflicting claim.
+# What we can prove TODAY, seeded from the coverage map (docs/24) and the probe verdict.
 for _tag in (
     CapabilityTag("notes.read", "byte", "26.1.5", "docs/24; flpkit corpus suite (no live getter: PROBE_VERDICT_2026-08-30)"),
     CapabilityTag("notes.write.selected", "live", "26.1.5", "#65 FL-save-confirmed 2026-08-29"),
-    CapabilityTag("notes.write.channel", "byte", "26.1.5", "PROBE_VERDICT_2026-08-30: ChanNum ignored; file lane + e2e matrix"),
+    CapabilityTag("notes.write.channel", "byte", "26.1.5", "PROBE_VERDICT_2026-08-30: ChanNum ignored, so the channel is selected first; e2e matrix"),
+    CapabilityTag(
+        "notes.write.pattern", "live", "26.1.5",
+        "PROBE_VERDICT_2026-08-30: PatNum honored; #65 FL-save-confirmed",
+    ),
+    CapabilityTag("notes.clear", "live", "26.1.5", "docs/24 map; #65 (clear is a replace-with-empty write)"),
     CapabilityTag("playlist.read", "byte", "26.1.5", "docs/24; e2e matrix (80/32-byte strides)"),
     CapabilityTag("automation.read", "byte", "26.1.5", "docs/24; flpkit 0.3"),
     CapabilityTag("tempo.set", "live", "26.1.5", "control-plane e2e round-trip"),

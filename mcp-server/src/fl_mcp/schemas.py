@@ -13,7 +13,7 @@ import re
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal, NamedTuple, TypeGuard
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple, TypedDict, TypeGuard
 
 from pydantic import (
     BaseModel,
@@ -30,11 +30,23 @@ from fl_mcp import __version__
 from fl_mcp.clock import now
 from fl_mcp.pitch import parse_key
 
+if TYPE_CHECKING:
+    from flpkit.formats.notes import Note as NoteRecord
+
 SCHEMA_VERSION = 2
+# What a song-changing Bridge command means, and the ``proto=`` a Bridge reports. Raise it with
+# ``kMutationProto`` when that meaning changes: an older half then refuses instead of editing wrongly.
+# 5: add_notes only adds, load_in_channel carries a whole roll to replace or clear one, and every
+# Bridge file is in <FLMCP>/<FL process id>/. 6: an edit runs only when the controller script asks for
+# it by its text's hash, on the target the script has just checked, and a score names its bytes' hash.
+# 7: the Bridge counts FL's saves, which the script needs before it overwrites notes.
+BRIDGE_PROTO = 7
+# The first release that speaks BRIDGE_PROTO; an engine pinned below it cannot work with this Bridge.
+# Raise the two together (fl/client_pins.py reads it).
+BRIDGE_PROTO_SINCE = "0.1.53"
 
 NoteWriteMode = Literal["merge", "replace"]  # THE mode type - validated once, at a boundary
 
-Backend = Literal["live", "project-write", "bridge"]
 
 
 
@@ -91,7 +103,7 @@ class Note(BaseModel):
     start: float = Field(ge=0)  # beats from pattern start
     # beats; 0 is FL's own step note (a step-sequencer hit plays its sample through):
     # FL's demos and users' projects are full of them (flpkit 8b65d9a), and reads must
-    # return them as FL has them. The Bridge writes a 0 as one tick.
+    # return them as FL has them. A merge writes a 0 as one tick.
     length: float = Field(ge=0, le=1024)
     velocity: float = Field(default=0.8, ge=0, le=1)
     pan: float = Field(default=0.5, ge=0, le=1)
@@ -100,6 +112,9 @@ class Note(BaseModel):
     # Local to the SDK. A copy (including theory.transpose) carries its source
     # through edits, without adding a field to read results or action logs.
     _source: NoteSource | None = PrivateAttr(default=None)
+    # Local to the server: FL's whole record of a note it read (flp.tool_note), which a
+    # replace writes back. None: a new note, which gets FL's defaults.
+    _record: NoteRecord | None = PrivateAttr(default=None)
 
     def __eq__(self, other: object) -> bool:
         # Compare musical fields, independent of the original roll or write metadata.
@@ -153,6 +168,15 @@ class Target(BaseModel):
     channel: int = Field(ge=0)
 
 
+class SavedSong(TypedDict):
+    """The file FL has open, at a moment when it held everything FL had."""
+
+    saved: Literal[True]
+    path: str  # absolute
+    size: int
+    modified_ns: int
+
+
 class NoteMove(BaseModel):
     """A note paired across a diff as dragged rather than delete+insert."""
 
@@ -179,8 +203,8 @@ class RenderSpan(BaseModel):
 
     ``source`` is what FL plays in its current loop mode: the playlist
     (``"song"``) or the selected pattern (``"pattern"``, numbered by
-    ``pattern``). The render played ``beats`` beats from bar ``start_bar``
-    (four beats a bar) at ``tempo_bpm``, FL's live tempo. ``seconds`` is the
+    ``pattern``). The render played ``beats`` beats, ``bars`` bars from bar
+    ``start_bar`` (``start_beat`` beats in), at ``tempo_bpm``, FL's live tempo. ``seconds`` is the
     time played; the capture adds a 0.5 s tail after it. The tempo is the one
     at render time, so a song that automates its tempo is captured at that
     tempo's length.
@@ -189,6 +213,8 @@ class RenderSpan(BaseModel):
     source: Literal["song", "pattern"]
     pattern: int | None = None
     start_bar: int = Field(default=1, ge=1)
+    bars: int = Field(ge=1)
+    start_beat: float = Field(default=0, ge=0)
     beats: float = Field(gt=0)
     tempo_bpm: float = Field(gt=0)
     seconds: float = Field(gt=0)
@@ -218,12 +244,11 @@ class StemsReceipt(BaseModel):
 class WriteResult(BaseModel):
     """What one note write left in FL: the result of Track.write and Pattern.clear.
 
-    ``total`` is how many notes the track's pattern holds after the write, as
-    confirmed: FL acknowledged the edit, and where FL can also save, the saved
-    project was re-read to confirm it. It is None
-    only for a merge onto a track whose earlier notes this session never saw
-    (no copy of the song to count from). A write that FL refused or did not
-    acknowledge raises instead of returning this.
+    FL acknowledged the edit. A licensed FL then saved the song, and the notes were
+    read back from its file, unless FL was not seen to write the file it has open.
+    ``total`` is how many notes the track's pattern holds after the write. It is None
+    only for a merge onto a track whose earlier notes fl could not read. A write that
+    FL refused or did not acknowledge raises instead of returning this.
     """
 
     wrote: int = Field(ge=0)  # notes this call wrote; 0 for a clear
@@ -492,11 +517,16 @@ class AutomationPoint(BaseModel):
     tension: float = Field(default=0.0, ge=-1, le=1)
 
 
+FileAction = Literal["save", "wait"]
+
+
 class PlaneStatus(BaseModel):
     connected: bool
     # Stable recovery choice for clients. Missing is inconclusive, never an
     # instruction to add a second Bridge to a song.
     fault: Literal[
+        "fl_closed", "another_fl", "probe_failed",
+        "midi_unavailable", "controller_silent", "controller_starting", "controller_stale",
         "bridge_missing", "bridge_unloaded", "bridge_stalled", "bridge_starting",
         "bridge_abi", "heartbeat_incomplete", "audio_offline", "song_unverified",
     ] | None = None
@@ -504,6 +534,8 @@ class PlaneStatus(BaseModel):
     fix: str | None = None
     fl_pid: int | None = None
     fl_pid_alive: bool | None = None
+    # What the user can do when the open song's file is not known.
+    file_action: FileAction | None = None
 
 
 class BridgeInstall(BaseModel):
@@ -518,8 +550,9 @@ class BridgeInstall(BaseModel):
 
 
 class DoctorReport(BaseModel):
-    # Every plane is required (the Bridge included): one that is not connected
-    # means the engine is not ready, never that it works partly.
+    # Control and notes (the Bridge included) are both required: one that is not connected
+    # means the engine is not ready, never that it works partly. The song's file is not: a
+    # song FL has never saved has none.
     status: Literal["ok", "not_ready"]
     engine_version: str = __version__
     fl_build_supported: bool = Field(strict=True)
@@ -547,17 +580,9 @@ class DoctorReport(BaseModel):
 class AddNotesArgs(BaseModel):
     target: Target
     notes: list[Note] = Field(min_length=1, max_length=5000)
-    mode: NoteWriteMode = "merge"
-    # The project's PPQ, stamped by the session (project file first, hello as
-    # fallback). Notes travel in beats; a consumer with its own PPQ source (the
-    # pyscript reads flp.score.PPQ) may ignore the stamp, but the native Bridge
-    # has no PPQ source of its own and falls back to 96 with a logged warning
-    # when the stamp is absent.
+    # FL's live PPQ, stamped by the session. Notes travel in beats and the native Bridge has
+    # no PPQ source of its own: without the stamp it falls back to 96 with a logged warning.
     ppq: int | None = Field(default=None, ge=1)
-
-
-class ClearNotesArgs(BaseModel):
-    target: Target
 
 
 class PingArgs(BaseModel):
@@ -591,11 +616,12 @@ class LoadInChannelArgs(BaseModel):
     """One file for FL to load into its selected channels (FHD_LoadInChannel), or, as
     load_audio_clip, to add to the playlist at its selection (FHD_LoadAudioClip).
 
-    The engine selects exactly one channel over the control wire first, and
-    reads back what FL loaded; the Bridge refuses a path with no file.
+    The controller script selects the target first, and the engine reads back what FL loaded; the
+    Bridge refuses a path with no file. ``hash`` is of the bytes of a score, which has to name it.
     """
 
     path: str = Field(min_length=1)
+    hash: str | None = None
 
 
 # -- discovery passes (native bridge_discover.cpp dispatches wp_* by op) ------
@@ -609,23 +635,12 @@ class WpTimingArgs(BaseModel):
     iters: int = 200
 
 
-class WpTargetStep(BaseModel):
-    pattern: int
-    channel: int
-
-
-class WpTargetArgs(BaseModel):
-    ppq: int = 96
-    steps: list[WpTargetStep]
-
-
 class WpSweepArgs(BaseModel):
     ids: list[int]
 
 
 SpoolOp = Literal[
     "add_notes",
-    "clear_notes",
     "ping",
     "capture_start",
     "capture_stop",
@@ -635,13 +650,11 @@ SpoolOp = Literal[
     "load_audio_clip",
     "wp_getters",
     "wp_timing",
-    "wp_target",
     "wp_sweep",
 ]
 
 OP_ARGS: dict[str, type[BaseModel]] = {
     "add_notes": AddNotesArgs,
-    "clear_notes": ClearNotesArgs,
     "ping": PingArgs,
     "capture_start": CaptureStartArgs,
     "capture_stop": CaptureStopArgs,
@@ -651,7 +664,6 @@ OP_ARGS: dict[str, type[BaseModel]] = {
     "load_audio_clip": LoadInChannelArgs,
     "wp_getters": WpGettersArgs,
     "wp_timing": WpTimingArgs,
-    "wp_target": WpTargetArgs,
     "wp_sweep": WpSweepArgs,
 }
 
@@ -667,6 +679,7 @@ class SpoolCommand(BaseModel):
     id: int
     op: SpoolOp
     args: dict[str, Any]  # validated against OP_ARGS[op] at send time
+    expires_at: int | None = None  # unix seconds, for an edit: the Bridge runs it no later
     ts: datetime = Field(default_factory=now)
 
 
@@ -724,11 +737,13 @@ class HelloEvent(BaseModel):
     """Controller script -> server on attach."""
 
     script_ver: str
+    script_build: str | None = None  # None: a script from before 0.1.53
     fl_ver: str
     # Older controllers must still parse so doctor can explain how to update.
     fl_version: tuple[StrictInt, StrictInt, StrictInt, StrictInt] | None = None
     fl_pid: StrictInt | None = Field(default=None, gt=0)
     controller_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    loaded_for: float | None = Field(default=None, ge=0)  # seconds since FL loaded the script
     ppq: int
     tempo: float | None = None
 
@@ -920,7 +935,8 @@ class PlaylistClip(BaseModel):
     ``pattern`` or, for an audio or automation clip, ``channel``, in FL's arrangement
     number ``arrangement``. A clip added this session has track None when FL did not
     report it, and arrangement None: FL adds it to the arrangement it shows and does
-    not say which."""
+    not say which. ``confirmed`` False: fl recorded it and did not see FL play it, so
+    it may not be there."""
 
     track: int | None
     start: float
@@ -928,39 +944,45 @@ class PlaylistClip(BaseModel):
     pattern: int | None = None
     channel: int | None = None
     arrangement: int | None = 0
+    confirmed: bool = True
 
 
 class PlacedClip(BaseModel):
     """A clip placed in the playlist: ``pattern`` (and its ``name``) from ``bar``, ``beats``
-    long, on the playlist ``track`` FL newly reports playing there. ``track`` None: FL
-    reported none (it reports only some clips of notes), so the clip is not confirmed."""
+    long, on the playlist ``track`` FL newly reports playing there; None when that is more
+    than one track. ``unchecked``: why the song's earlier clips of this pattern could not be
+    checked."""
 
     pattern: int = Field(ge=1)
     name: str
     bar: int = Field(ge=1)
     beats: float = Field(ge=0)
     track: int | None = None
+    unchecked: str | None = None
 
 
 class AutomationTake(BaseModel):
-    """Automation FL recorded and played back: ``target`` moved over ``beats`` from ``bar``,
+    """Automation FL recorded and played back: ``target`` moved over ``beats`` (``bars`` bars) from ``bar``,
     kept in ``pattern`` (whose clip plays it there). ``points`` are FL's own playback
-    (beats from ``bar``, 0..1), ``max_error`` the furthest it played from what was asked."""
+    (beats from ``bar``, 0..1), ``max_error`` the furthest it played from what was asked.
+    ``unchecked``: why the song's earlier clips of this pattern could not be checked."""
 
     target: str
     pattern: PatternInfo
     bar: int = Field(ge=1)
+    bars: int = Field(ge=1)
     beats: float = Field(gt=0)
     points: list[AutomationPoint]
     max_error: float = Field(ge=0)
+    unchecked: str | None = None
 
 
 class SessionState(BaseModel):
     tempo_bpm: float | None = None
     ppq: int | None = None
     playing: bool = False
-    # None on the file lane, where the live pattern is unknown - a consumer
-    # must never mistake a default for a fact.
+    # None when the live pattern is unknown - a consumer must never mistake a
+    # default for a fact.
     current_pattern: int | None = None
     channels: list[Channel] = Field(default_factory=list)
     mixer: list[MixerTrack] = Field(default_factory=list)
@@ -1012,7 +1034,7 @@ class ActionEntry(BaseModel):
     op: str
     target: Target | None = None
     mode: NoteWriteMode | None = None
-    backend: Backend | None = None
+    backend: str | None = None
     before_hash: str | None = None
     after_hash: str | None = None
     delta: NoteDelta | None = None

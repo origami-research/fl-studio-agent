@@ -5,23 +5,23 @@
 FL Studio exposes one machine-wide MIDI control wire. Messages on that wire
 broadcast to every running controller script, so a session request includes the
 target FL process id. Each controller compares that id with its own process id;
-only the matching controller executes the request and replies. A request without
-an id remains a broadcast request for single-session development.
+only the matching controller executes the request and replies. The broker rejects
+requests without a positive process id.
 
 `ControlBroker` owns the one `MidiControl` instance and relays requests over a
 local newline-delimited JSON socket. Socket binding decides ownership: the first
 broker binds and serves, while a concurrent starter exits. This bind-wins rule
 makes automatic startup race-free and prevents competing MIDI owners.
 
-The broker handshake carries an identity derived from its module bytes and the
-wire protocol version. A newer client asks a mismatched resident broker to exit,
-then starts the matching broker. An unused broker exits after five minutes, so an
-old environment cannot retain the machine-wide MIDI owner indefinitely.
+The handshake negotiates the wire protocol. Compatible engine versions share
+the same listener. A protocol mismatch retires the listener before a replacement
+binds. An idle broker exits after five minutes.
 
-In session mode, `BrokerControl` reads the target process id from the session's
-bridge metadata, starts or connects to the broker, and sends the request with
-that id. Direct `MidiControl` remains the single-session development carrier.
-Both satisfy `ControlCarrier`, so callers use the same control surface.
+Scoped sessions use only their own Bridge process id. Ordinary Mac clients,
+including Desktop checks, use the same broker and require a single FL process
+at first contact. They pin it for the connection. Starting another project does
+not transfer editing permission. Windows standalone clients use their provisioned
+ports directly.
 
 On this Mac, FL must launch before the broker opens its ports: FL binds ports
 that hot-plug after launch, while ports present at launch left the wire silent.
@@ -33,8 +33,7 @@ broker restart.
 
 A session-mode FL process is never killed by the engine. FL 2026 exposes no
 verified controller-script operation that reloads the current `.flp` in place,
-so the file lane refuses before writing with retryable
-`file_lane_requires_reload`. During a match use the Bridge for notes and the
+so the engine never edits the open song's file. During a match use the Bridge for notes and the
 control wire for tempo, plugin parameters, and channel levels; an effect is added
 live by loading its preset, and automation is written live by `Pattern.automate`.
 
@@ -49,7 +48,7 @@ separate timer.
 The broker preserves the control carrier's typed failure boundary:
 
 - `control_plane_busy` means FL is attached but could not complete the request
-  within its operation window. Retrying can be appropriate.
+  within its operation window. Nothing was sent, so it can be retried.
 - `control_plane_unavailable` means the broker, wire, or target session cannot
   currently answer. The caller should restore that boundary before retrying.
 

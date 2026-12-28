@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import shutil
-from types import SimpleNamespace
 
 import pytest
 from session_fakes import (
@@ -12,6 +11,7 @@ from session_fakes import (
     FakeControl,
     FakeSpool,
     arrangement,
+    live_untargeted_bridge,
     make_session,
     snapshot_answer,
 )
@@ -47,8 +47,9 @@ def _rig(monkeypatch, tmp_path, handlers, *, project=None):
             "transport.stop": lambda args: None,
         },
     )
+    live_untargeted_bridge(monkeypatch, tmp_path)
     session, _ = make_session(control=control, transport=transport, project=project)
-    monkeypatch.setattr(FLSession, "caps", property(lambda self: SimpleNamespace(bridge_live=True)))
+    monkeypatch.setattr(controls, "heartbeat_live", lambda heartbeat: True)
     monkeypatch.setattr(controls.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(controls.audio, "wav_format", lambda path: (100, 44100))
     monkeypatch.setattr(controls.audio, "integrated_lufs", lambda path: -12.0)

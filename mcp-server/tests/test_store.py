@@ -112,13 +112,13 @@ def test_identical_groups_produce_empty_delta():
 
 def test_record_write_sets_the_state_and_returns_the_delta(tmp_path):
     store = Store("proj", root=tmp_path)
-    delta = store.record_write(target(), [], make_notes("C4"), "replace", "project-write", 1)
+    delta = store.record_write(target(), [], make_notes("C4"), "replace", "bridge", 1)
     assert len(delta.added) == 1
     assert store.notes_at(target())[0].key == 60
 
 
 def test_the_recorded_state_is_what_the_caller_confirmed(tmp_path):
-    """The store never re-derives a merge: the lane hands it FL's confirmed state."""
+    """The store never re-derives a merge: the writer hands it FL's confirmed state."""
     store = Store("proj", root=tmp_path)
     store.record_write(target(), [], make_notes("C4"), "replace", "bridge", 1)
     store.record_write(target(), make_notes("C4"), make_notes("C4", "E4"), "merge", "bridge", 2)
@@ -202,38 +202,46 @@ def test_state_is_set_even_when_the_action_log_cannot_be_written(tmp_path):
 def test_history_starts_empty(tmp_path):
     store = Store("proj", root=tmp_path)
     assert list(store.history()) == []
-    assert store.last_action() is None
+    assert not list(store.history())
 
 
-def test_history_is_oldest_first_and_last_action_is_newest(tmp_path):
+def test_history_is_oldest_first(tmp_path):
     store = Store("proj", root=tmp_path)
     for i in range(3):
         store.record_write(target(), [], make_notes(f"C{i + 2}"), "replace", "live", i)
     assert [e.id for e in store.history()] == [0, 1, 2]
-    assert store.last_action().id == 2
+    assert list(store.history())[-1].id == 2
 
 
 def test_action_entry_carries_hashes_backend_mode_and_delta(tmp_path):
     store = Store("proj", root=tmp_path)
-    store.record_write(target(3, 4), [], make_notes("C4"), "replace", "project-write", 5)
+    store.record_write(target(3, 4), [], make_notes("C4"), "replace", "bridge", 5)
 
     (entry,) = store.history()
 
     assert entry.op == "add_notes"
     assert entry.target == target(3, 4)
     assert entry.mode == "replace"
-    assert entry.backend == "project-write"
+    assert entry.backend == "bridge"
     assert entry.before_hash == noteset_hash([])
     assert entry.after_hash == noteset_hash(make_notes("C4"))
     assert len(entry.delta.added) == 1
     assert "1 notes at 3:4" in entry.summary
 
 
+def test_a_log_from_an_older_release_still_loads(tmp_path):
+    """Releases up to 0.1.52 also logged notes they wrote into the song's file, as "project-write"."""
+    store = Store("proj", root=tmp_path)
+    store.record_write(target(), [], make_notes("C4"), "replace", "project-write", 0)
+    store.record_write(target(), make_notes("C4"), [], "replace", "bridge", 1)
+    assert [e.backend for e in store.history()] == ["project-write", "bridge"]
+
+
 def test_clear_is_logged_as_clear_notes(tmp_path):
     store = Store("proj", root=tmp_path)
     store.record_write(target(), [], make_notes("C4"), "replace", "live", 1)
     store.record_write(target(), make_notes("C4"), [], "replace", "live", 2)
-    assert store.last_action().op == "clear_notes"
+    assert list(store.history())[-1].op == "clear_notes"
 
 
 def test_action_log_is_append_only_across_instances(tmp_path):
@@ -248,7 +256,7 @@ def test_action_entries_with_moves_round_trip_through_the_log(tmp_path):
     store.record_write(target(), [], [Note(key=60, start=0, length=1)], "replace", "live", 1)
     store.record_write(target(), [Note(key=60, start=0, length=1)], [Note(key=62, start=0, length=1)], "replace", "live", 2)
 
-    entry = store.last_action()
+    entry = list(store.history())[-1]
     assert len(entry.delta.moved) == 1
     assert entry.delta.moved[0].from_.key == 60
     assert entry.delta.moved[0].to.key == 62

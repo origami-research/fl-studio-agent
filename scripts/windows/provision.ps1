@@ -34,7 +34,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $Root = 'C:\FLMCP'
 $ResultPath = 'C:\FLMCP\install-result.json'
-# python-rtmidi 1.5.8 has no cp313 Windows wheel, so the engine venv uses 3.12.
+# The engine venv uses 3.12, the Python the install commands pin (scripts/install_links.py).
 # 3.12.10 is the last 3.12 release with a Windows installer (python.org MD5 matches).
 $PythonExe = 'C:\Program Files\Python312\python.exe'
 $PythonInstallerUrl = 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe'

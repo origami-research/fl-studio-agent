@@ -49,7 +49,7 @@ Sentences are built from what each call returned (FL's values), never from what 
 Reads add none, and a failed call adds none: it stays an error.
 Only changes in a row merge, so the list keeps FL's order and each sentence is true of the state it describes.
 Three or more changes of one kind in a row become one sentence, such as "Set volume on 3 tracks: kick 0.60, clap 0.42, hat 0.30"; a later value for the same track replaces the earlier one, and merged notes add up.
-Repeated undos read "Undid 4 actions in FL", and an identical sentence repeated in a row is counted ("Saved the song (3 times)").
+An identical sentence repeated in a row is counted ("Saved the song (3 times)").
 Changes are told apart by channel and pattern, not by name: two channels with one name are listed as "Sampler (channel 0)" and "Sampler (channel 2)".
 A call lists at most 200 actions, then "and N more actions", because a cell can make thousands of quick `fl` calls within its time budget.
 For `run`, the server records each `fl` call it serves while the cell runs, so a cell that raises partway, is interrupted, or loses its kernel still lists the changes FL already has.

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 from fl_mcp.fl import paths, process
@@ -26,26 +25,16 @@ def test_windows_paths(monkeypatch, tmp_path):
     assert paths.app_data_root() == tmp_path / "LocalAppData" / "FLMCP"
 
 
-def test_windows_processes_use_exact_image_names(monkeypatch):
+def test_windows_kills_only_the_fl_it_was_given(monkeypatch):
     monkeypatch.setattr(process.sys, "platform", "win32")
-    monkeypatch.setattr(process, "fl_app", lambda: Path(r"C:\\FL\\FL64.exe"))
-    process.fl_executable_name.cache_clear()
+    monkeypatch.setattr(process, "_windows_pids", lambda: [1234])
     seen: list[list[str]] = []
-
-    def run(args, **kwargs):
-        seen.append(args)
-        if args[0] == "tasklist":
-            return subprocess.CompletedProcess(args, 0, '"FL64.exe","1234","Console","1","10 K"\n')
-        return subprocess.CompletedProcess(args, 0, "")
-
-    monkeypatch.setattr(process.subprocess, "run", run)
+    monkeypatch.setattr(process.subprocess, "run", lambda args, **kwargs: seen.append(args))
     monkeypatch.setattr(process.os, "getpid", lambda: 99)
 
-    assert process.fl_pids() == [1234]
-    process.fl_kill()
-    assert seen[-1] == ["taskkill", "/PID", "1234", "/F", "/T"]
+    assert process.fl_kill_pid(4321) is False
     assert process.fl_kill_pid(1234) is True
-    assert seen[-1] == ["taskkill", "/PID", "1234", "/F", "/T"]
+    assert seen == [["taskkill", "/PID", "1234", "/F", "/T"]]
 
 
 def test_windows_launch_spawns_the_executable_and_waits_for_its_bridge_pid(monkeypatch, tmp_path):

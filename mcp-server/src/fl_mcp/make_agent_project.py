@@ -1,8 +1,8 @@
-"""Create the project the agent writes into.
+"""Create the starter song in FL's Projects folder.
 
 Derived from a stock FL template so it has real instrument channels to play
-notes on, then saved where the autonomous backend looks for it. Nothing here
-touches the GUI.
+notes on. The engine works on whatever song FL has open. Nothing here touches
+the GUI.
 
     python -m fl_mcp.make_agent_project
 """
@@ -17,7 +17,7 @@ from pathlib import Path
 from fl_mcp.fl import paths as flpaths
 from fl_mcp.template import template_path
 
-from .session import DEFAULT_PROJECT_NAME  # THE definition; session resolves the same path
+DEFAULT_PROJECT_NAME = "FLMCP Agent.flp"
 
 
 def destination() -> Path:
@@ -74,7 +74,6 @@ def main() -> int:
         print(f"Failed: {exc}", file=sys.stderr)
         return 1
     print(f"Agent project: {path}")
-    print("\nNotes written by the agent go here, and FL is opened on it.")
     print("Use --force to reset it back to the packaged session template.")
     return 0
 

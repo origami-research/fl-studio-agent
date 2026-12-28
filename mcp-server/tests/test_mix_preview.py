@@ -124,7 +124,7 @@ def test_strongest_low_overlap_and_peak_are_located_in_seconds(fl):
 
 def test_duck_refuses_same_length_render_from_wrong_bars(fl):
     def render(bar):
-        span = RenderSpan(source="song", start_bar=bar, beats=4, tempo_bpm=120, seconds=2)
+        span = RenderSpan(source="song", start_bar=bar, bars=1, beats=4, tempo_bpm=120, seconds=2)
         return sdk.Render.of(RenderReceipt(path=wav(str(bar), tone(90)), span=span))
 
     with pytest.raises(ValueError, match="span"):

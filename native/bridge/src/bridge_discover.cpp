@@ -23,7 +23,6 @@ constexpr std::size_t kPointerPeekBytes = 64;
 constexpr std::size_t kPointerPeekHex = kPointerPeekBytes * 2 + 1;
 constexpr int kMaxTimingIters = 2000;       // bound the time spent on FL's main thread
 constexpr int kMaxSweepEnd = 255;           // hard ceiling; skips keep it safe
-constexpr int kMaxSteps = 64;               // wp_target step cap
 
 constexpr const char *kInflightFile = "wp_inflight.txt";
 constexpr const char *kQuarantineFile = "wp_quarantine.txt";
@@ -102,39 +101,6 @@ bool Contains(const std::vector<int> &v, int id) {
     if (x == id) return true;
   }
   return false;
-}
-
-// FL's default note volume, 100/128 - the value the SDK header's own comment
-// implies once Vol is read as the Single it is (BRIDGE_FINDINGS.md).
-constexpr float kDefaultNoteVol = 100.0f / 128.0f;
-
-// Build and dispatch one FHD_AddNotesToPR. The one legitimate call to id 17 in
-// discovery: a real, fully-populated TNotesParams, never the null Value a blind
-// sweep would send. Buffer freed on return; a synchronous host call does not
-// retain it. Vol written through bridge_core::SetNoteVol - the single writer for
-// the Single-typed slot, so the probe's silent-note bug cannot recur here.
-std::intptr_t DispatchNotes(TFruityPlugHost *host, std::intptr_t sender, int pattern, int channel,
-                            const short *keys, const int *positions, int count, int length_ticks) {
-  if (count <= 0) return 0;
-  std::size_t bytes = offsetof(TNotesParams, NoteParams) +
-                      static_cast<std::size_t>(count) * sizeof(TNoteParams);
-  auto *params = static_cast<TNotesParams *>(calloc(1, bytes));
-  if (params == nullptr) return 0;
-  params->Target = 1;  // piano roll
-  params->Flags = 0;
-  params->PatNum = pattern;
-  params->ChanNum = channel;
-  params->Count = count;
-  for (int i = 0; i < count; ++i) {
-    params->NoteParams[i].Position = positions[i];
-    params->NoteParams[i].Length = length_ticks;
-    params->NoteParams[i].Note = static_cast<short>(keys[i]);
-    bridge_core::SetNoteVol(&params->NoteParams[i], kDefaultNoteVol);
-  }
-  std::intptr_t ret =
-      fl_abi::HostDispatch(host, sender, FHD_AddNotesToPR, 0, reinterpret_cast<std::intptr_t>(params));
-  free(params);
-  return ret;
 }
 
 std::string IdentifyPointer(const fl_pascal::Runtime &pascal, std::intptr_t candidate) {
@@ -220,12 +186,10 @@ const std::vector<GetterSpec> &Getters() {
       {FHD_GetColorRGBValue, "FHD_GetColorRGBValue[palette0]", Call::kIndexOnly, 0,
        "RGB of color 0 in palette 0; read-only int"},
       {FHD_GetProjectInfo, "FHD_GetProjectInfo[filename]", Call::kReturnsPointer, 4,
-       "project naked filename; returns a host PWideChar - log the pointer, never deref"},
+       "project file name without folder or extension; the heartbeat's project_file reads it"},
   };
   return kGetters;
 }
-
-int TargetStepKey(int step) { return 84 + step; }
 
 // --- the passes --------------------------------------------------------------
 
@@ -342,67 +306,6 @@ std::string RunTiming(TFruityPlugHost *host, std::intptr_t host_tag, const minij
          ", \"median_sum_ns\": " + std::to_string(bundle_ns) + "}}";
 }
 
-std::string RunTarget(TFruityPlugHost *host, std::intptr_t host_tag, const minijson::Value &args,
-                      const std::string &spool_dir, const fl_pascal::Runtime &pascal) {
-  int ppq = args.Int("ppq", 96);
-  if (ppq < 1) ppq = 96;
-  std::vector<int> quarantine = ReadQuarantine(spool_dir);
-  std::string recovered = RecoverCrashedInflight(spool_dir, &quarantine);
-
-  // Optional Sender override (the select-then-write experiment): FL resolves an
-  // effect's write target from Sender when Sender IS a channel object. Refused
-  // unless it identifies as exactly TPublicChannel - an unverified pointer would
-  // be dereferenced by FL's `is` check and take the DAW down.
-  std::intptr_t sender = host_tag;
-  const char *sender_kind = "plugin_tag";
-  const minijson::Value *sender_v = args.Get("sender");
-  if (sender_v != nullptr && sender_v->type == minijson::Type::String) {
-    std::intptr_t cand = static_cast<std::intptr_t>(strtoull(sender_v->text.c_str(), nullptr, 16));
-    if (IdentifyPointer(pascal, cand) == "TPublicChannel") {
-      sender = cand;
-      sender_kind = "channel_object";
-    } else {
-      return "{\"pass\": \"target\", " + recovered +
-             "\"error\": \"refused_sender: not a TPublicChannel\"}";
-    }
-  }
-
-  const minijson::Value *steps = args.Get("steps");
-  // id 17 is in the static ledger (null-deref hazard), but the target pass is
-  // its vetted-safe caller (a real, populated buffer), so it is exempt from the
-  // STATIC ledger and gated only by a DYNAMIC quarantine - a live crash inside
-  // id 17 on this build.
-  bool q17 = Contains(quarantine, FHD_AddNotesToPR);
-
-  std::string results = "[";
-  int emitted = 0;
-  if (steps != nullptr && steps->type == minijson::Type::Array) {
-    for (std::size_t i = 0; i < steps->array.size() && emitted < kMaxSteps; ++i) {
-      const minijson::Value &step = steps->array[i];
-      if (step.type != minijson::Type::Object) continue;
-      int pattern = step.Int("pattern", 0);
-      int channel = step.Int("channel", 0);
-      short key = static_cast<short>(TargetStepKey(emitted));
-      int position = 0;
-      std::intptr_t ret = 0;
-      if (!q17) {
-        WriteInflightDurable(spool_dir, "target", FHD_AddNotesToPR);
-        ret = DispatchNotes(host, sender, pattern, channel, &key, &position, 1, ppq);
-        WriteInflightDurable(spool_dir, "target", -1);
-      }
-      if (emitted != 0) results += ", ";
-      results += "{\"step\": " + std::to_string(emitted) + ", \"pattern\": " +
-                 std::to_string(pattern) + ", \"channel\": " + std::to_string(channel) +
-                 ", \"key\": " + std::to_string((int)key) + ", \"ret\": " +
-                 std::to_string((long long)ret) + ", \"quarantined\": " + (q17 ? "true" : "false") + "}";
-      emitted++;
-    }
-  }
-  results += "]";
-  return "{\"pass\": \"target\", " + recovered + "\"sender_kind\": \"" + sender_kind +
-         "\", \"ppq\": " + std::to_string(ppq) + ", \"steps\": " + results + "}";
-}
-
 std::string RunSweep(TFruityPlugHost *host, std::intptr_t host_tag, const minijson::Value &args,
                      const std::string &spool_dir, const fl_pascal::Runtime &pascal) {
   int start = args.Int("start", 88);
@@ -466,7 +369,7 @@ std::string RunSweep(TFruityPlugHost *host, std::intptr_t host_tag, const minijs
 }  // namespace
 
 bool IsDiscoverOp(const std::string &op) {
-  return op == "wp_getters" || op == "wp_timing" || op == "wp_target" || op == "wp_sweep";
+  return op == "wp_getters" || op == "wp_timing" || op == "wp_sweep";
 }
 
 std::string RunOp(TFruityPlugHost *host, std::intptr_t host_tag, const std::string &op,
@@ -479,7 +382,6 @@ std::string RunOp(TFruityPlugHost *host, std::intptr_t host_tag, const std::stri
   fl_pascal::Runtime pascal(host);
   if (op == "wp_getters") return RunGetters(host, host_tag, spool_dir, pascal);
   if (op == "wp_timing") return RunTiming(host, host_tag, args, spool_dir);
-  if (op == "wp_target") return RunTarget(host, host_tag, args, spool_dir, pascal);
   if (op == "wp_sweep") return RunSweep(host, host_tag, args, spool_dir, pascal);
   return "{\"error\": \"unknown discover op\"}";
 }

@@ -3,17 +3,20 @@
 The steps are FL calls already covered on their own (loading, notes, render); these tests
 hold what audition adds: nothing changes before the arguments and the Audition channel's
 notes are known, the notes go where a render from bar 1 plays them, and the channel's
-notes are written back whatever the render did.
+notes are written back whatever the render did, over nothing but the phrase fl wrote.
 """
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from fl_mcp import errors
 from fl_mcp.actions import ActionLog
+from fl_mcp.contract import FLLicense
 from fl_mcp.kernel import wire
 from fl_mcp.schemas import Audition, ChannelSound, Note, PlaylistClip, RenderReceipt, RenderSpan, Target
 from fl_mcp.session import preview
@@ -22,33 +25,47 @@ PRESET = "Plugin presets/Generators/Sytrus/Arp/3o3ish 2.fst"
 EFFECT = "Plugin presets/Effects/Fruity Reeverb 2/Drum Room.fst"
 CHANNEL = 27
 SONG_NOTES = [Note(key=50, start=0.0, length=1.0)]
-SPAN = RenderSpan(source="song", pattern=None, beats=8.0, tempo_bpm=120.0, seconds=4.0)
+SPAN = RenderSpan(source="song", pattern=None, bars=2, beats=8.0, tempo_bpm=120.0, seconds=4.0)
 
 
 class Steps:
-    """The audition's FL calls, recorded in order; ``render`` can be made to fail."""
+    """The audition's FL calls, recorded in order; ``render`` can be made to fail, and ``held`` is the
+    Audition roll, which the user can change while it plays."""
 
-    def __init__(self, monkeypatch, *, held: list[Note], span: RenderSpan = SPAN, clips=()) -> None:
+    def __init__(
+        self, monkeypatch, *, held: list[Note], span: RenderSpan = SPAN, clips=(), fl_license=FLLicense.LICENSED
+    ) -> None:
         self.calls: list[tuple] = []
         self.held = held
         self.render_error: Exception | None = None
+        self.drawn: list[Note] = []  # by the user, while the audition plays
         self.session = type("S", (), {})()
         self.session._require_note_path = lambda: self.calls.append(("bridge",))
         self.session.playlist = lambda: list(clips)
+        self.session.fl_license = fl_license
+        self.session.learn_song_file = lambda: None
+        self.session.song = lambda what: None
+        self.session.note_writer = SimpleNamespace(write=self._write, ppq=lambda: 96)
         m = monkeypatch
         m.setattr(preview.stock_sounds, "resolve", lambda lib, sound, kind: Path(sound))
         m.setattr(preview.loading, "channels_named", lambda s, names, call: {names[0]: CHANNEL})
         m.setattr(preview, "live_arrangement_span", lambda s: span)
+        m.setattr(preview.controls, "loop_mode", lambda s: 0)
+        m.setattr(preview.controls, "bar_count", lambda s, beats, mode: math.ceil(beats / 4))
         m.setattr(preview.note_ops, "read_notes", self._read)
+        m.setattr(preview.note_ops, "saved_roll", lambda s, target: SimpleNamespace(notes=list(self.held)))
         m.setattr(preview.loading, "load_sound", self._load)
         m.setattr(preview.loading, "name_channel", self._name)
-        m.setattr(preview.ops_notes, "write_notes", lambda s, t, notes, mode: self.calls.append(("write", t, notes, mode)))
-        m.setattr(preview.ops_notes, "clear_notes", lambda s, t: self.calls.append(("clear", t)))
         m.setattr(preview.controls, "render_wav", self._render)
 
     def _read(self, session, target):
         self.calls.append(("read", target))
         return list(self.held)
+
+    def _write(self, target, notes, mode, *, seen):
+        self.calls.append(("write", target, notes, mode))
+        assert seen == self.held, "a roll is overwritten only as fl last knew it"
+        self.held = list(notes)
 
     def _load(self, session, channel, sound, kind):
         self.calls.append(("load", channel, sound, kind))
@@ -62,6 +79,7 @@ class Steps:
         self.calls.append(("render", start_bar, bars, solo))
         if self.render_error is not None:
             raise self.render_error
+        self.held += self.drawn
         return RenderReceipt(path=output, span=SPAN, solo=list(solo))
 
     def kinds(self) -> list[str]:
@@ -86,12 +104,14 @@ def test_the_notes_go_back_when_writing_the_phrase_is_not_confirmed(monkeypatch,
     """FL may apply a write whose confirmation timed out, so the notes are put back anyway."""
     steps = Steps(monkeypatch, held=SONG_NOTES, clips=[PlaylistClip(track=1, start=0.0, length=16.0, pattern=1)])
 
-    def unconfirmed(session, target, notes, mode):
-        steps.calls.append(("write", target, notes, mode))
+    write = steps.session.note_writer.write
+
+    def unconfirmed(target, notes, mode, *, seen):
+        write(target, notes, mode, seen=seen)
         if notes != SONG_NOTES:
             raise errors.ToolError("note_plane_unavailable", "no confirmation", "retry")
 
-    monkeypatch.setattr(preview.ops_notes, "write_notes", unconfirmed)
+    steps.session.note_writer.write = unconfirmed
 
     with pytest.raises(errors.ToolError, match="no confirmation"):
         preview.audition(steps.session, PRESET, None, tmp_path / "a.wav")
@@ -106,7 +126,49 @@ def test_the_notes_go_back_when_the_render_fails(monkeypatch, tmp_path):
     with pytest.raises(errors.ToolError, match="FL stopped"):
         preview.audition(steps.session, PRESET, [Note(key=40, start=0.0, length=1.0)], tmp_path / "a.wav")
 
-    assert steps.calls[-1] == ("clear", Target(pattern=3, channel=CHANNEL)), "pattern mode: the selected pattern"
+    assert steps.calls[-1] == ("write", Target(pattern=3, channel=CHANNEL), [], "replace"), "pattern mode: the selected pattern"
+
+
+def test_notes_drawn_during_an_audition_are_not_written_over(monkeypatch, tmp_path):
+    clips = [PlaylistClip(track=1, start=0.0, length=16.0, pattern=1)]
+    steps = Steps(monkeypatch, held=SONG_NOTES, clips=clips)
+    steps.drawn = [Note(key=75, start=8.0, length=1.0)]
+    writer = steps.session.note_writer
+    write = writer.write
+
+    def guarded(target, notes, mode, *, seen):  # as NoteWriter.write refuses a roll that is not ``seen``
+        if seen != steps.held:
+            raise preview.note_ops.roll_changed(target)
+        write(target, notes, mode, seen=seen)
+
+    writer.write = guarded
+    with pytest.raises(errors.ToolError, match=r"may still be on the Audition channel in pattern 1.*roll changed") as told:
+        preview.audition(steps.session, PRESET, None, tmp_path / "a.wav")
+    assert f"fl.pattern(1).track({CHANNEL}).notes()" in told.value.fix
+    assert steps.held == [*preview.DEFAULT_NOTES, *steps.drawn] and steps.kinds().count("write") == 1
+
+
+def test_a_roll_the_phrase_never_reached_is_left_alone(monkeypatch, tmp_path):
+    steps = Steps(monkeypatch, held=SONG_NOTES, clips=[PlaylistClip(track=1, start=0.0, length=16.0, pattern=1)])
+
+    def refused(target, notes, mode, *, seen):
+        steps.calls.append(("write", target, notes, mode))
+        raise errors.ToolError("write_rejected", "FL Studio could not be reached", "retry")
+
+    steps.session.note_writer.write = refused
+    with pytest.raises(errors.ToolError, match="could not be reached"):
+        preview.audition(steps.session, PRESET, None, tmp_path / "a.wav")
+    assert steps.kinds().count("write") == 1 and steps.held == SONG_NOTES
+
+
+def test_an_audition_on_the_trial_is_refused_before_it_loads_anything(monkeypatch, tmp_path):
+    """The trial cannot save the phrase, so its notes could not be safely put back over it."""
+    clips = [PlaylistClip(track=1, start=0.0, length=16.0, pattern=1)]
+    steps = Steps(monkeypatch, held=SONG_NOTES, clips=clips, fl_license=FLLicense.TRIAL)
+
+    with pytest.raises(errors.ToolError, match=r"trial cannot save.*was not auditioned.*Nothing was changed"):
+        preview.audition(steps.session, PRESET, None, tmp_path / "a.wav")
+    assert steps.kinds() == ["bridge"] and steps.held == SONG_NOTES
 
 
 def test_a_preset_fl_refuses_leaves_the_channel_named_audition(monkeypatch, tmp_path):

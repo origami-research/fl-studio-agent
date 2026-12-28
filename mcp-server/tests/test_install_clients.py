@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 import tomllib
 from pathlib import Path
 
@@ -605,12 +606,25 @@ def test_platform_client_paths_match_macos_and_windows_and_stay_isolated_under_h
         assert spec.detect_dir.is_relative_to(tmp_path)
 
 
-def test_no_clients_flag_skips_client_step(tmp_path, monkeypatch, capsys):
+def test_setup_replaces_a_version_pin_and_keeps_the_rest(tmp_path):
+    """What docs/design-decisions.md says of the plain setup, which nobody has decided should stay so."""
+    path = tmp_path / "mcp.json"
+    before = json.dumps({"mcpServers": {"other": {"command": "npx"},
+                                        "fl-studio": {"command": "uvx", "args": ["fl-studio-agent==0.1.52"], "env": {"A": "b"}}}})
+    path.write_text(before, encoding="utf-8")
+    kind, _ = install._install_one_mcp_client(install.McpClientSpec("App", path, tmp_path), _UVX)
+    assert kind == "ok"
+    assert json.loads(path.read_text(encoding="utf-8")) == {"mcpServers": {
+        "other": {"command": "npx"}, "fl-studio": {"command": _UVX, "args": _ARGS, "env": {"A": "b"}}}}
+    assert (tmp_path / "mcp.json.bak").read_text(encoding="utf-8") == before
+
+
+def test_no_clients_flag_skips_client_step(tmp_path, monkeypatch, capsys, setup_host):
     settings = tmp_path / "Settings"
     (settings / "Piano roll scripts").mkdir(parents=True)
     monkeypatch.setattr(install, "fl_settings_dirs", lambda: [settings])
     monkeypatch.setattr(install, "piano_roll_scripts_dir", lambda: settings / "Piano roll scripts")
-    monkeypatch.setattr(install, "configure_midi", lambda: install.InstallStep(status="OK", detail="configured"))
+    monkeypatch.setattr(install, "configure_midi", lambda majors: install.InstallStep(status="OK", detail="configured"))
     monkeypatch.setattr(install, "fl_process_running", lambda: False)
     from fl_mcp import make_agent_project
 
@@ -637,3 +651,39 @@ def test_server_entry_stays_in_sync_with_install_links():
 
     assert module.SERVER_KEY == install.MCP_SERVER_KEY
     assert module.LAUNCH[1:] == install.MCP_SERVER_ARGS
+
+
+def test_an_interrupted_settings_write_leaves_the_old_file(client_home, monkeypatch):
+    """Issue #487: setup wrote over the file in place, so stopping it left a cut file."""
+    codex_dir = client_home / ".codex"
+    codex_dir.mkdir()
+    codex_cfg = codex_dir / "config.toml"
+    original = 'model = "mine"\n'
+    codex_cfg.write_text(original, encoding="utf-8")
+
+    def disk_full(fd):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(install.os, "fsync", disk_full)
+    step = install.install_mcp_clients()
+
+    assert step.status == "WARN" and "No space left" in step.detail
+    assert codex_cfg.read_text(encoding="utf-8") == original
+    assert list(codex_dir.iterdir()) == [codex_cfg]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows needs a privilege to link, and has no file modes")
+def test_a_linked_settings_file_stays_a_link_and_keeps_its_mode(client_home):
+    codex_dir = client_home / ".codex"
+    codex_dir.mkdir()
+    dotfile = client_home / "codex.toml"
+    dotfile.write_text('model = "mine"\n', encoding="utf-8")
+    dotfile.chmod(0o640)
+    codex_cfg = codex_dir / "config.toml"
+    codex_cfg.symlink_to(dotfile)
+
+    assert install.install_mcp_clients().status == "OK"
+
+    assert codex_cfg.is_symlink() and "fl-studio" in dotfile.read_text(encoding="utf-8")
+    assert dotfile.stat().st_mode & 0o777 == 0o640
+    assert codex_cfg.with_name("config.toml.bak").read_text(encoding="utf-8") == 'model = "mine"\n'

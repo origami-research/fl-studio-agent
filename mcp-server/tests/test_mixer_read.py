@@ -6,13 +6,15 @@ The mixer is one composite controller read (state.mixer) because a full scan of
 
 from __future__ import annotations
 
+import shutil
 from types import SimpleNamespace
 
-from session_fakes import HELLO, FakeControl, make_session
+from session_fakes import HELLO, FakeControl, live_untargeted_bridge, make_session
 
 from fl_mcp import scene
 from fl_mcp.fl_scripts import device_FLMCP as flmcp
 from fl_mcp.schemas import MixerEffect, MixerSend, PatternInfo, PlaylistClip
+from fl_mcp.template import template_path
 
 
 def _fl_mixer(monkeypatch, *, names, effects, sends, targets):
@@ -129,9 +131,10 @@ def test_the_patterns_are_the_ones_holding_something_plus_the_selected_one():
 
 def test_the_playlist_is_the_opened_songs_clips(monkeypatch, tmp_path):
     project = tmp_path / "agent.flp"
-    project.write_bytes(b"")
+    shutil.copyfile(template_path(), project)
     clip = scene.ClipRow(track=1, start_beat=0.0, length_beats=16.0, pattern=1)
-    monkeypatch.setattr(scene, "read_clips", lambda path: [clip] if path == project else [])
-    session, _ = make_session(project=project)
+    monkeypatch.setattr(scene, "clips_from_project", lambda _: [clip])
+    live_untargeted_bridge(monkeypatch, tmp_path)
+    session, _ = make_session(control=FakeControl(hello=HELLO), project=project)
 
     assert session.playlist() == [PlaylistClip(track=1, start=0.0, length=16.0, pattern=1, channel=None)]

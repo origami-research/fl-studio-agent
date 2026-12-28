@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import io
+import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 from pydantic import ValidationError
+from session_fakes import mailbox
 
 from fl_mcp.core.carriers.broker_client import BrokerControl
 from fl_mcp.errors import ToolError
@@ -23,11 +26,11 @@ from fl_mcp.schemas import Note, Target
 from fl_mcp.store import diff_notes
 
 
-def test_bridge_pid_and_broker_client_fall_back_to_heartbeat_on_windows_spool(tmp_path: Path) -> None:
-    (tmp_path / "bridge_heartbeat.txt").write_text("tick=12\npid=4242\nproto=2\n", encoding="utf-8")
-    assert fl_process.bridge_pid(tmp_path) == 4242
+def test_launch_wait_and_broker_client_read_the_pid_from_one_heartbeat(tmp_path: Path) -> None:
+    (mailbox(tmp_path, os.getpid()) / "bridge_heartbeat.txt").write_text(f"tick=12\npid={os.getpid()}\nproto=5\nunix_time={int(time.time())}\n", encoding="utf-8")
+    assert fl_process.wait_for_bridge_pid(tmp_path, None, time.monotonic() + 1) == os.getpid()
     broker = BrokerControl(tmp_path, endpoint=tmp_path / "control-broker.json")
-    assert broker.target_pid() == 4242
+    assert broker.target_pid() == os.getpid()
 
 
 def test_jpeg_image_size_handles_fill_bytes_and_shown_image_blocks_header_mismatch() -> None:

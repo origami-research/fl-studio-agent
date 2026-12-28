@@ -4,11 +4,12 @@
 # Elevates to Administrator under the current user if needed, checks that FL Studio is
 # closed, ensures uv and loopMIDI (SHA-256 verified) are installed, adds the FLMCP Req
 # and FLMCP Res virtual MIDI ports without disturbing existing ports, enables loopMIDI
-# autostart, and runs fl-mcp-install. Safe to rerun.
+# autostart, and runs fl-mcp-install. Safe to rerun. -Package installs a wheel file instead of the newest release.
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [switch]$NoElevate,
     [switch]$StopFL,
+    [string]$Package = 'fl-studio-agent@latest',
     [string]$InitiatingUser = '',
     [string]$LogPath = '',
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -20,6 +21,7 @@ $flmcpBootstrap = {
     param(
         [switch]$NoElevate,
         [switch]$StopFL,
+        [string]$Package = 'fl-studio-agent@latest',
         [string]$InitiatingUser = '',
         [string]$LogPath = '',
         [Parameter(ValueFromRemainingArguments = $true)]
@@ -291,6 +293,7 @@ $flmcpBootstrap = {
                         '-ExecutionPolicy', 'Bypass',
                         '-File', (Format-Win32Arg $tempScript),
                         '-NoElevate',
+                        '-Package', (Format-Win32Arg $Package),
                         '-InitiatingUser', (Format-Win32Arg $currentUser),
                         '-LogPath', (Format-Win32Arg $tempLog)
                     )
@@ -329,7 +332,7 @@ $flmcpBootstrap = {
         $loopMidiExe = Install-LoopMidi
         Configure-LoopMidi -LoopMidiExe $loopMidiExe
 
-        $uvxArgs = @('--python', '3.12', '--from', 'fl-studio-agent@latest', 'fl-mcp-install')
+        $uvxArgs = @('--python', '3.12', '--from', $Package, 'fl-mcp-install')
         if ($RemainingArgs -and @($RemainingArgs).Count -gt 0) {
             $uvxArgs += $RemainingArgs
         }
@@ -371,6 +374,7 @@ $invokedFromFile = (Test-Path Variable:PSCommandPath) -and (-not [string]::IsNul
 $forward = @{
     NoElevate      = [bool]$NoElevate
     StopFL         = [bool]$StopFL
+    Package        = $Package
     InitiatingUser = $InitiatingUser
     LogPath        = $LogPath
 }

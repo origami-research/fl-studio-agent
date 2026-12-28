@@ -26,7 +26,6 @@ from fl_re.passes import (
     MapAlign,
     Plugins,
     Sweep,
-    Target,
     Timing,
     action_trace,
     classify,
@@ -230,9 +229,8 @@ def test_sweep_fold_promotes_learned_fatals_into_the_profile() -> None:
 
 def test_static_pass_folds_nothing_and_issues_nothing() -> None:
     transport = FakeTransport()
-    out = discover([MapAlign(), Target()], transport, BUILTIN_FALLBACK)
-    # MapAlign issues no command; Target plants one wp_target but folds no fact.
-    assert [c.op for c in transport.sent] == ["wp_target"]
+    out = discover([MapAlign()], transport, BUILTIN_FALLBACK)
+    assert transport.sent == []
     assert out == BUILTIN_FALLBACK
 
 

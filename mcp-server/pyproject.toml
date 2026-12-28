@@ -1,6 +1,6 @@
 [project]
 name = "fl-studio-agent"
-version = "0.1.52"
+version = "0.1.53"
 description = "FL Studio MCP server: Claude, Codex, Cursor or VS Code makes music in your own FL Studio."
 readme = "README.md"
 license = "MIT"
@@ -8,7 +8,8 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.0.0",
-    "python-rtmidi>=1.5.0",
+    # The Mac's MIDI ports. Windows' own are in core/carriers/winmm.py.
+    "python-rtmidi>=1.5.0; sys_platform == 'darwin'",
     "watchdog>=6.0.0",
     "numpy>=2.0.0",
     "flpkit==0.9.0",
@@ -29,6 +30,8 @@ dependencies = [
     "pyloudnorm>=0.1",
     "mido>=1.3",
     "music21>=9.1",
+    # fl/client_pins.py reads the version rule another app's settings give the engine.
+    "packaging>=23",
     # fl.sounds ranks by sound with the CLAP model and fl.separate splits stems with Spleeter,
     # both as ONNX in the server (sound_model.py, stem_model.py). onnxruntime ships no Intel
     # macOS wheels, and its wheels follow a new Python by months: there fl.sounds matches by
@@ -89,7 +92,6 @@ artifacts = ["src/fl_mcp/assets/session-template.flp"]
 dev = [
     "pytest>=8.0",
     "pyflp>=2.0",
-    "python-rtmidi>=1.5",
     "flpkit==0.9.0",
 ]
 

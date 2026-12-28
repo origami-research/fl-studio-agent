@@ -3,8 +3,8 @@
 FL's documented host call ``FHD_LoadInChannel`` (plugin SDK id 43) sends a file
 to the selected channels; the Bridge's ``load_in_channel`` command makes it with
 a file name the Bridge owns (native/bridge/BRIDGE_FINDINGS.md). FL loads into
-every selected channel, so the channel is selected alone over the control wire
-and FL's selection is read back before the command.
+every selected channel, so the channel is selected alone, checked and loaded into
+in one turn of FL's main thread (edits.py).
 
 What FL does with the file, live on FL 2026 (docs/research/load-sample-preset-live-2026-11-02.md):
 
@@ -29,10 +29,12 @@ after it, and loads that file like a stock sample.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
 import re
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
@@ -41,20 +43,19 @@ from fl_mcp import sounds as stock_sounds
 from fl_mcp.audio import decode_audio
 from fl_mcp.errors import WriteRejected
 from fl_mcp.fl.paths import app_data_root
-from fl_mcp.fl.process import fl_process_running
-from fl_mcp.schemas import ChannelSound, ChannelTarget, LoadKind, MixerEffect, PlaylistClip
+from fl_mcp.schemas import ChannelSound, ChannelTarget, LoadKind, MixerEffect, PlaylistClip, SpoolOp
 
 from .arrangement import placement_failed
 from .controls import (
-    BEATS_PER_BAR,
     FL_LOOP_MODE_SONG,
     GENERATOR_SLOT,
     _live_int,
     _live_read,
     _live_write,
+    bar_start,
     channel_index,
 )
-from .notes import select_only
+from .edits import run_edit
 from .routing import MIXER_SLOTS
 
 if TYPE_CHECKING:
@@ -65,12 +66,13 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 NOTHING_LOADED = "Nothing was loaded."
+CHECK_BEFORE_LOADING = "Check fl.channels, fl.mixer and fl.playlist before loading or adding anything again."
 # channels.getChannelType's answer for a sampler (FL's CT_Sampler).
 CT_SAMPLER = 0
 # FL's stock sampler channel preset, under Data/Patches: loading it makes a channel a sampler.
 SAMPLER_PRESET = "Channel presets/Sampler/Default.fst"
 # FL acknowledges after it loaded the file; a plugin took up to 3.2 s live.
-LOAD_RESPONSE_TIMEOUT_SECONDS = 30.0
+LOAD_TIMEOUT_SECONDS = 30.0
 
 # A file name FL can name a channel after, on any OS: no folders, drive or stream
 # separators, wildcards or control characters, and not a Windows device name.
@@ -100,9 +102,10 @@ def _library_file(sound: str, kind: LoadKind, call: str = "Channel.load") -> tup
 
 def _require_bridge(session: FLSession) -> None:
     """Only the Bridge can load a file into a channel; refuse before selecting anything."""
-    caps = session.caps
-    if caps.bridge_live and session.breaker.admit(caps.bridge_heartbeat_at):
+    problem = session.bridge_problem()
+    if problem is None:
         return
+    log.warning("sound load refused: %s", problem)
     raise errors.ToolError(
         "note_plane_unavailable",
         f"FL Studio cannot load a sound right now. {NOTHING_LOADED}",
@@ -131,34 +134,28 @@ def _effects(session: FLSession, track: int) -> list[str | None]:
     ]
 
 
-def _send_load(session: FLSession, path: Path, op: str, where: str) -> None:
-    """One load_in_channel or load_audio_clip command; a refusal or a timeout raises, and the breaker learns either way."""
-    with session._transport_use():
-        command = session.transport.send(op, path=str(path))
-        try:
-            response = session.transport.await_response(command, timeout=LOAD_RESPONSE_TIMEOUT_SECONDS)
-        except errors.ToolError:
-            if fl_process_running():
-                session.breaker.record_soft_failure()
-            else:
-                session.breaker.record_hard_failure(f"{op} command {command.id} unacked; FL not running")
-            raise
-    if not response.ok:
-        session.breaker.record_soft_failure()
-        # The Bridge's own words stay in the log: they name internals the model cannot act on.
-        log.warning("the Bridge refused %s %d: %s", op, command.id, response.err)
-        if f"unknown op: {op}" in (response.err or ""):
-            raise WriteRejected(
-                f"FL Studio could not load {path.name}: the FL plugin this tool installs is older than this "
-                f"tool, so it cannot load sounds. {NOTHING_LOADED}",
-                fix="Ask the user to update the tool's FL plugin and restart FL Studio.",
-                retryable=False,
-            )
-        raise WriteRejected(
-            f"FL Studio refused to load {path.name} {where}. {NOTHING_LOADED}",
-            fix="Retry; if it refuses again, pick another sound from fl.sounds().",
-        )
-    session.breaker.record_success()
+def _send_load(
+    session: FLSession, path: Path, op: SpoolOp, where: str, *, channel: ChannelTarget | None = None, start: int | None = None
+) -> None:
+    """One load_in_channel into ``channel``, or load_audio_clip where the playlist is selected from ``start``."""
+    edit = run_edit(session, op, {"path": str(path)}, channel=channel, start=start, timeout=LOAD_TIMEOUT_SECONDS)
+    if edit.outcome == "none":
+        raise WriteRejected(f"FL Studio did not load {path.name} {where}. {edit.why} {NOTHING_LOADED}", fix=edit.fix)
+    if edit.outcome == "unknown":
+        raise _unconfirmed(f"FL Studio may have loaded {path.name} {where}. {edit.why}")
+
+
+@contextlib.contextmanager
+def _may_have_loaded(path: Path, where: str) -> Iterator[None]:
+    """The load is done: whatever fails in here only leaves unseen what it did, so none of it is safe to repeat."""
+    try:
+        yield
+    except errors.ToolError as exc:
+        raise _unconfirmed(f"FL Studio may have loaded {path.name} {where}. {exc.message}") from exc
+
+
+def _unconfirmed(message: str) -> WriteRejected:
+    return WriteRejected(message, fix=CHECK_BEFORE_LOADING, retryable=False)
 
 
 # The " #2" FL numbers a channel name with when another channel has that name.
@@ -219,28 +216,19 @@ def _confirm(
     """Raise unless FL's readback shows the load; return it with the effect FL added, if any."""
     channel = loaded.channel
     if role == "sample" and not (sampler and _named_after(loaded.name, path.stem)):
-        raise WriteRejected(
-            f"Channel {channel} shows {loaded.name!r} after loading {path.name}, so FL did not confirm the sample.",
-            fix="Load it again; if FL keeps the old sound, pick another sampler channel.",
-        )
+        raise _unconfirmed(f"Channel {channel} shows {loaded.name!r}, so FL did not confirm the sample.")
     # FL names the channel after an instrument preset (live), so the name is checked too: the plugin
     # alone cannot tell a load from nothing when the channel already plays that plugin.
     if role == "instrument" and not (_same_plugin(loaded.plugin, plugin) and _named_after(loaded.name, path.stem)):
-        raise WriteRejected(
-            f"Channel {channel} plays {loaded.plugin or 'no plugin'} as {loaded.name!r} after loading "
-            f"{path.name}, so FL did not confirm the preset.",
-            fix="Load the preset again, or pick another preset from fl.sounds().",
+        raise _unconfirmed(
+            f"Channel {channel} plays {loaded.plugin or 'no plugin'} as {loaded.name!r}, so FL did not confirm the preset."
         )
     if effect_track is None:
         return loaded
     track, before = effect_track
     added = [(slot, now) for slot, (then, now) in enumerate(zip(before, _effects(session, track))) if then != now]
     if len(added) != 1 or not _same_plugin(added[0][1], plugin):
-        raise WriteRejected(
-            f"Mixer track {track} did not gain one {plugin} after loading {path.name} (changed slots: {added}).",
-            fix="Check the mixer track's effects before loading the preset again.",
-            retryable=False,
-        )
+        raise _unconfirmed(f"Mixer track {track} did not gain one {plugin} (changed slots: {added}).")
     slot, effect = added[0]
     return loaded.model_copy(update={"effect": MixerEffect(mixer_track=track, slot=slot, plugin=str(effect))})
 
@@ -289,12 +277,12 @@ def _load(
     _require_bridge(session)
     channel = channel_index(session, target)
     effect_track = _ready(session, channel, role)
-    select_only(session, channel, unchanged=NOTHING_LOADED)
-    channel_index(session, target)
-    _send_load(session, path, "load_in_channel", f"into channel {channel}")
-    name, instrument, sampler = _instrument(session, channel)
-    loaded = ChannelSound(channel=channel, kind=kind, sound=sound, name=name, plugin=instrument)
-    loaded = _confirm(session, loaded, path, role, plugin, effect_track, sampler)
+    where = f"into channel {channel}"
+    _send_load(session, path, "load_in_channel", where, channel=target)
+    with _may_have_loaded(path, where):
+        name, instrument, sampler = _instrument(session, channel)
+        loaded = ChannelSound(channel=channel, kind=kind, sound=sound, name=name, plugin=instrument)
+        loaded = _confirm(session, loaded, path, role, plugin, effect_track, sampler)
     log.info("loaded %s into channel %d: %s", PurePosixPath(sound).name, channel, loaded)
     return loaded
 
@@ -336,11 +324,10 @@ def _place(session: FLSession, path: Path, bars: list[int]) -> list[PlaylistClip
     failed = cleanup = None
     try:
         for bar in ordered:
-            start = (bar - 1) * BEATS_PER_BAR
-            _select(session, start * ppq, (start + BEATS_PER_BAR) * ppq)
-            if _live_int(session, "arrangement.selectionStart") != start * ppq:
-                raise WriteRejected(f"FL Studio would not select the playlist from bar {bar}. {NOTHING_LOADED}", fix="Retry.")
-            channel = _add_clip_channel(session, path, f"at bar {bar}")
+            start = bar_start(session, bar)
+            tick = round(start * ppq)
+            _select(session, tick, round(bar_start(session, bar + 1) * ppq))
+            channel = _add_clip_channel(session, path, f"at bar {bar}", tick)
             clip = PlaylistClip(track=None, start=start, length=beats, channel=channel, arrangement=None)
             session.record_audio_clip(clip)
             clips.append(clip)
@@ -362,25 +349,14 @@ def _place(session: FLSession, path: Path, bars: list[int]) -> list[PlaylistClip
     return clips
 
 
-def _add_clip_channel(session: FLSession, path: Path, where: str) -> int:
+def _add_clip_channel(session: FLSession, path: Path, where: str, start: int | None = None) -> int:
     """FL adds an audio clip, and a channel of its own named after the file: the new channel is the readback."""
     before = {c.index for c in session.live_channels()}
-    try:
-        _send_load(session, path, "load_audio_clip", where)
+    _send_load(session, path, "load_audio_clip", where, start=start)
+    with _may_have_loaded(path, where):
         added = [c for c in session.live_channels() if c.index not in before]
-    except WriteRejected:
-        raise  # Explicit refusal from the Bridge.
-    except errors.ToolError as exc:
-        raise WriteRejected(
-            f"FL Studio may have added a channel {where}. {exc.message}",
-            fix="Check fl.channels and fl.playlist before adding anything else.", retryable=False,
-        ) from exc
-    if len(added) != 1 or not _named_after(added[0].name, path.stem):
-        raise WriteRejected(
-            f"FL Studio did not confirm an audio clip of {path.name} {where} (new channels: {[c.name for c in added]}).",
-            fix="Check fl.channels before adding it again.",
-            retryable=False,
-        )
+        if len(added) != 1 or not _named_after(added[0].name, path.stem):
+            raise _unconfirmed(f"FL Studio did not confirm an audio clip (new channels: {[c.name for c in added]}).")
     return added[0].index
 
 
@@ -413,8 +389,7 @@ def add_channel(session: FLSession, sound: str, audio: bytes | None = None) -> C
     try:
         if sampler is None:
             return _load(session, channel, path, sound, "preset", "instrument", plugin)
-        select_only(session, channel, unchanged=NOTHING_LOADED)
-        _send_load(session, sampler, "load_in_channel", f"into channel {channel}")
+        _send_load(session, sampler, "load_in_channel", f"into channel {channel}", channel=channel)
         if _instrument(session, channel)[2]:
             return _load(session, channel, path, sound, "sample", "sample", None)
     except errors.ToolError as exc:

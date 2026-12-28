@@ -24,19 +24,25 @@ import contextlib
 import itertools
 import logging
 import os
-import re
 import secrets
 import threading
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from functools import partial
+from typing import Any, Protocol
 
 from pydantic import ValidationError
 
-from fl_mcp.errors import ToolError, control_outcome_unknown, control_plane_busy, control_plane_unavailable
-from fl_mcp.fl.process import fl_pids
+from fl_mcp.errors import (
+    ToolError,
+    control_outcome_unknown,
+    control_plane_busy,
+    control_plane_unavailable,
+    several_fl_studios,
+)
+from fl_mcp.fl.process import fl_pids, pid_alive
 from fl_mcp.fl_scripts.flmcp_codec import (
     TYPE_CHUNK,
     TYPE_REQUEST,
@@ -54,10 +60,72 @@ REQ_PORT_NAME = "FLMCP Req"  # server -> FL (FL sees it as a MIDI input source)
 RES_PORT_NAME = "FLMCP Res"  # FL -> server (FL sees it as a MIDI output dest)
 
 EVENT_BUFFER_SIZE = 256
+QUEUED_FRAMES = 2 * Reassembler.MAX_CHUNKS  # room for the longest reply while Python is busy elsewhere
+READ_SECONDS = 0.001  # between looks at the queue while a reply is due
+IDLE_SECONDS = 0.1  # and while none is
 
 
 class ControlUnavailable(RuntimeError):
-    """python-rtmidi is missing, or the virtual ports could not be opened."""
+    """The MIDI ports could not be opened."""
+
+
+class PortFailed(RuntimeError):
+    """An open MIDI port refused a call."""
+
+
+class Ports(Protocol):
+    """An open pair of ports. ``read`` never waits, and ``close`` never waits for a message: see winmm.py."""
+
+    def read(self) -> bytes | None: ...
+
+    def send(self, message: bytes) -> None: ...
+
+    def close(self) -> None: ...
+
+
+class VirtualPorts:
+    """The pair this process hosts on a Mac, through python-rtmidi. Never give rtmidi a Python callback: its
+    close_port waits, holding Python's lock, for a callback that needs that lock."""
+
+    def __init__(self, request_port: str = REQ_PORT_NAME, response_port: str = RES_PORT_NAME) -> None:
+        # Imported here, not at module top, so the substitution seam tests use
+        # (a fake ``rtmidi`` in sys.modules) binds at construction time, and a
+        # missing dependency surfaces as ControlUnavailable - the contract -
+        # rather than making this module unimportable.
+        try:
+            import rtmidi
+        except ImportError as exc:
+            raise ControlUnavailable("python-rtmidi is not installed; the MIDI control plane is unavailable") from exc
+
+        self._error = rtmidi.RtMidiError
+        self._open: list[Any] = []
+        try:
+            self._out = rtmidi.MidiOut()
+            self._open.append(self._out)
+            self._out.open_virtual_port(request_port)
+            self._in = rtmidi.MidiIn(queue_size_limit=QUEUED_FRAMES)
+            self._open.append(self._in)
+            self._in.ignore_types(sysex=False)  # rtmidi drops SysEx by default
+            self._in.open_virtual_port(response_port)
+        except rtmidi.RtMidiError as exc:
+            self.close()
+            raise ControlUnavailable(f"could not open virtual MIDI ports: {exc}") from exc
+
+    def read(self) -> bytes | None:
+        message = self._in.get_message()
+        return bytes(message[0]) if message else None
+
+    def send(self, message: bytes) -> None:
+        try:
+            self._out.send_message(list(message))
+        except self._error as exc:
+            raise PortFailed(str(exc)) from exc
+
+    def close(self) -> None:
+        for port in reversed(self._open):
+            # Best-effort teardown: a port that fails to close is already gone.
+            with contextlib.suppress(self._error):
+                port.close_port()
 
 
 @dataclass(slots=True)
@@ -74,33 +142,17 @@ class MidiControl:
     halves serialized - the single-writer FL model: a response is never
     mismatched to the wrong request."""
 
-    def __init__(
-        self,
-        *,
-        use_virtual_ports: bool = True,
-        request_port: str = REQ_PORT_NAME,
-        response_port: str = RES_PORT_NAME,
-    ) -> None:
-        # Resolved here, not at module top, so the substitution seam tests use
-        # (a fake ``rtmidi`` in sys.modules) binds at construction time, and a
-        # missing dependency surfaces as ControlUnavailable - the contract -
-        # rather than making this module unimportable.
-        try:
-            import rtmidi
-        except ImportError as exc:
-            raise ControlUnavailable(
-                "python-rtmidi is not installed; the MIDI control plane is unavailable"
-            ) from exc
-
+    def __init__(self, open_ports: Callable[[], Ports] = VirtualPorts, *, announces_hello: bool = True) -> None:
         # loopMIDI can deliver replies from a previous process after reopen.
         # Independent starting points avoid reusing its first request numbers.
         self._ids = itertools.count(secrets.randbits(48) + 1)
-        self._midi_error = rtmidi.RtMidiError
         self._call_lock = threading.Lock()  # serializes send_request round trips
         self._lock = threading.Lock()  # port writes
-        self._state_lock = threading.Lock()  # pending/responses/events across C callback & worker threads
+        self._state_lock = threading.Lock()  # pending/responses/events across the reader & worker threads
         self._pending: dict[int, _Pending] = {}
         self._closed = False
+        self._due = threading.Event()  # a reply is due, or this wire closed: the reader looks at once
+        self._reader = threading.Thread(target=self._read, name="fl-mcp-midi", daemon=True)
         self.orphan_replies = 0
         self.duplicate_replies = 0
         self._events: deque[dict[str, Any]] = deque(maxlen=EVENT_BUFFER_SIZE)
@@ -111,31 +163,11 @@ class MidiControl:
         # Provisioned ports (Windows loopMIDI) exist before and after FL: the
         # controller's OnInit hello went out when FL bound them at startup,
         # usually before this process opened them, so hello must be asked for.
-        self.announces_hello = use_virtual_ports
+        self.announces_hello = announces_hello
 
-        # Assigned before the open attempt so close() (also invoked by the
-        # failure path below) always finds both attributes.
-        self._out: Any = None
-        self._in: Any = None
-        try:
-            self._out = rtmidi.MidiOut()
-            if use_virtual_ports:
-                self._out.open_virtual_port(request_port)
-            else:
-                self._out.open_port(_port_number(self._out, request_port), request_port)
-            self._in = rtmidi.MidiIn()
-            self._in.ignore_types(sysex=False)  # rtmidi drops SysEx by default
-            # rtmidi invokes the callback as fn(event, user_data); the frozen
-            # _on_message takes the event alone, so the extra arg is shed here.
-            self._in.set_callback(lambda event, _data=None: self._on_message(event))
-            if use_virtual_ports:
-                self._in.open_virtual_port(response_port)
-            else:
-                self._in.open_port(_port_number(self._in, response_port), response_port)
-        except rtmidi.RtMidiError as exc:
-            self.close()
-            kind = "virtual MIDI ports" if use_virtual_ports else "provisioned loopMIDI ports"
-            raise ControlUnavailable(f"could not open {kind}: {exc}") from exc
+        self._pid: int | None = None  # the FL this wire addresses
+        self._ports = open_ports()
+        self._reader.start()
 
     # -- the Carrier contract ---------------------------------------------------
 
@@ -144,8 +176,14 @@ class MidiControl:
         wire is plugged in but nobody is listening."""
         return self._hello is not None
 
+    def hold(self, pid: int) -> None:
+        """Address this FL and no other."""
+        self._pid = pid
+
     def target_pid(self) -> int | None:
-        """A direct wire broadcasts. Only one FL may own its initial binding."""
+        """A direct wire broadcasts, so it addresses one FL: the first it sent to, while that one runs."""
+        if self._pid is not None and pid_alive(self._pid):
+            return self._pid
         pids = fl_pids()
         return pids[0] if len(pids) == 1 else None
 
@@ -177,12 +215,13 @@ class MidiControl:
                     if cmd.wait <= 0:
                         raise control_plane_busy(cmd.op, 0)  # nothing sent
                 self._pending[cmd.id] = _Pending(cmd.op, deadline)
+            self._due.set()
             sent = False
             try:
                 for frame in encode_message(TYPE_REQUEST, cmd.model_dump(), msg_id=cmd.id):
-                    self._out.send_message(list(frame))
+                    self._ports.send(frame)
                 sent = True
-            except self._midi_error as exc:
+            except PortFailed as exc:
                 raise ToolError(
                     "control_plane_unavailable", "The MIDI port failed during transmission.",
                     "Reconnect and check the song before repeating any change.",
@@ -214,7 +253,6 @@ class MidiControl:
             "control_plane_unavailable",
             "FL Studio answered earlier but this request timed out.",
             "Close any open dialog and check the song before repeating a change.",
-            retryable=True,
         )
 
     # -- the serialized round trip ----------------------------------------------
@@ -239,6 +277,12 @@ class MidiControl:
         the wire within its own timeout fails fast and retryably instead of
         stacking into the multi-minute hang seen in the first live match."""
         deadline = time.monotonic() + timeout
+        if pid is None:
+            pid = self.target_pid()
+            if pid is None and len(fl_pids()) > 1:
+                raise several_fl_studios()
+            self._pid = pid or self._pid
+            pid = self._pid
         if not self._call_lock.acquire(timeout=timeout):
             raise control_plane_busy(op, timeout)
         try:
@@ -282,7 +326,7 @@ class MidiControl:
 
     @property
     def dropped_frames(self) -> int:
-        """Malformed frames swallowed by the C callback since open - surfaced
+        """Malformed frames dropped by the reader since open - surfaced
         in fl-mcp-doctor so 'every frame rejected' is diagnosable, not a mystery
         timeout."""
         return self._dropped_frames
@@ -296,22 +340,32 @@ class MidiControl:
             self._hello_event.set()
             for slot in self._pending.values():
                 slot.ready.set()
+        self._due.set()
+        self._reader.join()
         with self._lock:
-            for port in (self._in, self._out):
-                if port is None:
-                    continue
-                # Best-effort teardown: a port that fails to close is already gone.
-                with contextlib.suppress(Exception):
-                    port.close_port()
+            self._ports.close()
 
     # -- helpers ---------------------------------------------------------------
 
-    def _on_message(self, message: Any) -> None:
-        """UGLY(U3), quarantined: runs on rtmidi's C callback thread where an
-        escaping exception is undefined behavior. Malformed frames are dropped
-        AND counted (see ``dropped_frames``)."""
+    def _read(self) -> None:
+        while not self._closed:
+            try:
+                frame = self._ports.read()
+            except PortFailed:
+                log.warning("reading the MIDI port failed; replies will time out until it is reopened", exc_info=True)
+                return
+            if frame is not None:
+                self._on_frame(frame)
+            elif self._pending:
+                time.sleep(READ_SECONDS)
+            else:
+                self._due.wait(IDLE_SECONDS)
+                self._due.clear()
+
+    def _on_frame(self, frame: bytes) -> None:
+        """Malformed frames are dropped AND counted (see ``dropped_frames``)."""
         try:
-            decoded = decode_frame(message[0])
+            decoded = decode_frame(frame)
             if decoded is None:
                 return  # not our traffic (another device sharing the port)
             frame_type, payload = decoded
@@ -367,35 +421,16 @@ class MidiControl:
                 slot.ready.set()
 
 
-def _port_number(port: Any, name: str) -> int:
-    """The index of the one listed port that IS ``name``.
-
-    RtMidi's WinMM backend (python-rtmidi 1.5.8, RtMidi.cpp getPortName)
-    appends ``" <index>"`` to every port name unless built with
-    RTMIDI_DO_NOT_ENSURE_UNIQUE_PORTNAMES, so loopMIDI's ``FLMCP Req`` lists
-    as ``FLMCP Req 0``. Accept the exact name or that one suffix form, and
-    refuse an ambiguous match rather than guess between two ports.
-    """
-    names = list(port.get_ports())
-    suffixed = re.compile(re.escape(name) + r" \d+")
-    matches = [i for i, listed in enumerate(names) if listed == name or suffixed.fullmatch(listed)]
-    if len(matches) == 1:
-        return matches[0]
-    problem = "is missing" if not matches else "is listed more than once"
-    raise ControlUnavailable(
-        f"loopMIDI port {name!r} {problem}. Run loopMIDI in this user session with exactly one "
-        f"'FLMCP Req' and one 'FLMCP Res' port, then rerun fl-mcp-doctor. Available ports: {names or 'none'}."
-    )
-
-
 def windows_midi_control() -> MidiControl:
     """Open the loopMIDI ports that scripts/windows/session-install.ps1 provisions.
 
     loopMIDI ports exist per user session while loopMIDI runs, so this must run
     in the same session as loopMIDI and FL.
     """
-    return MidiControl(
-        use_virtual_ports=False,
-        request_port=os.environ.get("FLMCP_MIDI_REQUEST_PORT", REQ_PORT_NAME),
-        response_port=os.environ.get("FLMCP_MIDI_RESPONSE_PORT", RES_PORT_NAME),
-    )
+    from fl_mcp.core.carriers.winmm import WindowsPorts
+
+    return MidiControl(partial(
+        WindowsPorts,
+        os.environ.get("FLMCP_MIDI_REQUEST_PORT", REQ_PORT_NAME),
+        os.environ.get("FLMCP_MIDI_RESPONSE_PORT", RES_PORT_NAME),
+    ), announces_hello=False)

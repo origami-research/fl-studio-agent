@@ -95,7 +95,8 @@ def test_install_ps1_enforces_elevation_fl_closed_nondestructive_ports_and_uvx_f
     assert "-WindowStyle Minimized" in text
 
     # 5. Forwards remaining arguments to fl-mcp-install and propagates exit code.
-    assert "'--python', '3.12', '--from', 'fl-studio-agent@latest', 'fl-mcp-install'" in text
+    assert text.count("[string]$Package = 'fl-studio-agent@latest'") == 2
+    assert "'--python', '3.12', '--from', $Package, 'fl-mcp-install'" in text
     assert "ValueFromRemainingArguments = $true" in text
     assert "$LASTEXITCODE" in text
 

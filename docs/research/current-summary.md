@@ -18,17 +18,15 @@ spent 2026-09-01 synthesis notes it replaces.
   `fl_re/scrape_rtti.py`,
   `fl_re/discover.py`,
   `mcp-server/src/fl_re/passes/plugins.py`,
-  `mcp-server/tests/e2e/test_automation_create_minimal_pair.py`,
-  `mcp-server/tests/e2e/test_mixer_minimal_pair.py`,
-  `mcp-server/tests/e2e/test_plugin_state_minimal_pair.py`, and
+  and
   `mcp-server/tests/test_discovery.py`.
 
 ## Classification
 
 | File | Classification | Evidence-backed action |
 | --- | --- | --- |
-| `automation-create-flp-re-2026-08-31.md` | Active gate evidence | Keep. `docs/24` cites it for the automation new-clip/target-link `NONE` row, and the strict E2E gate requires a real FL-authored one-action pair before a creator exists. |
-| `mixer-routing-flp-re-2026-08-31.md` | Active gate evidence | Keep. `docs/24` cites it for mixer routing `NONE`; the xfailed E9 gate owns the missing baseline/changed FLP pair and rejects a public writer seam until evidence lands. |
+| `automation-create-flp-re-2026-08-31.md` | Active gate evidence | Keep. `docs/24` cites it for the automation new-clip/target-link `NONE` row, and a creator needs a real FL-authored one-action pair first. |
+| `mixer-routing-flp-re-2026-08-31.md` | Active gate evidence | Keep. `docs/24` cites it for mixer routing `NONE`; the baseline/changed FLP pair is still missing, and the provenance suite rejects a public writer seam until it lands. |
 | `plugin-channel-state-flp-re-2026-08-31.md` | Active gate evidence | Keep. `docs/24` cites it for effect chains, instruments, and presets; it is the placement proof for opaque `201/212/213` tuples, not a mutation contract. |
 | `plugin-ui-action-trace-harness.md` | Current inert discovery handoff | Keep. It documents that `fl_re.passes.action_trace(profile)` observes only and issues no dispatcher command; tests pin that the trace command list is empty and fatal ids remain forbidden. |
 | `r1-architecture.md` | Current detail plan | Keep. `docs/26` and `docs/27` refer to the R1..R4 detail set; R1 carries the session split, flag-removal, router, breaker, and probe-deletion sequencing. |

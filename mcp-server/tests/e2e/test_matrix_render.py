@@ -18,7 +18,6 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
-import subprocess
 import time
 import wave
 
@@ -26,12 +25,8 @@ import flpkit as flp
 import numpy as np
 import pytest
 
-try:
-    from harness import flctl
-except ModuleNotFoundError:
-    flctl = None
-
 from e2e.matrix import run_file_cycle, selected
+from e2e.owned_fl import OwnedFL, require_no_fl
 from fl_mcp.audio import read_wav
 from fl_mcp.fl.paths import fl_app
 from fl_mcp.schemas import Note
@@ -43,34 +38,29 @@ RENDER_TIMEOUT = 240.0
 
 
 @pytest.fixture()
-def render_gate():
-    if flctl is None:
-        pytest.skip("live-FL e2e needs the private harness")
+def render_fl():
+    """Start FL with -R on a project; every FL started here is closed afterwards."""
     if not os.environ.get("FL_E2E"):
         pytest.skip("live-FL e2e disabled; set FL_E2E=1 to run")
     if not fl_app().exists():
         pytest.skip("FL Studio not installed")
-    if flctl.is_running():
-        flctl.stop(force=True)  # -R renders only with no GUI session (E4)
-        time.sleep(1)
-    yield
-    flctl.stop(force=True)  # reap whatever -R launched (pgrep matches OsxFL)
+    require_no_fl()  # -R renders only with no GUI session (E4)
+    started: list[OwnedFL] = []
+
+    def render(project) -> OwnedFL:
+        started.append(OwnedFL("-R", str(project)))
+        return started[-1]
+
+    yield render
+    for fl in started:
+        fl.close()
 
 
 @pytest.mark.parametrize("project", selected("FL_E2E_RENDER", "chord-progression"), ids=lambda p: p.id)
-def test_headless_render_produces_wav(project, render_gate, tmp_path):
+def test_headless_render_produces_wav(project, render_fl, tmp_path):
     outcome = run_file_cycle(project, tmp_path, tempo=180.0)
 
-    binary = next(iter((fl_app() / "Contents/MacOS").glob("*")), None)
-    assert binary is not None, "FL binary not found under Contents/MacOS"
-
-    # render_gate's teardown reaps the process whatever happens below (pgrep
-    # -f "FL Studio" matches the OsxFL binary's full path).
-    subprocess.Popen(
-        [str(binary), "-R", str(outcome.path)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    render_fl(outcome.path)
     deadline = time.time() + RENDER_TIMEOUT
     produced = None
     while time.time() < deadline and produced is None:
@@ -109,7 +99,7 @@ def test_headless_render_produces_wav(project, render_gate, tmp_path):
         )
 
 
-def test_bridge_template_pattern_one_renders_audible_audio(render_gate, tmp_path):
+def test_bridge_template_pattern_one_renders_audible_audio(render_fl, tmp_path):
     """Pattern 1 is pre-placed so its normal note write reaches Song renders."""
     from fl_mcp.template import template_path
 
@@ -137,9 +127,7 @@ def test_bridge_template_pattern_one_renders_audible_audio(render_gate, tmp_path
     song = flp.read(project)
     assert any(item.pattern == 1 for item in song.playlist)
 
-    binary = next(iter((fl_app() / "Contents/MacOS").glob("*")), None)
-    assert binary is not None, "FL binary not found under Contents/MacOS"
-    subprocess.run([str(binary), "-R", str(project)], check=True)
+    assert render_fl(project).process.wait(timeout=RENDER_TIMEOUT) == 0
 
     audio, rate = read_wav(project.with_suffix(".wav"))
     beat_frames = rate * 60 / song.tempo

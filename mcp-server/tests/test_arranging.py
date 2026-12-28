@@ -1,5 +1,7 @@
 """A loop can be planned without touching FL, then appended as editable patterns."""
 
+from types import SimpleNamespace
+
 import pytest
 from sdk_fakes import StudioFake
 
@@ -476,6 +478,9 @@ def test_record_prompt_blocks_the_first_write_but_not_midi_export(fl, tmp_path, 
     monkeypatch.setattr(install.sys, "platform", "darwin")
     monkeypatch.setattr(install, "reg_xml_path", lambda: tmp_path / "reg.xml")
     monkeypatch.setattr(StudioFake, "check_placement", FLSession.check_placement)
+    running = SimpleNamespace(fl_version=(26, 1, 6, 5639))
+    monkeypatch.setattr(fl._session.link, "confirm_host", lambda: running)
+    (tmp_path / "reg.xml").write_text("<XMLReg/>")  # settings FL has not answered the question in
     plan = fl.arrange(1, [section()])
     with pytest.raises(errors.ToolError, match="asks what to record"):
         plan.place(5)

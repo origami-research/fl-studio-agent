@@ -2,7 +2,7 @@
 
 device_FLMCP.py must stay a standalone, stdlib-only script FL can load
 directly, so it can't `import flmcp_codec` - it embeds the codec's source
-verbatim instead (docs/15 fix item 6). This test is what makes drift between
+verbatim instead. This test is what makes drift between
 the two copies impossible: if someone edits one and forgets the other, it
 fails.
 """

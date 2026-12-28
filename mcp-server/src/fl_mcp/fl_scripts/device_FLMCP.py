@@ -5,7 +5,7 @@
 Thin, dumb executor: decode a SysEx frame -> call the named FL API function ->
 encode the result back out. All intelligence (which op to call, how to
 interpret the result) lives in the MCP server; see docs/05-controller-script.md
-and docs/03-protocols.md (Protocol A) for the wire spec this implements.
+for its design and flmcp_codec.py for the wire format.
 
 Every FL API call below is checked against the IL-Group FL Studio API Stubs
 (github.com/IL-Group/FL-Studio-API-Stubs, `src/midi_controller_scripting/`)
@@ -20,6 +20,8 @@ at import time.
 
 import contextlib
 import os
+import re
+import time
 import traceback
 
 try:
@@ -41,14 +43,18 @@ except ImportError:
     arrangement = channels = device = general = midi = None
     mixer = patterns = playlist = plugins = transport = ui = None
 
-SCRIPT_VER = "0.2.13"
+SCRIPT_VER = "0.2.15"
+# The sha256 of this file with these 64 characters as zeros: which script FL has in memory.
+# Regenerate with `python -m fl_mcp.controller_version`.
+SCRIPT_BUILD = "e93874e3555344eda387a0c19274b6a5890b1e10f5cb114288159a855f89a2a5"
 # Address one loaded song in one controller lifetime, even on PID reuse.
 # This is a routing label on the shared wire, never a credential.
 _INSTANCE = os.urandom(16).hex()
+_LOADED = time.monotonic()  # when FL loaded this script, which opening a song does not do again
 
 # ---------------------------------------------------------------------------
 # Wire codec (framing, chunking/reassembly) - flmcp_codec.py beside this file is the single
-# source of truth (docs/15 fix item 6); embedded verbatim below so this file
+# source of truth; embedded verbatim below so this file
 # stays a standalone, stdlib-only script FL can load with one file. Do not
 # hand-edit the block between the markers - edit flmcp_codec.py and copy its
 # contents in. tests/test_codec_sync.py fails if the two ever drift.
@@ -77,8 +83,8 @@ TYPE_RESPONSE = 0x02
 TYPE_EVENT = 0x03
 TYPE_CHUNK = 0x04
 
-# SysEx frames are capped at 512 bytes (docs/03) - driver behavior on larger
-# frames is unverified and out of scope here [ASSUMED cap holds].
+# SysEx frames are capped at 512 bytes: driver behavior on larger frames is
+# unverified [ASSUMED cap holds].
 MAX_FRAME_BYTES = 512
 # base64 chars of the real payload carried per chunk frame. Comfortably under
 # the cap after the chunk-envelope JSON scaffolding and the frame header are
@@ -215,8 +221,7 @@ class Reassembler:
 # corrupted badly enough that we can't recover the sender's id (bad version,
 # unparseable base64/JSON, or a request missing/lying about "id") still needs
 # a schema-valid id to respond with. -1 is outside the server's
-# "monotonically increasing per session" id range (docs/03), reserved here to
-# mean "framing-level error, not correlated to any request."
+# id range, reserved here to mean "framing-level error, not correlated to any request."
 UNKNOWN_ID = -1
 
 
@@ -360,29 +365,160 @@ def _patterns():
     }
 
 
+_edits = 0
+_outside = 0  # those of them made outside this script's turns: by hand, or by the Bridge
+_seen = None  # FL's undo history at the last look
+_clean = False  # whether FL said, at the last look, that a file holds everything
+_unflagged = None  # the Bridge's count of saves when this script last made a change of UNFLAGGED
+_bridge_at = (-1, -1)  # the mixer track and slot the Bridge was last found in
+
+UNFLAGGED = ("patterns.setPatternName",)  # changes that FL saves, but not one its changed flag shows (live)
+UNDO_STEPS = 100  # the steps FL's undo history keeps, in a ring
+
+
+def _history():
+    return general.getUndoHistoryPos(), general.getUndoHistoryCount(), general.getUndoHistoryLast()
+
+
+def _undo_position():
+    """The steps in FL's undo history, less those undone."""
+    return (general.getUndoHistoryPos() - general.getUndoHistoryLast()) % UNDO_STEPS
+
+
+def _ask_saves():
+    """The Bridge's own number and the saves of FL's it has seen, or None when the song has no Bridge that says."""
+    try:
+        number, saves = plugins.getName(*_find_bridge(), 0, 0).split()
+        return [int(number), int(saves)]
+    except ValueError:
+        return None
+
+
+def _look(own=False):
+    """Count a change of FL's undo history since the last look: one by hand, unless this script just made it. An undo and a new
+    edit made between two looks can leave the history as it was, so a count that did not move proves
+    nothing: no overwrite may rest on it alone."""
+    global _edits, _outside, _seen, _clean, _unflagged
+    seen, flag = _history(), general.getChangedFlag()
+    if _unflagged is not None and _ask_saves() != _unflagged:
+        _unflagged = None
+    _clean = type(flag) is int and flag == 0 and _unflagged is None  # False, 0.0 and None are not FL saying so
+    if _seen is not None and seen != _seen:
+        _edits, _outside = _edits + 1, _outside + (not own)
+    _seen = seen
+
+
+def _own(change, op=None):
+    """Make a change of this script's, and count the steps it adds as its own."""
+    global _unflagged
+    _look()
+    try:
+        return change()
+    finally:
+        if op in UNFLAGGED:
+            _unflagged = _ask_saves()
+        _look(own=True)
+
+
 def _undo_probe():
-    """`state.undo_probe` - every undo-history *getter* FL exposes, in one
-    round trip. Roadmap open question 17 (docs/08): can this attribute whose
-    step is on top? Short answer: no, not by content. FL gives
-    position/count, never the name string passed to saveUndo() back out.
-    """
+    """`state.undo_probe` - every undo-history *getter* FL exposes, the count of their changes and of those
+    made outside this script's turns, whether the song has no unsaved change, and what its Bridge says of FL's
+    saves, in one round trip."""
+    _look()
+    pos, count, last = _history()
     return {
-        "history_pos": general.getUndoHistoryPos(),
-        "history_count": general.getUndoHistoryCount(),
-        "history_last": general.getUndoHistoryLast(),
+        "history_pos": pos,
+        "history_count": count,
+        "history_last": last,
         "history_hint": general.getUndoLevelHint(),
+        "edits": _edits,
+        "outside": _outside,
+        "clean": _clean,
+        "saves": _ask_saves(),
     }
 
 
-def _select_channels(args, kwargs):
-    """Select exactly one channel for the Bridge's selected-channel write API."""
-    if kwargs or len(args) != 1 or not isinstance(args[0], list) or len(args[0]) != 1:
-        raise ValueError("select_channels requires exactly one channel index")
-    channel = args[0][0]
-    if not isinstance(channel, int) or isinstance(channel, bool) or channel < 0:
-        raise ValueError("select_channels requires one non-negative integer channel index")
-    channels.selectOneChannel(channel, GLOBAL)
-    return channel
+def _saved(outside, saves, path, size, modified):
+    """`state.saved` - whether the open song is the file at ``path`` as the engine read it: nothing was edited or
+    saved since the engine looked, FL has no unsaved change, and the file is that size and time still. This
+    shares the turn with the edit that relies on it. FL names no folder, so that ``path`` is the file FL has
+    open is for the engine to know (session/live.py OpenFile).
+    -> {"saved": True, "path", "size", "modified_ns"}, or {"saved": False, "why": what stands against it}."""
+    _look()
+    if _outside != outside or not _clean:
+        return {"saved": False, "why": "the song may have changes that its file does not"}
+    if saves is None or _ask_saves() != saves:
+        return {"saved": False, "why": "the song may have been saved into another folder"}
+    try:
+        found = os.stat(path)  # noqa: PTH116 - FL's Python; no other use of pathlib here
+    except OSError:  # moved, deleted or locked: nothing says the song is that file
+        return {"saved": False, "why": "the song's file could not be found"}
+    if (found.st_size, found.st_mtime_ns) != (size, modified):
+        return {"saved": False, "why": "the song's file was just saved or replaced"}
+    return {"saved": True, "path": path, "size": size, "modified_ns": modified}
+
+
+def _save(saves):
+    """`ctl.save` - have FL save the open song, unless it saved since the engine looked: a Save As would make
+    this one write another file. -> whether FL was asked."""
+    if _ask_saves() != saves:
+        return False
+    # 1 is the pressed value [ASSUMED - live-verify]
+    transport.globalTransport(midi.FPT_Save, 1, midi.PME_System, midi.GT_All)
+    return True
+
+
+def _edit(args, kwargs):
+    """`ctl.edit` - [command, its text's hash, target]: put FL on the target and have the Bridge run the
+    command there, all in this turn of FL's main thread, where edits by hand are made too, so none comes
+    between the check and the edit. A target with ``saved`` is overwritten, so the song must still be the
+    file its notes were read from (_saved).
+    The Bridge answers two questions about a command, asked by its number through FL's own
+    ``plugins.getName``: first which text it holds, then, asked once more, it runs that text.
+    -> {"ran": whether the Bridge ran it, None when FL did not say, "why": what stopped it, or None}."""
+    if kwargs or len(args) != 3:
+        raise ValueError("edit requires a command, its hash and a target")
+    command, wanted, target = args
+    pattern, channel, name, start, saved = [target[k] for k in ("pattern", "channel", "name", "start", "saved")]
+    if saved is not None:
+        song = _saved(*saved)
+        if song["saved"] is not True:
+            return {"ran": False, "why": song["why"]}
+    track, slot = _find_bridge()
+    # The pattern comes first: a song can store a channel with a pattern, and FL selects it on every
+    # switch to that pattern (live, FL 2026).
+    if pattern is not None:
+        patterns.jumpToPattern(pattern)
+    if channel is not None:
+        channels.selectOneChannel(channel, GLOBAL)
+    number, _, held = plugins.getName(track, slot, 0, command).partition(" ")
+    if not number or held != wanted:
+        return {"ran": False, "why": "the FL MCP plugin did not have this edit"}
+    if pattern is not None and patterns.patternNumber() != pattern:
+        return {"ran": False, "why": "FL Studio stayed on pattern %d" % patterns.patternNumber()}
+    if channel is not None:
+        selected = _selected_channels()
+        if selected != [channel] or type(selected[0]) is not int:  # True and 1.0 are not FL naming channel 1
+            return {"ran": False, "why": "FL Studio selected channels %s" % selected}
+        if name is not None and channels.getChannelName(channel, GLOBAL) != name:
+            return {"ran": False, "why": "channel %d is now %s" % (channel, channels.getChannelName(channel, GLOBAL))}
+    if start is not None and arrangement.selectionStart() != start:
+        return {"ran": False, "why": "the playlist selection moved"}
+    try:
+        ran = plugins.getName(track, slot, 0, int(number)) == "ran"
+    except Exception as exc:  # not raised: the engine repeats a call FL refused, and this one may have run
+        return {"ran": None, "why": "FL Studio did not say whether the edit ran: %s" % exc}
+    return {"ran": ran, "why": None if ran else "the FL MCP plugin refused this edit"}
+
+
+def _selected_channels():
+    """Every channel selected in FL; [-1] when none is."""
+    found = [channels.selectedChannel(1, 0, 1)]
+    # selectedChannel(canBeNone, offset) is the selected channel after the first ``offset``, or the
+    # last one when fewer are selected (live, API 45).
+    while (channel := channels.selectedChannel(1, len(found), 1)) not in found:
+        found.append(channel)
+    return found
 
 
 def _set_mutes(args, kwargs):
@@ -396,20 +532,6 @@ def _set_mutes(args, kwargs):
     for index, value in args[0]:
         channels.muteChannel(index, value, GLOBAL)
     return [[index, bool(channels.isChannelMuted(index, GLOBAL))] for index, _ in args[0]]
-
-
-# getTrackPeaks mode: the louder of left and right (IL API stubs, midi.PEAK_LR).
-PEAK_LR = 2
-
-
-def _peaks(args, kwargs):
-    """`state.peaks` - every requested mixer track's current meter peak (1.0 = 0 dBFS) in
-    one round trip: [track, ...] -> [[track, peak], ...]. fl.meters reads this once per
-    sweep while FL plays; one request per track (24 every 50 ms on the 23-channel default
-    project) left FL not answering mid-playback (issue #317)."""
-    if kwargs or len(args) != 1 or not isinstance(args[0], list):
-        raise ValueError("peaks requires one list of mixer track indices")
-    return [[track, mixer.getTrackPeaks(track, PEAK_LR)] for track in args[0]]
 
 
 def _plugin_params(args, kwargs):
@@ -439,12 +561,14 @@ def _plugin_params(args, kwargs):
 
 
 # ---------------------------------------------------------------------------
-# Recording jobs - the documented way FL writes automation and puts a pattern in the
+# Jobs. Recording is the documented way FL writes automation and puts a pattern in the
 # playlist live (docs/research/arrangement-automation-live-2026-11-09.md). FL records a
 # control's moves into the selected pattern while it records, and in song mode it adds
 # that pattern's clip where playback started (FL manual, "Recording automation" and
 # "Note / MIDI recording"). A job runs on OnIdle, one step per tick, because the record
-# question FL may ask is a modal that froze FL when raised inside OnSysEx (live).
+# question FL may ask is a modal that froze FL when raised inside OnSysEx (live). Listening
+# is a job too: read over MIDI, the meters came every 150 ms and 40 ms late, so a hit at the
+# end of a bar was missed and one after it was heard (issue #501).
 # ---------------------------------------------------------------------------
 
 # Name FL gives the Bridge effect; its slot's mix level is the inert control a placement
@@ -452,11 +576,17 @@ def _plugin_params(args, kwargs):
 BRIDGE_PLUGIN_NAME = "FL MCP Bridge"
 # FL's transport state (recording armed, playing) shows a few ticks after the call.
 JOB_STEP_SECONDS = 3.0
-# A job that records past its window by this much is stopped and reported.
-JOB_SLACK_SECONDS = 5.0
+# A playhead that gets no further through the job's window for this long ends the job.
+JOB_STALLED_SECONDS = 5.0
+# A listen fails when this much of its bars passes between two readings, because FL was too busy
+# or someone moved it: a clap's meter falls from 0.63 to 0.05 in that time (live), so a hit there
+# may have gone unheard. FL reads every 50 ms when it is well.
+UNREAD_SECONDS = 0.5
+# getTrackPeaks mode: the louder of left and right (IL API stubs, midi.PEAK_LR).
+PEAK_LR = 2
 # A failed job keeps FL stopped and not recording this long before reporting.
 JOB_CLEANUP_SECONDS = 1.0
-# A play job reads which playlist tracks are active this many ticks after the start.
+# A play job listens for active playlist tracks from this tick on: before it, FL may still show the last playback's.
 ACTIVITY_SETTLE_TICKS = 3
 # A playback keeps at most this many samples, evenly spaced, and reports them only once
 # it ends: a status carrying every tick's sample (about 400 for 16 beats), asked for
@@ -468,16 +598,22 @@ _jobs = {"current": None, "last": None, "seq": 0}
 
 
 def _now():
-    import time
-
     return time.time()
 
 
+def _is_bridge(track, slot):
+    return mixer.isTrackPluginValid(track, slot) and plugins.getPluginName(track, slot) == BRIDGE_PLUGIN_NAME
+
+
 def _find_bridge():
+    global _bridge_at
+    if _bridge_at[0] in range(mixer.trackCount()) and _is_bridge(*_bridge_at):
+        return _bridge_at
     for track in range(mixer.trackCount()):
         for slot in range(MIXER_SLOTS):
-            if mixer.isTrackPluginValid(track, slot) and plugins.getPluginName(track, slot) == BRIDGE_PLUGIN_NAME:
-                return track, slot
+            if _is_bridge(track, slot):
+                _bridge_at = track, slot
+                return _bridge_at
     raise ValueError("no mixer track holds the FL MCP plugin")
 
 
@@ -521,21 +657,23 @@ def _value_at(points, tick):
 
 
 def _start_job(args, kwargs):
-    """`ctl.record` - start one job, a recording or a playback; `ctl.job` reports it.
+    """`ctl.record` - start one job: a recording or a playback of the song, or a listen to
+    whichever of the song and the pattern FL is set to play; `ctl.job` reports it.
 
-    spec: {"mode": "record" | "play", "start": abs tick, "length": ticks, "seconds":
-    expected length, "pattern": record into (record), "target": control (record: what is
-    recorded; play: what is sampled, optional), "points": [[tick from start, 0..1], ...]
-    (record; None holds the control's current value), "tracks": play reads which playlist
-    tracks are active at the start, "marker": the name of the time marker FL needs to
-    start past the song's end}."""
+    spec: {"mode": "record" | "play" | "listen", "start": abs tick, "length": ticks,
+    "pattern": record into (record), "target": control (record: what is recorded; play:
+    what is sampled, optional), "points": [[tick from start, 0..1], ...] (record; None
+    holds the control's current value), "tracks": play reads which playlist tracks are
+    active at any tick (FL shows a clip's only while a note of it sounds), "marker": the name of the time marker FL needs to start past the
+    song's end, "meters": the mixer tracks a listen keeps the loudest peak of, "lap": the
+    looping pattern's length in ticks (listen in pattern mode)}."""
     if kwargs or len(args) != 1 or not isinstance(args[0], dict):
         raise ValueError("a job takes one spec object")
     if _jobs["current"] is not None:
-        raise RuntimeError("a recording job is already running")
+        raise RuntimeError("a job is already running")
     spec = dict(args[0])
-    if spec.get("mode") not in ("record", "play"):
-        raise ValueError("mode must be record or play")
+    if spec.get("mode") not in ("record", "play", "listen"):
+        raise ValueError("mode must be record, play or listen")
     event = _target_event(spec["target"]) if spec.get("target") else None
     if transport.isRecording():  # toggling record would end the person's own recording
         raise RuntimeError("FL is already recording")
@@ -549,7 +687,9 @@ def _start_job(args, kwargs):
     _jobs["current"] = {
         "id": _jobs["seq"], "spec": spec, "event": event, "points": points, "phase": "prepare",
         "since": _now(), "events": 0, "first": None, "last": None, "gaps": [0] * SAMPLE_ROWS_MAX, "rows": [],
-        "tracks": None, "ticks": 0,
+        "tracks": None, "ticks": 0, "laps": 0, "peaks": [[track, 0.0] for track in spec.get("meters", [])],
+        "loop": transport.getLoopMode() if spec["mode"] == "listen" else 1,
+        "owed": None,  # the undo position FL's step for this take will have, until FL makes it
     }
     return {"job": _jobs["seq"]}
 
@@ -562,6 +702,7 @@ def _job_status(args, kwargs):
     status = {key: job.get(key) for key in keys}
     if job["phase"] in ("done", "failed"):
         status["rows"] = job["rows"]
+        status["peaks"] = job["peaks"]
         status["gaps"] = job["gaps"]
     return status
 
@@ -613,17 +754,52 @@ def _cancel_job(args, kwargs):
     return job["id"]
 
 
+def _take_landed():
+    """Whether what changed since the last look is the one step FL makes when a take stops. FL 26.1.6 makes it
+    in the turn that stops the take, 26.2.3 after it (live). Any other change, or one more, is by hand."""
+    job = _jobs["current"]
+    if job is None or job["owed"] is None or _history() == _seen:
+        return False
+    owed, job["owed"] = job["owed"], None
+    return (_undo_position(), general.getUndoHistoryLast()) == (owed, 0)
+
+
 def _job_tick():
     job = _jobs["current"]
     if job is None:
         return
     if job["phase"] == "cleanup":
         _cleanup_step(job)
-        return
-    try:
-        _job_step(job)
-    except Exception as exc:
-        _fail(job, "%s: %s" % (type(exc).__name__, exc))
+    else:
+        try:
+            _job_step(job)
+        except Exception as exc:
+            _fail(job, "%s: %s" % (type(exc).__name__, exc))
+    _look(own=True)
+
+
+def _playhead(job):
+    """Where FL is playing, in ticks from the start of the song or of the pattern's first pass.
+    In song mode getSongPos stops at the song's end; in pattern mode currentTime stays 0 and
+    getSongPos starts over with each pass (live)."""
+    if job["loop"] == 1:
+        return arrangement.currentTime(0)
+    pos, lap = job["laps"] + transport.getSongPos(midi.SONGLENGTH_ABSTICKS), job["spec"]["lap"]
+    if job["last"] is not None and pos < job["last"] and _ended(job, job["laps"] + lap):
+        job["laps"] += lap
+        pos += lap
+    return pos
+
+
+def _ended(job, end):
+    """Whether FL going back is its loop at ``end``: it had played to within a tick or two of there."""
+    return end - job["last"] <= 2 * max(job["gaps"])
+
+
+def _unread(job, pos):
+    """The seconds of the bars FL played since the last reading, at its tempo now."""
+    since = job["spec"]["start"] if job["last"] is None else job["last"]
+    return (pos - since) / general.getRecPPQ() * 60000.0 / mixer.getCurrentTempo()
 
 
 def _job_step(job):
@@ -639,15 +815,15 @@ def _job_step(job):
             transport.stop()
         if spec["mode"] == "record":
             patterns.jumpToPattern(spec["pattern"])
-        if transport.getLoopMode() != 1:
+        if transport.getLoopMode() != job["loop"]:
             transport.setLoopMode()
         advance("song")
     elif phase == "song":
         # The song position means the song's only once FL is in song mode, and FL moves
         # it no further than the song's end; a time marker extends the song (live).
-        if transport.getLoopMode() == 1 and not transport.isPlaying():
-            if start > transport.getSongLength(midi.SONGLENGTH_ABSTICKS) + 1:
-                if spec["mode"] == "play":  # nothing plays past the song's end
+        if transport.getLoopMode() == job["loop"] and not transport.isPlaying():
+            if job["loop"] == 1 and start > transport.getSongLength(midi.SONGLENGTH_ABSTICKS) + 1:
+                if spec["mode"] != "record":  # nothing plays past the song's end
                     job["tracks"] = []
                     _finish(job)
                     return
@@ -666,7 +842,7 @@ def _job_step(job):
         elif waited > JOB_STEP_SECONDS:
             _fail(job, "FL did not arm recording")
     elif phase == "placed":
-        if abs(arrangement.currentTime(0) - start) <= 1:
+        if abs(_playhead(job) - start) <= 1:
             transport.start()
             advance("starting")
         elif waited > JOB_STEP_SECONDS:
@@ -679,13 +855,24 @@ def _job_step(job):
         elif waited > JOB_STEP_SECONDS:
             _fail(job, "FL did not start playing")
     elif phase == "running":
-        # getSongPos stops at the song's end; currentTime is where FL is playing.
-        pos = arrangement.currentTime(0)
+        # Only a person stops FL mid-take, and a stop rewinds, so nothing below may read it as the end.
+        if not transport.isPlaying():
+            done = max(0, (job["last"] or start) - start) / general.getRecPPQ()
+            total = spec["length"] / general.getRecPPQ()
+            _fail(job, "playback was stopped %.1f beats into the %.1f being %s" % (
+                done, total, "recorded" if spec["mode"] == "record" else "played"))
+            return
+        pos = _playhead(job)
         # FL went back to the song's start: from bar 1 that is not before the start, so
         # any step backwards counts (a take from bar 1 to the song's end played on).
         looped = job["last"] is not None and pos < job["last"]
+        if spec["mode"] == "listen" and _unread(job, min(pos, end)) > UNREAD_SECONDS:
+            _fail(job, "%.1f s of the bars passed between two readings" % _unread(job, min(pos, end)))
+            return
         if start <= pos < end and not looped:
             job["first"] = pos if job["first"] is None else job["first"]
+            if job["last"] is None or pos > job["last"]:
+                job["since"] = _now()
             # The widest step between ticks in each of SAMPLE_ROWS_MAX spans of the take: a
             # recorded value holds that long on playback, and one slow tick widens only its span.
             if job["last"] is not None:
@@ -697,21 +884,26 @@ def _job_step(job):
                 value = _value_at(job["points"], pos - start)
                 general.processRECEvent(job["event"], round(value * midi.FromMIDI_Max), midi.REC_MIDIController)
                 job["events"] += 1
+            elif spec["mode"] == "listen":
+                job["peaks"] = [[t, max(peak, mixer.getTrackPeaks(t, PEAK_LR))] for t, peak in job["peaks"]]
             else:
                 spacing = spec["length"] / SAMPLE_ROWS_MAX
                 if job["event"] is not None and (not job["rows"] or pos - job["rows"][-1][0] >= spacing):
                     job["rows"].append([pos, device.getLinkedValue(job["event"])])
-                if spec.get("tracks") and job["tracks"] is None and job["ticks"] >= ACTIVITY_SETTLE_TICKS:
-                    job["tracks"] = [
-                        t for t in range(1, playlist.trackCount() + 1) if playlist.getTrackActivityLevel(t) > 0
-                    ]
-        if spec.get("tracks") and job["tracks"] is None and pos >= end:
-            job["tracks"] = [t for t in range(1, playlist.trackCount() + 1) if playlist.getTrackActivityLevel(t) > 0]
-        if pos >= end or looped or not transport.isPlaying():
+        listening = pos < end and not looped and job["ticks"] >= ACTIVITY_SETTLE_TICKS
+        if spec.get("tracks") and (listening or (pos >= end and job["tracks"] is None)):
+            active = {t for t in range(1, playlist.trackCount() + 1) if playlist.getTrackActivityLevel(t) > 0}
+            job["tracks"] = sorted(active.union(job["tracks"] or ()))
+        if looped and not _ended(job, end):
+            _fail(job, "playback jumped back before the take ended")
+        elif pos >= end or looped:
+            before = _undo_position()
             transport.stop()
+            if spec["mode"] == "record" and _undo_position() == before:
+                job["owed"] = (before + 1) % UNDO_STEPS
             advance("stopping")
-        elif waited > spec.get("seconds", 0) + JOB_SLACK_SECONDS:
-            _fail(job, "FL played past the job's window")
+        elif _now() - job["since"] > JOB_STALLED_SECONDS:
+            _fail(job, "FL's playhead stood still or left the bars asked for")
     elif phase == "stopping":
         if not transport.isPlaying():
             if spec["mode"] == "record":
@@ -733,18 +925,13 @@ def _job_step(job):
 COMPOSITE_OPS = {
     "state.snapshot": lambda args, kwargs: _state_snapshot(),
     "state.undo_probe": lambda args, kwargs: _undo_probe(),
+    "state.saved": lambda args, kwargs: _saved(*args),
     "state.mixer": lambda args, kwargs: _mixer_tracks(),
     "state.patterns": lambda args, kwargs: _patterns(),
-    "state.peaks": _peaks,
     "state.plugin_params": _plugin_params,
-    "ctl.save": lambda args, kwargs: transport.globalTransport(
-        midi.FPT_Save,
-        1,  # [ASSUMED value - live-verify]
-        midi.PME_System,
-        midi.GT_All,
-    ),
-    "select_channels": _select_channels,
-    "ctl.set_mutes": _set_mutes,
+    "ctl.save": lambda args, kwargs: _save(*args),
+    "ctl.edit": lambda args, kwargs: _own(lambda: _edit(args, kwargs)),
+    "ctl.set_mutes": lambda args, kwargs: _own(lambda: _set_mutes(args, kwargs)),
     "ctl.record": _start_job,
     "ctl.job": _job_status,
     "ctl.cancel": _cancel_job,
@@ -754,9 +941,8 @@ COMPOSITE_NAMESPACES = ("state.", "ctl.")
 
 
 # ---------------------------------------------------------------------------
-# OnIdle deferral for FL's "unsafe at current time" guard (docs/15 fix item
-# 1). FL sometimes refused a mutating engine call (`mixer.setCurrentTempo`
-# observed, docs/14) when it was dispatched from the OnSysEx callback
+# OnIdle deferral for FL's "unsafe at current time" guard. FL sometimes refused
+# a mutating engine call (`mixer.setCurrentTempo` observed) when it was dispatched from the OnSysEx callback
 # mid-engine-cycle, and the same call succeeded moments later from OnIdle.
 # Requests now run from OnIdle (_serve_inbox); should FL still refuse one,
 # rather than fail the request, park it and retry on each OnIdle tick until
@@ -769,6 +955,10 @@ COMPOSITE_NAMESPACES = ("state.", "ctl.")
 DEFER_MAX_TICKS = 200
 _deferred_ops = []
 
+
+
+# FL's names for calls that only read. Any other may add steps to its undo history.
+READS = re.compile(r"\w+\.((get|is)[A-Z]|selectedChannel$|currentTimeHint$|liveSelection$|\w+(Count|Number|Max)$)")
 
 
 def _resolve_fn(op):
@@ -840,7 +1030,7 @@ def _dispatch(message, arrived=None, ticks=0):
         return {"id": req_id, "ok": False, "err": f"unknown op {op!r}"}
     owner = _INSTANCE
     try:
-        ret = fn(*args, **kwargs)
+        ret = fn(*args, **kwargs) if READS.match(op) else _own(lambda: fn(*args, **kwargs), op)
     except RuntimeError as exc:
         # A nested error can quote the guard after an edit already took effect.
         if owner == _INSTANCE and ticks < DEFER_MAX_TICKS and is_unsafe_guard(str(exc)):
@@ -882,6 +1072,7 @@ def _send_event(op, fields=None):
 def _hello_fields():
     return {
         "script_ver": SCRIPT_VER,
+        "script_build": SCRIPT_BUILD,
         # ui.getVersion(mode=4) is the FL Studio version string. general.getVersion()
         # returns the *API* version (an int) - docs/05's draft table conflated the
         # two; corrected here.
@@ -889,6 +1080,7 @@ def _hello_fields():
         "fl_version": [ui.getVersion(mode) for mode in range(4)],
         "fl_pid": os.getpid(),
         "controller_id": _INSTANCE,
+        "loaded_for": round(time.monotonic() - _LOADED, 3),
         "ppq": general.getRecPPQ(),
         "tempo": mixer.getCurrentTempo(),
     }
@@ -962,16 +1154,22 @@ def _serve_inbox():
 
 
 def OnIdle():
-    """Serve the queued requests, retry deferred operations, step a recording job."""
-    _serve_inbox()
-    _retry_deferred_ops()
-    _job_tick()
+    """Count what was edited since the last turn, serve the queued requests, retry deferred operations and
+    step the job."""
+    try:
+        if general is not None:
+            _look(own=_take_landed())
+    finally:
+        _serve_inbox()
+        _retry_deferred_ops()
+        _job_tick()
 
 
 def OnProjectLoad(status):
     """Retire the previous song before any queued work can reach the next."""
-    global _INSTANCE, _reassembler
+    global _INSTANCE, _reassembler, _edits, _outside, _seen
     _INSTANCE = None
+    _edits, _outside, _seen = 0, 0, None  # the counts are of one song, and each of its controller IDs begins them at 0
     _inbox.clear()
     _reassembler = Reassembler()
     # These have already passed ctl.bound. Even job cleanup can stop the
@@ -985,8 +1183,8 @@ def OnProjectLoad(status):
         _send_event("hello", _hello_fields())
 
 
-# No OnRefresh, OnDirtyChannel or OnDirtyMixerTrack: FL calls them for every change it
-# shows, which while automation plays a mixer track's volume is every few milliseconds,
-# and a SysEx event for each (which the engine never read) went out while FL played.
+# No OnDirtyChannel, OnDirtyMixerTrack or OnRefresh: FL calls them for every change it shows, which
+# while automation plays a mixer track's volume is every few milliseconds, and a SysEx event for each
+# (which the engine never read) went out while FL played.
 # After the first 16-bar take of a mixer-volume automation FL stopped answering for good
 # (fl-mcp-03, 2026-11-10; docs/research/live-pumping-2026-11-10.md).

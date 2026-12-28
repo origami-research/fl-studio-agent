@@ -5,7 +5,16 @@
 # --i-approve-publication. It never touches the private repository's refs.
 #
 # Usage:
-#   scripts/oss/publish-public-mirror.sh --repo owner/name --tag vX.Y.Z --commit SHA --wheel-sha256 DIGEST --i-approve-publication [--mirror PATH] [--resume]
+#   scripts/oss/publish-public-mirror.sh --repo owner/name --tag vX.Y.Z --commit SHA --wheel-sha256 DIGEST \
+#     --windows-bridge FILE --mac-bridge FILE --evidence FILE --i-approve-publication [--mirror PATH] [--resume]
+#
+# The evidence is the record of the live suite (harness/live): this commit's wheel and Windows Bridge, every case
+# passed in real FL Studio on every required version. Nothing is published without it.
+#
+# --mac-bridge is the Mac library already built from this mirror and tested. Those bytes are published. The library
+# this run's verification builds is only compared with them and thrown away, so both need the same build tools.
+# native/scripts/check_shipped_bridge.sh asks the packed file, on both processors, before anything is pushed. It needs
+# macOS. FL's song changes only when its controller script asks.
 #
 # Updates are fast-forward only. The mirror is rebuilt from the full private history every time;
 # filter-repo is deterministic, so with unchanged rules the rebuilt mirror reproduces every
@@ -13,18 +22,21 @@
 # changed what history looks like), the script refuses: rewriting public history would break
 # every clone and fork, and is a separate owner decision.
 #
-# The tag starts native delivery. Only upload Python after both public Bridge downloads
-# match this commit. --resume rechecks every published byte before continuing.
+# The downloads are published from here, so the Bridges users get are the files that were tested. Only
+# upload Python after they read back. --resume takes the same files and rechecks what is already published.
 set -euo pipefail
 REPO=""; TAG=""; APPROVED=0; RESUME=0; MIRROR="${HOME}/Documents/Code/fl-studio-mcp-public.git"
-DIST_NAME="fl-studio-agent"; MAIN_SHA=""; WHEEL_SHA=""
+DIST_NAME="fl-studio-agent"; MAIN_SHA=""; WHEEL_SHA=""; BRIDGE=""; MAC_BRIDGE=""; EVIDENCE=""
 while [ $# -gt 0 ]; do case "$1" in
   --repo) REPO="$2"; shift 2 ;; --tag) TAG="$2"; shift 2 ;; --mirror) MIRROR="$2"; shift 2 ;;
   --commit) MAIN_SHA="$2"; shift 2 ;; --wheel-sha256) WHEEL_SHA="$2"; shift 2 ;;
+  --windows-bridge) BRIDGE="$2"; shift 2 ;; --mac-bridge) MAC_BRIDGE="$2"; shift 2 ;;
+  --evidence) EVIDENCE="$2"; shift 2 ;;
   --resume) RESUME=1; shift ;;
   --i-approve-publication) APPROVED=1; shift ;; *) echo "unknown argument: $1"; exit 2 ;; esac; done
-[ -n "$REPO" ] && [ -n "$TAG" ] && [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ && "$WHEEL_SHA" =~ ^[0-9a-f]{64}$ ]] || {
-  echo "usage: --repo owner/name --tag vX.Y.Z --commit SHA --wheel-sha256 DIGEST --i-approve-publication [--mirror PATH] [--resume]"; exit 2; }
+[ -n "$REPO" ] && [ -n "$TAG" ] && [ -f "$BRIDGE" ] && [ -f "$EVIDENCE" ] && [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ && "$WHEEL_SHA" =~ ^[0-9a-f]{64}$ ]] || {
+  echo "usage: --repo owner/name --tag vX.Y.Z --commit SHA --wheel-sha256 DIGEST --windows-bridge FILE --mac-bridge FILE --evidence FILE --i-approve-publication [--mirror PATH] [--resume]"; exit 2; }
+[ -f "$MAC_BRIDGE" ] || { echo "refusing: no tested Mac Bridge file; pass --mac-bridge FILE (docs/oss/launch-checklist.md)"; exit 2; }
 [ "$APPROVED" = 1 ] || { echo "refusing: publication is one-way; pass --i-approve-publication after the owner's explicit go"; exit 2; }
 [ "$REPO" = origami-research/fl-studio-agent ] || { echo "refusing: this is not the installer's release repository"; exit 2; }
 [ -d "$MIRROR" ] || { echo "refusing: no mirror at $MIRROR (run scripts/oss/build-public-mirror.sh first)"; exit 2; }
@@ -62,9 +74,26 @@ for artifact in "${ARTIFACTS[@]}"; do [ -f "$artifact" ] || { echo "refusing: mi
 [ "${#ARTIFACTS[@]}" = 2 ] && [ "$(shasum -a 256 "${ARTIFACTS[0]}" | cut -d' ' -f1)" = "$WHEEL_SHA" ] || {
   echo "refusing: release differs from reviewed wheel"; exit 2; }
 echo "release artifacts: $(cd "$WORK/dist" && ls *.whl *.tar.gz | tr '\n' ' ')"
-# The release workflow builds the bundle the same way; building it here fails before any push.
-(cd "$WORK/public" && bash scripts/build-mcpb.sh "$WORK/bundle" >/dev/null) || { echo "refusing: the Claude Desktop bundle does not validate and pack"; exit 2; }
+(cd "$WORK/public" && bash scripts/build-mcpb.sh "$WORK/assets" >/dev/null) || { echo "refusing: the Claude Desktop bundle does not validate and pack"; exit 2; }
 echo "Claude Desktop bundle: validates and packs"
+# Asset names are fl/bridge.py RELEASE_ASSETS; fl-mcp-install verifies against SHA256SUMS. Each Bridge is judged as
+# packed here, and its download must have the same hash.
+MAC=fl-mcp-bridge-macos-universal.dylib; WIN=fl-mcp-bridge-windows-x64.dll
+sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+cp "$MAC_BRIDGE" "$WORK/assets/$MAC"
+cp "$BRIDGE" "$WORK/assets/$WIN"
+MAC_SHA="$(sha256 "$WORK/assets/$MAC")"; BRIDGE_SHA="$(sha256 "$WORK/assets/$WIN")"
+python3 -I "$HERE/scripts/oss/evidence.py" "$EVIDENCE" "$MAIN_SHA" "${ARTIFACTS[0]}" "$WORK/assets/$WIN" || { echo "refusing: run the live suite on this wheel and Bridge (docs/oss/launch-checklist.md)"; exit 2; }
+[ "$(sha256 "$WORK/dist/$MAC")" = "$MAC_SHA" ] || { echo "refusing: --mac-bridge is not what this source builds with these tools; publish the file built and tested from this commit, with the tools that built it"; exit 2; }
+bash "$HERE/native/scripts/check_shipped_bridge.sh" "$WORK/assets/$MAC" > "$WORK/check.txt" 2>&1 || {
+  cat "$WORK/check.txt"; echo "refusing: the Mac Bridge did not pass native/scripts/check_shipped_bridge.sh, or it could not run; fix what it printed above"; exit 2; }
+grep -qx "sha256 $MAC_SHA" "$WORK/check.txt" || { cat "$WORK/check.txt"; echo "refusing: the check did not say it tested $MAC_SHA; run it again on the file you pass"; exit 2; }
+bash "$HERE/scripts/oss/check-macos-bridge.sh" "$WORK/assets/$MAC" || {
+  echo "refusing: the Mac Bridge does not run on macOS 14, or that could not be checked; build it with the command in docs/oss/launch-checklist.md"; exit 2; }
+echo "Mac Bridge $MAC_SHA: passed its checks, both processors"
+cp "$WORK/public/native/bridge/NOTICE.txt" "$WORK/assets/BRIDGE-NOTICE.txt"
+echo "$MAIN_SHA" > "$WORK/assets/SOURCE_COMMIT"
+(cd "$WORK/assets" && shasum -a 256 *.dylib *.dll *.mcpb BRIDGE-NOTICE.txt SOURCE_COMMIT > SHA256SUMS)
 
 # PyPI can accept the first file and then disconnect. Only reuse byte-identical files.
 check_release() { python3 -I "$HERE/scripts/oss/check_release.py" "$@"; }
@@ -127,9 +156,18 @@ if [ -z "$tag_sha" ]; then
   git -C "$MIRROR" push public "$MAIN_SHA:refs/tags/$TAG" || { echo "pushing $TAG failed; $resume_hint"; exit 1; }
 fi
 
-# Waiting for the whole run here would deadlock. The downstream jobs wait for PyPI.
-# Include manual starts for missed tag events. Rerunning failed jobs can omit earlier
-# successful jobs from the current attempt, so check all attempts for native success.
+if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+  gh release create "$TAG" -R "$REPO" --verify-tag --title "$TAG" --notes-file "$WORK/public/docs/releases/$TAG.md" \
+    "$WORK/assets/"* || { echo "publishing the downloads failed; $resume_hint"; exit 1; }
+fi
+check_release release "$TAG" "$MAIN_SHA" "$BRIDGE_SHA" "$MAC_SHA"
+[ "$(remote_ref heads/main)" = "$MAIN_SHA" ] && [ "$(remote_ref "tags/$TAG")" = "$MAIN_SHA" ] &&
+  [ "$(gh api "repos/$REPO" --jq .default_branch)" = main ] || {
+    echo "refusing: public main or $TAG changed during the release"; exit 1; }
+echo "Both public Bridge downloads and the bundle verified for $TAG at $MAIN_SHA"
+
+# The tag started a run that waits for PyPI, then tries the package on a fresh Mac and registers it.
+# Include manual starts for missed tag events.
 run_id=""
 for _ in $(seq 1 30); do
   run_id="$(gh run list -R "$REPO" --workflow release.yml --commit "$MAIN_SHA" --json databaseId,headBranch \
@@ -143,24 +181,10 @@ workflow_failed() {
   echo "check gh run view $run_id -R $REPO --log-failed; gh run rerun $run_id -R $REPO --failed then $resume_hint"
   exit 1
 }
-native_ready=""
-for _ in $(seq 1 180); do
-  native_ready="$(gh api "repos/$REPO/actions/runs/$run_id/jobs?filter=all&per_page=100" \
-    --jq 'any(.jobs[]; .name == "release" and .conclusion == "success")')"
-  [ "$native_ready" = true ] && break
-  [ "$(gh run view "$run_id" -R "$REPO" --json status --jq .status)" != completed ] || workflow_failed
-  sleep 10
-done
-[ "$native_ready" = true ] || { echo "native release timed out; $resume_hint"; exit 1; }
-check_release release "$TAG" "$MAIN_SHA"
-[ "$(remote_ref heads/main)" = "$MAIN_SHA" ] && [ "$(remote_ref "tags/$TAG")" = "$MAIN_SHA" ] &&
-  [ "$(gh api "repos/$REPO" --jq .default_branch)" = main ] || {
-    echo "refusing: public main or $TAG changed during native release"; exit 1; }
-echo "Both public Bridge downloads and the bundle verified for $TAG at $MAIN_SHA"
 
-# Repeat the package check after the native build. Never accept a conflicting upload.
+# Repeat the package check. Never accept a conflicting upload.
 pending="$(missing_files)"
-[ "$pending" = "$missing" ] || { echo "PyPI changed during native release; $resume_hint"; exit 1; }
+[ "$pending" = "$missing" ] || { echo "PyPI changed during the release; $resume_hint"; exit 1; }
 case "$pending" in
   "bdist_wheel sdist") upload=("${ARTIFACTS[@]}") ;;
   bdist_wheel) upload=("${ARTIFACTS[0]}") ;;

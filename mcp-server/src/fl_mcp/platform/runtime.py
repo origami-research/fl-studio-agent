@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -38,9 +39,9 @@ class BrokerEndpoint:
 class Platform(Protocol):
     """OS-owned capabilities needed by the runtime boundary."""
 
-    def control_factory(self) -> Callable[[], "ControlCarrier"]: ...
+    def control_factory(self, root: Path | None = None) -> Callable[[], "ControlCarrier"]: ...
 
-    def broker_endpoint(self) -> BrokerEndpoint: ...
+    def wire_factory(self) -> Callable[[], "ControlCarrier"]: ...
 
     def kernel_launcher(self) -> Launcher:
         """How the run kernel starts; on a production OS this is its security boundary (docs/38)."""
@@ -50,13 +51,15 @@ class Platform(Protocol):
 class MacPlatform:
     """CoreMIDI virtual ports and the Seatbelt sandbox."""
 
-    def control_factory(self) -> Callable[[], "ControlCarrier"]:
+    def control_factory(self, root: Path | None = None) -> Callable[[], "ControlCarrier"]:
+        # CoreMIDI binds the first device of each name. A private pair for a
+        # doctor, editor or SDK client can silently steal or miss FL's replies.
+        from fl_mcp.core.carriers.broker_client import BrokerControl
+
+        return partial(BrokerControl, root)
+
+    def wire_factory(self) -> Callable[[], "ControlCarrier"]:
         return MidiControl
-
-    def broker_endpoint(self) -> BrokerEndpoint:
-        from fl_mcp.core.carriers.control_broker import default_endpoint
-
-        return default_endpoint()
 
     def kernel_launcher(self) -> Launcher:
         value = os.environ.get(ENV_KERNEL_UNCONFINED, "0")
@@ -68,13 +71,15 @@ class MacPlatform:
 class WindowsPlatform:
     """Provisioned MIDI ports and the AppContainer sandbox."""
 
-    def control_factory(self) -> Callable[[], "ControlCarrier"]:
+    def control_factory(self, root: Path | None = None) -> Callable[[], "ControlCarrier"]:
+        if root is None:
+            return windows_midi_control
+        from fl_mcp.core.carriers.broker_client import BrokerControl
+
+        return partial(BrokerControl, root)
+
+    def wire_factory(self) -> Callable[[], "ControlCarrier"]:
         return windows_midi_control
-
-    def broker_endpoint(self) -> BrokerEndpoint:
-        from fl_mcp.core.carriers.control_broker import default_endpoint
-
-        return default_endpoint()
 
     def kernel_launcher(self) -> Launcher:
         # Only the host creates the AppContainer. Loading its Win32 bindings
@@ -95,10 +100,10 @@ class UnsupportedPlatform:
             f"FL MCP does not support platform {self.sys_platform!r}; use darwin or win32."
         )
 
-    def control_factory(self) -> Callable[[], "ControlCarrier"]:
+    def control_factory(self, root: Path | None = None) -> Callable[[], "ControlCarrier"]:
         self._unsupported()
 
-    def broker_endpoint(self) -> BrokerEndpoint:
+    def wire_factory(self) -> Callable[[], "ControlCarrier"]:
         self._unsupported()
 
     def kernel_launcher(self) -> Launcher:

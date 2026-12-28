@@ -1,47 +1,42 @@
-"""fl.check(): which channels actually sounded, from FL's own mixer meters.
+"""fl.meters(): which channels actually sounded, from FL's own mixer meters.
 
-The real FLSession, link and check run against a scripted FL controller whose
-meters (``state.peaks``, every track in one op) report simulated peaks while
-"playing". The rules held here: a silent channel is reported silent with the
-reason FL shows, a level is never claimed for a channel that cannot be told
-apart, a sweep is one request however many tracks there are (#317), nothing plays
-until FL answers, FL is left stopped, and no mute or solo state is touched. What the meters read on real FL
-is the live gate (tests/e2e), not this file.
+The real FLSession, link and check run against the real controller job on a fake FL
+(controller_fakes.py). The rules held here: a silent channel is reported silent with the
+reason FL shows, a level is never claimed for a channel that cannot be told apart, the
+meters never cross MIDI while FL plays (#317, #501), nothing plays until FL answers, FL is
+left stopped, and no mute or solo state is touched. What the meters read on real FL is the
+live gate (harness/live), not this file.
 """
 
 from __future__ import annotations
 
-import math
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
-from session_fakes import FIVE_CHANNEL_PROJECT, HELLO, FakeControl, make_session
+from controller_fakes import FakeFL
+from session_fakes import (
+    FIVE_CHANNEL_PROJECT,
+    HELLO,
+    FakeControl,
+    bars,
+    bridge_ticks,
+    live_untargeted_bridge,
+    make_session,
+)
 
 from fl_mcp import errors
-from fl_mcp.schemas import ControlResponse, Note, Target
-from fl_mcp.session.check import METER_DECAY_SECONDS, PEAK_POLL_SECONDS
+from fl_mcp.fl_scripts import device_FLMCP as flmcp
+from fl_mcp.schemas import Note, Target
+from fl_mcp.session.attach import POLL_SECONDS
 from fl_mcp.session.controls import overlaps_looped
+from fl_mcp.session.jobs import JOB_POLL_SECONDS
+from fl_mcp.session.playback import QUIET_SECONDS
 from fl_mcp.store import file_revision
 
 pytestmark = pytest.mark.usefixtures("known_install")
-
-
-class FakeClock:
-    """Time that moves only when the code under test sleeps."""
-
-    def __init__(self) -> None:
-        self.now = 1000.0
-        self.sleeps: list[float] = []
-
-    def __call__(self) -> float:
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        self.now += seconds
-
 
 BUSY = errors.ToolError("control_plane_unavailable", "FL Studio is busy and did not answer in time.", "Retry.")
 
@@ -56,34 +51,44 @@ CHANNELS = [
     (6, "Pad", 0, False),
 ]
 MIXER = ["Master", "Kick", "Clap", "HiHat", "Snare", "Low end"]
+STEP = 4  # ticks FL plays between two OnIdles
 
 
 class PlayingFL(FakeControl):
-    """FL's controller with transport state and meters that read only while playing."""
+    """FL and its controller script on one clock, which moves only while the engine waits.
+    ``meters``: each mixer track's peak while playing, a level or a level for each tick."""
 
-    def __init__(self, peaks: dict[int, list[float]], *, loop_mode: int = 0, playing: bool = False,
-                 song_last_tick: int = 1535, tempo_bpm: float = 120.0) -> None:
-        self.playing = playing
-        self.reads: dict[int, int] = {}
+    def __init__(self, monkeypatch, meters: dict[int, float | Callable[[int], float]], *, loop_mode: int = 0,
+                 playing: bool = False, song_last_tick: int = 1535) -> None:
+        self.fl = FakeFL(song_last_tick, loops=True, loop_mode=loop_mode, step=STEP, idle_seconds=STEP / 192)
+        self.fl.install(monkeypatch)
+        self.fl.playing = playing
+        self.fl.meters = {
+            track: level if callable(level) else lambda now, level=level: level for track, level in meters.items()
+        }
+        self.sleeps: list[float] = []
         super().__init__(
             hello=HELLO,
             handlers={
-                "state.snapshot": lambda args: self._snapshot(tempo_bpm),
-                "transport.getLoopMode": lambda args: loop_mode,
+                "state.undo_probe": lambda args: {} if self.song else {"saves": None},  # with no file, no Bridge either
+                "state.snapshot": lambda args: self._snapshot(),
+                "transport.getLoopMode": lambda args: self.fl.loop_mode,
+                "general.getRecPPQ": lambda args: 96,
+                **bars(96),
                 "patterns.getPatternLength": lambda args: 64,  # 16th steps: 4 bars
-                "transport.getSongLength": lambda args: song_last_tick,
-                "transport.setSongPos": lambda args: None,
-                "transport.start": lambda args: self._play(True),
-                "transport.stop": lambda args: self._play(False),
-                "state.peaks": lambda args: [[track, self._peak(peaks, track)] for track in args[0]],
+                "transport.getSongLength": lambda args: self.fl.song_ticks,
+                "transport.stop": lambda args: setattr(self.fl, "playing", False),
+                "ctl.record": lambda args: flmcp._start_job(args, {}),
+                "ctl.job": lambda args: flmcp._job_status(args, {}),
+                "ctl.cancel": lambda args: flmcp._cancel_job(args, {}),
             },
         )
 
-    def _snapshot(self, tempo_bpm: float) -> dict[str, Any]:
+    def _snapshot(self) -> dict[str, Any]:
         return {
-            "tempo": round(tempo_bpm * 1000),
+            "tempo": 120000,
             "ppq": 96,
-            "playing": self.playing,
+            "playing": self.fl.playing,
             "song_pos": 0.0,
             "current_pattern": 1,
             "pattern_count": 1,
@@ -97,32 +102,37 @@ class PlayingFL(FakeControl):
             ],
         }
 
-    def _play(self, playing: bool) -> None:
-        self.playing = playing
+    def now(self) -> float:
+        return self.fl.clock
 
-    def _peak(self, peaks: dict[int, list[float]], track: int) -> float:
-        if not self.playing:
-            return 0.0
-        n = self.reads.get(track, 0)
-        self.reads[track] = n + 1
-        series = peaks.get(track, [0.0])
-        return series[n % len(series)]
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        bridge_ticks()
+        end = self.fl.clock + seconds
+        while self.fl.clock < end:
+            self.fl.tick()
 
     def ops(self) -> list[str]:
         return [op for op, _ in self.calls]
 
 
 @pytest.fixture
-def song(tmp_path) -> Path:
+def playing(monkeypatch):
+    return lambda meters, **fl: PlayingFL(monkeypatch, meters, **fl)
+
+
+@pytest.fixture
+def song(monkeypatch, tmp_path) -> Path:
     """The song FL opened: the template (no notes; pattern 1 on the playlist's first four bars)."""
     project = tmp_path / "agent.flp"
     shutil.copyfile(FIVE_CHANNEL_PROJECT, project)
+    live_untargeted_bridge(monkeypatch, tmp_path)
     return project
 
 
-def seeded(control: PlayingFL, clock: FakeClock, project: Path | None):
+def seeded(control: PlayingFL, project: Path | None):
     """A session whose note record holds what each channel was written."""
-    session, store = make_session(control=control, monotonic=clock, sleep=clock.sleep, project=project)
+    session, store = make_session(control=control, monotonic=control.now, sleep=control.sleep, project=project)
     beat = lambda b: [Note(key=60, start=b, length=1)]  # noqa: E731 - one expression
     revision = file_revision(project) if project else None
     for channel in (0, 1, 3, 4, 5, 6):
@@ -135,12 +145,10 @@ def by_name(result) -> dict[str, Any]:
     return {c.name: c for c in result.channels}
 
 
-def test_check_reports_each_channel_with_the_reason_it_was_silent(song):
-    # Kick's meter peaks once at 0.5 (-6 dBFS) between quieter reads: the
-    # loudest reading is kept. Track 4 (Snare) never moves.
-    control = PlayingFL({0: [0.9], 1: [0.1, 0.5, 0.2], 5: [0.25], 2: [0.3]})
-    clock = FakeClock()
-    result = seeded(control, clock, song).check(1, 2)
+def test_check_reports_each_channel_with_the_reason_it_was_silent(song, playing):
+    # Kick's meter jumps once to 0.5 (-6 dBFS) and falls back: the loudest reading is
+    # kept. Track 4 (Snare) never moves.
+    result = seeded(playing({0: 0.9, 1: hit(400), 5: 0.25, 2: 0.3}), song).check(1, 2)
 
     assert (result.start_bar, result.bars, result.seconds) == (1, 2, 4.0)
     assert result.master_peak_dbfs == -0.9
@@ -160,167 +168,181 @@ def test_check_reports_each_channel_with_the_reason_it_was_silent(song):
     assert "Snare (it made no sound; check its instrument and levels)" in result.summary
 
 
-def test_check_plays_from_the_bar_asked_and_leaves_fl_stopped_with_mutes_untouched(song):
-    control = PlayingFL({1: [0.5]})
-    clock = FakeClock()
-    seeded(control, clock, song).check(3, 1)
+def test_check_plays_from_the_bar_asked_and_leaves_fl_stopped_with_mutes_untouched(song, playing):
+    """The engine starts one job for every track and only asks whether it is done: a request
+    for the meters every 50 ms left FL not answering (#317), and came too late (#501)."""
+    control = playing({1: 0.5})
+    seeded(control, song).check(3, 1)
 
     ops = control.ops()
-    assert ("transport.setSongPos", [2 * 4 * 96, 2]) in control.calls  # bar 3 in absolute ticks
-    assert ops.index("transport.setSongPos") < ops.index("transport.start") < ops.index("state.peaks")
-    assert ops[-1] == "transport.stop" and control.playing is False
+    spec = next(args[0] for op, args in control.calls if op == "ctl.record")
+    assert spec == {"mode": "listen", "start": 2 * 384, "length": 384, "meters": [0, 1, 2, 3, 4, 5], "lap": 1536}
+    assert control.fl.playing is False
     assert not [op for op in ops if "mute" in op.lower() or "solo" in op.lower()]
-    # Earlier meters settle first, then one bar at 120 BPM: two seconds of polling.
-    assert clock.sleeps[0] == METER_DECAY_SECONDS
-    assert 1.95 <= sum(clock.sleeps[1:]) < 2.2
+    # The Bridge ticks once, earlier meters settle, then one bar at 120 BPM: two seconds.
+    assert control.sleeps[:2] == [POLL_SECONDS, QUIET_SECONDS]
+    assert set(ops[ops.index("ctl.record") + 1:]) == {"ctl.job"}
+    assert 2.0 <= sum(control.sleeps[2:]) <= 2.0 + 2 * JOB_POLL_SECONDS
 
 
-def test_each_sweep_reads_every_track_in_one_request(song):
-    """Issue #317: on the 23-channel default project a sweep was one request per mixer
-    track, 24 every 50 ms while FL played 23 sampled instruments, and FL stopped
-    answering mid-playback. Now one op reads all of them, every PEAK_POLL_SECONDS."""
-    control = PlayingFL({1: [0.5]})
-    clock = FakeClock()
-    seeded(control, clock, song).check(1, 2)
-
-    sweeps = [args for op, args in control.calls if op == "state.peaks"]
-    assert sweeps and all(args == [[0, 1, 2, 3, 4, 5]] for args in sweeps)  # the master and every routed track
-    assert "mixer.getTrackPeaks" not in control.ops()
-    assert len(sweeps) == 1 + math.ceil(4.0 / PEAK_POLL_SECONDS - 1e-9)  # four seconds of play, one op per sweep
-    assert 0.1 <= PEAK_POLL_SECONDS <= 0.2  # FL's meters hold a hit long enough to read it
+def hit(tick: int, level: float = 0.5) -> Callable[[int], float]:
+    """A drum hit at ``tick``: its meter jumps there and falls back within a beat."""
+    return lambda now: level * max(0.0, 1 - (now - tick) / 96) if now >= tick else 0.0
 
 
-def test_nothing_plays_until_fl_answers(song):
-    control = PlayingFL({1: [0.5]})
-    control.handlers["ping"] = lambda args: (_ for _ in ()).throw(BUSY) if "transport.setSongPos" in control.ops() else "pong"
+@pytest.mark.parametrize("loop_mode", [0, 1])
+def test_only_the_bars_asked_for_are_heard(loop_mode, song, playing):
+    """Issue #501: bar 1 was heard on a timer that ran past its end, so a kick on the first
+    beat of bar 2 counted. A clap on bar 1's last sixteenth still does."""
+    peaks = {1: hit(384), 4: hit(360)}  # Kick on bar 2, Snare on the last sixteenth of bar 1
+    first = by_name(seeded(playing(peaks, loop_mode=loop_mode), song).check(1, 1))
+    assert (first["Kick"].sounded, first["Snare"].sounded) == (False, True)
+    second = by_name(seeded(playing(peaks, loop_mode=loop_mode), song).check(2, 1))
+    assert second["Kick"].sounded is True
+
+
+def test_a_song_that_ends_inside_the_bars_is_heard_to_its_end(song, playing):
+    control = playing({1: hit(1500), 4: hit(0)}, loop_mode=1)
+    ch = by_name(seeded(control, song).check(4, 2))
+    assert (ch["Kick"].sounded, ch["Snare"].sounded) == (True, False)  # not the song starting over
+
+
+@pytest.mark.parametrize("moved_to", [None, 0])
+def test_fl_stopped_or_moved_partway_leaves_the_bars_unknown(moved_to, song, playing):
+    """What nobody heard is not reported as silent (#501)."""
+    control = playing({1: 0.5}, loop_mode=1)
+    session = seeded(control, song)
+
+    def touched(args):
+        if (control.fl.pos or 0) > 600:
+            control.fl.playing, control.fl.pos = moved_to is not None, 0
+        return flmcp._job_status(args, {})
+
+    control.handlers["ctl.job"] = touched
+    with pytest.raises(errors.ToolError, match="FL stopped or moved before bars 2-3 had played") as excinfo:
+        session.check(2, 2)
+    assert "Which channels sound in bars 2-3 is unknown" in excinfo.value.message
+    assert excinfo.value.retryable is True and control.fl.playing is False
+
+
+def test_fl_that_never_plays_is_an_error_not_silence(song, playing):
+    control = playing({1: 0.5})
+    control.fl.starts = False
+    with pytest.raises(errors.ToolError, match="is unknown"):
+        seeded(control, song).check(1, 1)
+
+
+def test_a_song_that_slows_down_is_heard_to_the_end(song, playing):
+    """Tempo automation: the bars take as long as FL's playhead takes, not the tempo read first."""
+    control = playing({1: hit(1440)}, loop_mode=1)
+    session = seeded(control, song)
+    control.fl.step = 1
+    assert by_name(session.check(1, 4))["Kick"].sounded is True
+
+
+def test_fl_that_stops_answering_partway_is_told_to_stop_and_the_bars_are_unknown(song, playing):
+    control = playing({1: 0.5})
+    lost = iter([BUSY])
+
+    def job(args):
+        if control.fl.playing and (busy := next(lost, None)):
+            raise busy
+        return flmcp._job_status(args, {})
+
+    control.handlers["ctl.job"] = job
+    with pytest.raises(errors.ToolError, match="Which channels sound in bars 1-2 is unknown") as excinfo:
+        seeded(control, song).check(1, 2)
+    assert "stopped answering during the meter check of bars 1-2" in excinfo.value.message
+    assert "ctl.cancel" in control.ops() and control.fl.playing is False
+
+
+@pytest.mark.parametrize("answer", [None, [[1, 0.5]], [[0, "loud"]]])
+def test_malformed_meter_peaks_are_an_error(answer, song, playing):
+    control = playing({1: 0.5})
+    control.handlers["ctl.job"] = lambda args: flmcp._job_status(args, {}) | {"peaks": answer}
+    with pytest.raises(errors.ToolError) as excinfo:
+        seeded(control, song).check(1, 1)
+    assert excinfo.value.category == "fl_api_error"
+
+
+def test_nothing_plays_until_fl_answers(song, playing):
+    control = playing({1: 0.5})
+    control.handlers["ping"] = lambda args: (_ for _ in ()).throw(BUSY) if "state.snapshot" in control.ops() else "pong"
     with pytest.raises(errors.ToolError, match="nothing was played") as excinfo:
-        seeded(control, FakeClock(), song).check(1, 1)
+        seeded(control, song).check(1, 1)
 
     assert excinfo.value.retryable is True
-    assert "transport.start" not in control.ops()
+    assert "ctl.record" not in control.ops()
 
 
-def test_a_stop_fl_misses_is_sent_again_once_fl_answers(song):
-    control = PlayingFL({1: [0.5]})
-    stops = []
-
-    def stop(args):
-        stops.append(control.ops().count("ping"))
-        if len(stops) == 1:
-            raise BUSY
-        control.playing = False
-
-    control.handlers["transport.stop"] = stop
-    result = seeded(control, FakeClock(), song).check(1, 1)
-
-    assert by_name(result)["Kick"].sounded is True
-    assert control.playing is False and len(stops) == 2
-    assert stops[1] == stops[0] + 1  # between the two stops the session waited for FL to answer
-
-
-def test_a_stop_fl_never_confirms_is_an_error_saying_fl_may_still_be_playing(song):
-    control = PlayingFL({1: [0.5]})
-    control.handlers["transport.stop"] = lambda args: (_ for _ in ()).throw(BUSY)
-    with pytest.raises(errors.ToolError, match="may still be playing") as excinfo:
-        seeded(control, FakeClock(), song).check(1, 1)
-
-    assert excinfo.value.retryable is True
-    assert control.ops().count("transport.stop") == 2
-
-
-def test_a_sweep_fl_does_not_answer_also_says_fl_may_still_be_playing(song):
-    """The #317 freeze: a sweep timed out, then the stop did too. The error names both."""
-    control = PlayingFL({1: [0.5]})
-    control.handlers["state.peaks"] = lambda args: (_ for _ in ()).throw(BUSY)
-    control.handlers["transport.stop"] = lambda args: (_ for _ in ()).throw(BUSY)
+def test_an_older_controller_is_refused_before_fl_plays(song, playing):
+    control = playing({1: 0.5})
+    control.hello = HELLO.model_copy(update={"script_ver": "0.2.4", "script_build": None})
     with pytest.raises(errors.ToolError) as excinfo:
-        seeded(control, FakeClock(), song).check(1, 1)
+        seeded(control, song).check(1, 1)
 
-    assert excinfo.value.message.startswith("FL Studio is busy")
-    assert "may still be playing" in excinfo.value.message
-    assert control.ops().count("transport.stop") == 2
-
-
-def test_an_older_controller_is_refused_before_fl_plays(song):
-    control = PlayingFL({1: [0.5]})
-    control.hello = HELLO.model_copy(update={"script_ver": "0.2.4"})
-    with pytest.raises(errors.ToolError) as excinfo:
-        seeded(control, FakeClock(), song).check(1, 1)
-
-    assert "controller script is version 0.2.4" in excinfo.value.message
+    assert "controller script from another release" in excinfo.value.message
     assert "fl-mcp-install" in excinfo.value.fix
-    assert "transport.start" not in control.ops()
+    assert "ctl.record" not in control.ops()
 
 
-def test_check_stops_a_playing_song_first_and_lets_its_meters_fall(song):
-    control = PlayingFL({1: [0.5]}, playing=True)
-    clock = FakeClock()
-    seeded(control, clock, song).check(1, 1)
+def test_check_stops_a_playing_song_first_and_lets_its_meters_fall(song, playing):
+    control = playing({1: 0.5}, playing=True)
+    seeded(control, song).check(1, 1)
 
     ops = control.ops()
-    assert ops.index("transport.stop") < ops.index("transport.setSongPos")
-    assert control.playing is False
-
-
-def test_check_stops_fl_even_when_a_meter_read_fails(song):
-    control = PlayingFL({})
-    control.handlers["state.peaks"] = lambda args: ControlResponse(id=0, ok=False, err="TypeError: bad")
-    clock = FakeClock()
-    with pytest.raises(errors.ToolError) as excinfo:
-        seeded(control, clock, song).check(1, 2)
-
-    assert excinfo.value.category == "fl_api_error"
-    assert control.ops()[-1] == "transport.stop" and control.playing is False
+    assert ops.index("transport.stop") < ops.index("ctl.record")
+    assert control.fl.playing is False
 
 
 @pytest.mark.parametrize(("start_bar", "bars"), [(0, 2), (1, 0), (1, 9), (True, 2)])
-def test_check_refuses_bad_spans_before_playing(start_bar, bars, song):
-    control = PlayingFL({})
+def test_check_refuses_bad_spans_before_playing(start_bar, bars, song, playing):
+    control = playing({})
     with pytest.raises(errors.ToolError) as excinfo:
-        seeded(control, FakeClock(), song).check(start_bar, bars)
+        seeded(control, song).check(start_bar, bars)
     assert excinfo.value.category == "invalid_argument"
-    assert "transport.start" not in control.ops()
+    assert "ctl.record" not in control.ops()
 
 
-def test_check_past_the_end_of_the_pattern_names_its_length(song):
-    control = PlayingFL({})
+def test_check_past_the_end_of_the_pattern_names_its_length(song, playing):
+    control = playing({})
     with pytest.raises(errors.ToolError) as excinfo:
-        seeded(control, FakeClock(), song).check(5, 1)
+        seeded(control, song).check(5, 1)
     assert "pattern 1 is 4 bars long; start at bar 1 to 4" in excinfo.value.message
-    assert "transport.start" not in control.ops()
+    assert "ctl.record" not in control.ops()
 
 
-def test_check_in_song_mode_with_an_empty_playlist_says_nothing_would_play(song):
-    control = PlayingFL({}, loop_mode=1, song_last_tick=0)
+def test_check_in_song_mode_with_an_empty_playlist_says_nothing_would_play(song, playing):
+    control = playing({}, loop_mode=1, song_last_tick=0)
     with pytest.raises(errors.ToolError) as excinfo:
-        seeded(control, FakeClock(), song).check(1, 2)
+        seeded(control, song).check(1, 2)
     assert excinfo.value.message == "FL is in song mode and its playlist is empty, so nothing would play."
-    assert "transport.start" not in control.ops()
+    assert "ctl.record" not in control.ops()
 
 
-def test_check_in_song_mode_reads_which_patterns_play_from_the_playlist(song):
+def test_check_in_song_mode_reads_which_patterns_play_from_the_playlist(song, playing):
     """The template's playlist holds pattern 1 for its first four bars, so bars
     5-6 play nothing on the playlist: every silent channel says so."""
-    control = PlayingFL({}, loop_mode=1, song_last_tick=3071)
-    result = seeded(control, FakeClock(), song).check(5, 2)
+    control = playing({}, loop_mode=1, song_last_tick=3071)
+    result = seeded(control, song).check(5, 2)
 
     assert {c.reason for c in result.channels if c.name != "Clap"} == {"it has no notes in bars 5-6"}
     assert result.summary.startswith("0 of 7 channels sounded in bars 5-6; the master stayed silent.")
 
 
-def test_a_check_that_hears_tracks_but_a_silent_master_says_nothing_reaches_the_mix(song):
-    control = PlayingFL({1: [0.5]})
-    result = seeded(control, FakeClock(), song).check(1, 1)
+def test_a_check_that_hears_tracks_but_a_silent_master_says_nothing_reaches_the_mix(song, playing):
+    control = playing({1: 0.5})
+    result = seeded(control, song).check(1, 1)
     assert by_name(result)["Kick"].sounded is True
     assert result.master_peak_dbfs is None
     assert "nothing reaches the master" in result.summary
 
 
-def test_without_the_song_fl_opened_no_channel_is_called_silent_on_the_note_record():
+def test_without_the_song_fl_opened_no_channel_is_called_silent_on_the_note_record(playing):
     """The note record is only half the picture without the song FL opened, so
     the meters alone decide: a sounding shared track is not pinned on anyone."""
-    control = PlayingFL({5: [0.25]})
-    ch = by_name(seeded(control, FakeClock(), None).check(1, 2))
+    control = playing({5: 0.25})
+    ch = by_name(seeded(control, None).check(1, 2))
     assert ch["HiHat"].reason == "it made no sound; check its instrument and levels"
     assert ch["Bass"].sounded is True and ch["Sub"].sounded is True
 

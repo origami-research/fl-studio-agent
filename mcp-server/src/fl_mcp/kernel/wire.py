@@ -32,6 +32,7 @@ SessionMethod = Literal[
     "automate",
     "channel_names",
     "check",
+    "check_overwrites",
     "check_placement",
     "clear_pattern",
     "effect",
@@ -70,8 +71,6 @@ SessionMethod = Literal[
     "sound_file",
     "sounds",
     "tempo",
-    "undo",
-    "undo_mark",
     "write_notes",
 ]
 SESSION_METHODS = frozenset(get_args(SessionMethod))

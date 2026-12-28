@@ -10,17 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from fl_mcp import errors
 from fl_mcp.fl import process
-from fl_mcp.session import lifecycle
-
-
-class _Link:
-    def reconnect(self) -> None:
-        pass
-
-    def settle(self) -> None:
-        pass
 
 
 @pytest.fixture(autouse=True)
@@ -29,43 +19,34 @@ def _temporary_launch_lock_root(monkeypatch, tmp_path):
     monkeypatch.setattr(process, "app_data_root", lambda: tmp_path / "app-data")
 
 
-def test_reload_releases_launch_lock_after_a_launch_error(monkeypatch, tmp_path):
-    """A failed launcher never strands later session reloads behind its lock."""
-    monkeypatch.setattr(lifecycle, "fl_process_running", lambda: False)
-    monkeypatch.setattr(lifecycle, "FL_OPEN_ATTEMPTS", 1)
-    monkeypatch.setattr(lifecycle.time, "sleep", lambda _: None)
-    calls = 0
+def test_a_failed_launch_releases_the_lock_for_the_next_caller(monkeypatch, tmp_path):
+    monkeypatch.setattr(process.sys, "platform", "darwin")
+    executable = _fake_fl_executable(tmp_path)
+    monkeypatch.setattr(process, "fl_app", lambda: executable.parents[2])
+    monkeypatch.setattr(process, "fl_executable_name", lambda: executable.name)
 
-    def launch(project: Path) -> None:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise OSError("launcher failed")
+    def refused(*args, **kwargs):
+        raise OSError("launcher failed")
 
-    monkeypatch.setattr(lifecycle, "launch_fl", launch)
-    with pytest.raises(errors.ToolError):
-        lifecycle.reload_fl(tmp_path / "a.flp", _Link())
-    later = threading.Thread(target=lifecycle.reload_fl, args=(tmp_path / "b.flp", _Link()))
-    later.start()
-    later.join(2)
-    assert not later.is_alive(), "a launch error must release the lock for another caller"
-    assert calls == 2
+    monkeypatch.setattr(process.subprocess, "Popen", refused)
+    failures: list[Exception] = []
 
+    def launch() -> None:
+        try:
+            process.launch_fl(tmp_path / "a.flp", spool_root=tmp_path / "session")
+        except Exception as exc:
+            failures.append(exc)
 
-def test_session_reload_is_refused_before_lifecycle_touches_fl(monkeypatch, tmp_path):
-    """The lifecycle seam itself preserves the no-session-reboot invariant."""
-    launched: list[bool] = []
-    monkeypatch.setattr(lifecycle, "launch_fl", lambda *args, **kwargs: launched.append(True))
-
-    with pytest.raises(errors.ToolError) as excinfo:
-        lifecycle.reload_fl(tmp_path / "agent.flp", _Link(), spool_root=tmp_path / "session")
-
-    assert excinfo.value.category == "file_lane_requires_reload"
-    assert launched == []
+    for _ in range(2):
+        caller = threading.Thread(target=launch, daemon=True)
+        caller.start()
+        caller.join(5)
+        assert not caller.is_alive(), "a launch error must release the lock for another caller"
+    assert len(failures) == 2
 
 
 def test_launch_spawns_the_executable_and_returns_its_bridge_pid(monkeypatch, tmp_path):
-    """A launch owns a new FL process; the port file supplies its real PID."""
+    """A launch owns a new FL process; its heartbeat supplies the real PID."""
     monkeypatch.setattr(process.sys, "platform", "darwin")
     executable = _fake_fl_executable(tmp_path)
     monkeypatch.setattr(process, "fl_app", lambda: executable.parents[2])
@@ -110,13 +91,13 @@ def test_two_session_launches_spawn_two_fl_processes(monkeypatch, tmp_path):
 
 
 def _fake_fl_executable(tmp_path: Path) -> Path:
-    """A tiny stand-in that reports the child environment through the port file."""
+    """A tiny stand-in that reports the child environment through its heartbeat."""
     executable = tmp_path / "FL Studio.app" / "Contents" / "MacOS" / "OsxFL"
     executable.parent.mkdir(parents=True)
     executable.write_text(
         "#!/bin/sh\n"
-        "mkdir -p \"$FLMCP_SPOOL_ROOT\"\n"
-        "printf '{\"pid\":%s}' \"$$\" > \"$FLMCP_SPOOL_ROOT/bridge_udp.json\"\n"
+        "mkdir -p \"$FLMCP_SPOOL_ROOT/$$\"\n"
+        "printf 'pid=%s\\nunix_time=%s\\n' \"$$\" \"$(date +%s)\" > \"$FLMCP_SPOOL_ROOT/$$/bridge_heartbeat.txt\"\n"
         "printf '{\"pid\":%s,\"project\":\"%s\",\"spool_root\":\"%s\",\"agent_project\":\"%s\"}' "
         "\"$$\" \"$1\" \"$FLMCP_SPOOL_ROOT\" \"$FLMCP_AGENT_PROJECT\" > \"$FLMCP_SPOOL_ROOT/launch.json\"\n"
         "sleep 30\n"

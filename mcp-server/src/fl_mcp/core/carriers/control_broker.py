@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import contextlib
-import errno
-import hashlib
 import json
 import logging
-import os
+import re
 import secrets
 import socket
 import sys
@@ -16,11 +14,13 @@ import time
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
-from fl_mcp import errors, logs, schemas
+from fl_mcp import errors, logs
+from fl_mcp.core import shared_file
 from fl_mcp.core.carriers import wire
+from fl_mcp.core.shared_file import claim
 from fl_mcp.errors import ToolError
 from fl_mcp.fl.paths import app_data_root
-from fl_mcp.fl_scripts import flmcp_codec
+from fl_mcp.fl.process import pid_alive
 from fl_mcp.platform import platform_for
 from fl_mcp.platform.runtime import BrokerEndpoint
 
@@ -29,17 +29,15 @@ ENDPOINT_NAME = "control-broker.json"
 MAX_CLIENT_TIMEOUT_SECONDS = 60.0
 IDLE_TIMEOUT_SECONDS = 5 * 60.0
 MAX_BROKER_LINE_BYTES = 1_048_576
+# FL binds ports that appear while it runs, about 2 s after they do (docs/21), and can miss
+# ports older than itself. A silent FL gets this long on one pair before the next.
+REPLUG_SECONDS = 10.0
 
-# A running broker can outlive its install. Hash at import so a replacement
-# client still sees the identity of the code serving the wire.
-_BROKER_VERSION = hashlib.sha256(b"\0".join(
-    Path(source).read_bytes()
-    for source in (__file__, wire.__file__, schemas.__file__, errors.__file__, flmcp_codec.__file__)
-)).hexdigest()
-
-
+# Bump only when the authenticated envelope, PID addressing, response
+# framing or failure semantics change. A new engine build alone must not
+# evict a compatible owner and disconnect every other MIDI client.
 def broker_version() -> str:
-    return _BROKER_VERSION
+    return "1"
 
 
 def default_endpoint(endpoint: BrokerEndpoint | Path | None = None) -> BrokerEndpoint:
@@ -55,27 +53,18 @@ def authenticate(conn, reader, endpoint: BrokerEndpoint) -> bool:
 
 
 def _read_endpoint(path: Path) -> BrokerEndpoint | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        result = BrokerEndpoint(data["host"], data["port"], data["token"], path)
-    except (OSError, ValueError, KeyError, TypeError):
+    data = shared_file.read_object(path)
+    if data is None:
         return None
-    if result.host == "127.0.0.1" and type(result.port) is int and 0 < result.port <= 65535 and isinstance(result.token, str) and result.token:
-        return result
-    return None
+    host, port, token = data.get("host"), data.get("port"), data.get("token")
+    if host == "127.0.0.1" and type(port) is int and 0 < port <= 65535 and isinstance(token, str) and token:
+        return BrokerEndpoint(host, port, token, path)
+    raise shared_file.Unreadable(path, "it does not say where the control connection listens")
 
 
 def _write_endpoint(endpoint: BrokerEndpoint) -> None:
-    temporary = endpoint.port_file.with_suffix(".tmp")
-    payload = (json.dumps({"host": endpoint.host, "port": endpoint.port, "token": endpoint.token}) + "\n").encode(
-        "utf-8"
-    )
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, payload)
-    finally:
-        os.close(fd)
-    temporary.replace(endpoint.port_file)
+    value = {"host": endpoint.host, "port": endpoint.port, "token": endpoint.token}
+    shared_file.write_object(endpoint.port_file, value)
 
 
 def _error(exc: ToolError) -> dict[str, Any]:
@@ -88,25 +77,6 @@ def _error(exc: ToolError) -> dict[str, Any]:
     }
 
 
-def _claim(lease: BinaryIO) -> bool:
-    """Hold a stable sibling file until close. The discovery file itself is replaced."""
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            lease.seek(0)
-            msvcrt.locking(lease.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-            return False
-        raise
-    return True
-
-
 class ControlBroker:
     """Bind-wins TCP owner. Every connection must authenticate before a request."""
 
@@ -114,9 +84,13 @@ class ControlBroker:
         self, endpoint: BrokerEndpoint | Path | None = None, wire_factory: Callable[[], Any] | None = None
     ) -> None:
         self._requested_endpoint, self._endpoint = default_endpoint(endpoint), None
-        self._wire_factory = wire_factory if wire_factory is not None else platform_for(sys.platform).control_factory()
+        self._wire_factory = wire_factory if wire_factory is not None else platform_for(sys.platform).wire_factory()
         self._lease: BinaryIO | None = None
         self._wire: Any | None = None
+        self._wire_lock = threading.Lock()
+        self._opened_at = 0.0
+        # The FLs asked on the current ports, and whether each has answered on them.
+        self._hosts: dict[int, bool] = {}
         self._server: socket.socket | None = None
         self._shutdown = threading.Event()
         self._last_client_at, self._client_count, self._client_lock = 0.0, 0, threading.Lock()
@@ -130,7 +104,7 @@ class ControlBroker:
         with contextlib.ExitStack() as rollback:
             self._lease = path.with_name(path.name + ".lock").open("a+b")
             rollback.callback(self.close)
-            if not _claim(self._lease):
+            if not claim(self._lease):
                 return False
             existing = _read_endpoint(path)
             if existing and _endpoint_answers(existing):
@@ -146,7 +120,7 @@ class ControlBroker:
                 server.bind((address.host, address.port))
             except OSError:
                 return False
-            self._wire = self._wire_factory()
+            self._open_wire()
             server.listen(16)
             server.settimeout(1)
             host, port = server.getsockname()[:2]
@@ -156,6 +130,21 @@ class ControlBroker:
             self._last_client_at = time.monotonic()
             rollback.pop_all()
         return True
+
+    def _open_wire(self) -> None:
+        self._wire = self._wire_factory()
+        self._opened_at = time.monotonic()
+        self._hosts = {}
+
+    def _missed_ports(self, pid: int) -> bool:
+        """Whether ``pid`` may have launched after these ports and never bound them. A pair that a
+        running FL answers on is never replaced, so a connected FL cannot lose its ports."""
+        if not getattr(self._wire, "announces_hello", False) or self._hosts.get(pid):
+            return False
+        answered = [host for host, replied in self._hosts.items() if replied]
+        if answered:
+            return not any(pid_alive(host) for host in answered)
+        return pid in self._hosts and time.monotonic() - self._opened_at >= REPLUG_SECONDS
 
     def serve_forever(self) -> None:
         server = self._server
@@ -249,11 +238,12 @@ class ControlBroker:
     def _handle(self, req: dict[str, Any]) -> dict[str, Any]:
         try:
             if req.get("kind") == "broker_hello":
-                kind = "broker_hello" if req.get("version") == _BROKER_VERSION else "broker_version_mismatch"
-                return {"kind": kind, "version": _BROKER_VERSION}
-            active = self._wire
-            if active is None or self._shutdown.is_set():
-                return _error(errors.control_plane_unavailable(req.get("op", ""), 0))
+                offered = req.get("version")
+                # Early v1 clients added a source fingerprint and expect their
+                # exact offer back. A bare digest carries no protocol evidence.
+                if isinstance(offered, str) and re.fullmatch(broker_version() + r"(?::[0-9a-f]{16})?", offered):
+                    return {"kind": "broker_hello", "version": offered}
+                return {"kind": "broker_version_mismatch", "version": broker_version()}
             timeout = float(req.get("timeout", 2))
             if not 0 < timeout <= MAX_CLIENT_TIMEOUT_SECONDS:
                 return _error(
@@ -264,14 +254,7 @@ class ControlBroker:
                         retryable=True,
                     )
                 )
-            result = active.send_request(
-                req["op"],
-                args=req.get("args") or [],
-                kwargs=req.get("kwargs") or {},
-                timeout=timeout,
-                pid=req.get("pid"),
-            )
-            return {"kind": "response", "response": result.model_dump()}
+            return self._forward(req, timeout)
         except ToolError as exc:
             return _error(exc)
         except Exception as exc:  # malformed client input must not drop the wire
@@ -283,6 +266,36 @@ class ControlBroker:
                 "fix": "Check the song before repeating any edit.",
                 "retryable": False,
             }
+
+    def _forward(self, req: dict[str, Any], timeout: float) -> dict[str, Any]:
+        """Serialize virtual-port replacement with dispatch. Never replay a command."""
+        pid = req.get("pid")
+        if type(pid) is not int or pid <= 0:
+            raise ValueError("An FL Studio process is required.")
+        op = req["op"]
+        deadline = time.monotonic() + timeout
+        if not self._wire_lock.acquire(timeout=timeout):
+            raise errors.control_plane_busy(op, timeout)
+        try:
+            if self._shutdown.is_set():
+                raise errors.control_plane_unavailable(op, timeout)
+            if op == "ctl.hello" and self._missed_ports(pid):
+                log.info("FL Studio %d has not answered on these MIDI ports; opening a new pair", pid)
+                self._wire.close()
+                self._wire = None
+            if self._wire is None:
+                self._open_wire()
+            self._hosts.setdefault(pid, False)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise errors.control_plane_busy(op, timeout)
+            result = self._wire.send_request(
+                op, args=req.get("args") or [], kwargs=req.get("kwargs") or {}, timeout=remaining, pid=pid,
+            )
+            self._hosts[pid] = True
+            return {"kind": "response", "response": result.model_dump()}
+        finally:
+            self._wire_lock.release()
 
 
 def _endpoint_answers(endpoint: BrokerEndpoint) -> bool:

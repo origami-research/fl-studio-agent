@@ -1,38 +1,21 @@
-"""Capability detection + the bridge circuit breaker: the EVIDENCE half.
-
-This replaces the FL_MCP_BRIDGE flag (docs/27 §2, doctrine #54): the best lane
-is chosen per call from evidence, and the evidence is the probe verdict
-encoded as an eligibility predicate, not a hope. There is no env var, no
-global, nothing a human flips. The routing RULE itself is
-``fl_mcp.core.router.route`` - this module only produces what it consumes:
-``Capabilities`` (detect) and the ``BridgeBreaker``.
-"""
+"""Whether the Bridge can take a command now: its heartbeat and the circuit breaker."""
 
 from __future__ import annotations
 
-import math
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
-from fl_mcp.core.carriers.spool import spool_roots
-from fl_mcp.schemas import valid_project_epoch
+from fl_mcp.core.carriers.spool import mailbox_roots
+from fl_mcp.core.heartbeat import (
+    BRIDGE_HEARTBEAT_FILE,
+    BRIDGE_HEARTBEAT_FRESH_SECONDS,
+    NO_HEARTBEAT,
+    Heartbeat,
+    read_heartbeat,
+)
 
-if TYPE_CHECKING:
-    from .link import ControlLink
-
-BRIDGE_HEARTBEAT_FILE = "bridge_heartbeat.txt"
-# The bridge rewrites its heartbeat every throttled tick (sub-second while FL
-# is responsive). Ten seconds admits ordinary filesystem jitter while still
-# refusing a bridge whose GUI-thread tick has stopped.
-BRIDGE_HEARTBEAT_FRESH_SECONDS = 10.0
-# The heartbeat protocol this server speaks; a heartbeat without a matching
-# proto= line is refused, exactly analogous to the wire's dropped-frames
-# codec check in doctor(). "Plugin loaded AND compatible" - the heartbeat IS
-# the recurring hello.
-BRIDGE_PROTO = 2
 # The breaker's ping gate: the bridge's spool poll answers within a tick or
 # two when its pumps run; a wedged GUI thread (heartbeat alive, pumps dead)
 # fails this fast instead of burning the full command timeout per write.
@@ -43,121 +26,19 @@ BRIDGE_PING_TIMEOUT_SECONDS = 2.0
 REOPEN_PROBE_MIN_INTERVAL_SECONDS = 30.0
 
 
-@dataclass(frozen=True)
-class Heartbeat:
-    """The bridge's recurring hello: ``unix_time=`` freshness plus the
-    ``proto=``/``pat=``/``chan=`` context lines (docs/27 §6). Every field
-    fails CLOSED - missing or unreadable parses as inf/None, never open."""
-
-    age: float  # seconds since the bridge last ticked; inf when unknown
-    at: float | None  # the unix_time stamp itself (breaker recovery compares it)
-    proto: int | None
-    pattern: int | None
-    channel: int | None
-    abi: str | None
-    render_rate: int | None
-    streaming: int | None = None
-    stream_chunks_sent: int | None = None
-    stream_chunks_dropped: int | None = None
-    stream_sample_rate: int | None = None
-    pid: int | None = None
-    instances: int | None = None
-    project_epoch: str | None = None
-
-    @property
-    def handshake_ok(self) -> bool:
-        """The Bridge speaks this server's protocol and passed its check of the running FL. A
-        failed handshake writes one heartbeat and stops, so the verdict holds at any age."""
-        return self.proto == BRIDGE_PROTO and self.abi == "ok"
-
-
-_NO_HEARTBEAT = Heartbeat(age=math.inf, at=None, proto=None, pattern=None, channel=None, abi=None, render_rate=None)
-
-
-def read_heartbeat(path: Path, *, clock: Callable[[], float] = time.time) -> Heartbeat:
-    """Parse one heartbeat file, failing closed on any missing/garbled field."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return _NO_HEARTBEAT
-    fields: dict[str, int] = {}
-    abi: str | None = None
-    project_epoch = None
-    seen: set[str] = set()
-    for line in text.splitlines():
-        key, sep, value = line.partition("=")
-        if not sep:
-            continue
-        if key in seen:
-            return _NO_HEARTBEAT
-        seen.add(key)
-        if key == "project_epoch":
-            project_epoch = value if valid_project_epoch(value) else None
-            continue
-        if key == "abi":
-            abi = value if value in {"ok", "probing", "mismatch"} else None
-            continue
-        try:
-            fields[key] = int(value)
-        except ValueError:
-            if key == "unix_time":
-                return _NO_HEARTBEAT
-            continue
-    at = fields.get("unix_time")
-    if at is None:
-        try:
-            at = int(path.stat().st_mtime)
-        except OSError:
-            return _NO_HEARTBEAT
-
-    # A corrupt clock must not keep a dead Bridge fresh indefinitely. Use
-    # the same freshness window in either direction to tolerate small skew.
-    now = clock()
-    if at < 0 or at > now + BRIDGE_HEARTBEAT_FRESH_SECONDS:
-        return _NO_HEARTBEAT
-
-    def context(key: str) -> int | None:
-        # The bridge stamps -1 for "unknown": chan= ALWAYS (no FL getter for
-        # the selected channel exists - CI_ ids are mixer-track only, VERDICT
-        # Q2), pat= until its first live write observes SetCurrentPattern.
-        value = fields.get(key)
-        return value if value is not None and value >= 0 else None
-
-    return Heartbeat(
-        age=max(0.0, now - at),
-        at=float(at) if at is not None else None,
-        proto=fields.get("proto"),
-        pattern=context("pat"),
-        channel=context("chan"),
-        abi=abi,
-        render_rate=fields.get("render_rate"),
-        streaming=fields.get("streaming"),
-        stream_chunks_sent=fields.get("stream_chunks_sent"),
-        stream_chunks_dropped=fields.get("stream_chunks_dropped"),
-        stream_sample_rate=fields.get("stream_sample_rate"),
-        pid=context("pid"),
-        instances=context("instances"),
-        project_epoch=project_epoch,
-    )
-
-
-@dataclass(frozen=True)
-class Capabilities:
-    """What the evidence says right now (docs/27 §2); computed per operation."""
-
-    bridge_live: bool  # fresh heartbeat + proto match (the ping gate is the breaker's)
-    bridge_channel: int | None  # the LIVE selected channel, wire-read (R2 §3.2)
-    bridge_heartbeat_at: float | None = None  # freshest unix_time= seen; breaker recovery
-
-
-def freshest_heartbeat(*, clock: Callable[[], float] = time.time) -> Heartbeat:
-    """The newest Bridge heartbeat across the spool roots; none reads as infinitely old."""
-    best = _NO_HEARTBEAT
-    for root in spool_roots():
+def newest_report(pid: int | None, *, clock: Callable[[], float] = time.time) -> tuple[Heartbeat, Path | None]:
+    """What the Bridge in FL process ``pid`` last said and the mailbox it said it in, never
+    another FL's; no report reads as infinitely old."""
+    best, where = NO_HEARTBEAT, None
+    for root in mailbox_roots(pid):
         candidate = read_heartbeat(root / BRIDGE_HEARTBEAT_FILE, clock=clock)
-        if candidate.age < best.age:
-            best = candidate
-    return best
+        if candidate.pid == pid and candidate.age < best.age:
+            best, where = candidate, root
+    return best, where
+
+
+def bridge_report(pid: int | None, *, clock: Callable[[], float] = time.time) -> Heartbeat:
+    return newest_report(pid, clock=clock)[0]
 
 
 def heartbeat_live(heartbeat: Heartbeat) -> bool:
@@ -171,48 +52,18 @@ def heartbeat_live(heartbeat: Heartbeat) -> bool:
     )
 
 
-def detect(
-    link: ControlLink,
-    *,
-    clock: Callable[[], float] = time.time,
-) -> Capabilities:
-    """Pure, per-op capability detection: no env var, no globals, nothing a
-    human flips. The heartbeat proves the bridge is ticking; the wire proves
-    which channel is selected (the bridge cannot - see _selected_channel)."""
-    best = freshest_heartbeat(clock=clock)
-    live = heartbeat_live(best)
-    return Capabilities(
-        bridge_live=live,
-        bridge_channel=_selected_channel(link) if live else None,
-        bridge_heartbeat_at=best.at if live else None,
-    )
-
-
-def _selected_channel(link: ControlLink) -> int | None:
-    """The R2 §3.2 selected-channel guard: notes a bridge write applies land
-    in the first SELECTED channel, always (VERDICT Q2), and the bridge has no
-    getter for it (its heartbeat stamps chan=-1). The controller wire does:
-    one ``channels.selectedChannel()`` round trip is the only channel-match
-    evidence. Wire down or read refused -> None -> the file lane (correctness
-    beats liveness). A controller the link refuses (``stale_controller``) is sent nothing."""
-    reply = link.probe("channels.selectedChannel", [0, 0])
-    if reply is None or type(reply.ret) is not int or reply.ret < 0:
-        return None
-    return reply.ret
-
-
 class BridgeBreaker:
     """closed -> open -> half_open -> closed (docs/27 §3).
 
     Live writes are gated on a spool ping round-trip once per session
     (half_open is the starting state), then the heartbeat is trusted between
-    failures (R4 B2-7). A failure never falls through mid-call - the failed
-    call raises, the breaker records, and the NEXT call routes around the
-    bridge: half_open after a soft failure (re-ping before reuse), open after
-    FAILURES_TO_OPEN in a row or one hard failure (FL death near an unacked
-    command). An open breaker re-arms to half_open only when a heartbeat
-    NEWER than the failure appears, rate-limited so a wedged-but-ticking
-    bridge costs one ping wait per interval."""
+    failures (R4 B2-7). The failed call raises, the breaker records, and the
+    NEXT call is checked first or refused: half_open after a soft failure
+    (re-ping before reuse), open after FAILURES_TO_OPEN in a row or one hard
+    failure (FL death near an unacked command). An open breaker re-arms to
+    half_open only when a heartbeat NEWER than the failure appears,
+    rate-limited so a wedged-but-ticking bridge costs one ping wait per
+    interval."""
 
     FAILURES_TO_OPEN = 3
 
@@ -234,7 +85,7 @@ class BridgeBreaker:
 
     @property
     def closed(self) -> bool:
-        """False => route to the file lane."""
+        """False => the next call needs a ping, or is refused."""
         return self._state == "closed"
 
     def record_success(self) -> None:

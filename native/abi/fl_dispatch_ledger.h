@@ -4,7 +4,7 @@
 // Lineage: Spike 1.5 dispatcher probe (v1 ledger, recovered from git history)
 // -> git 2ad0d74: native/probe/src/probe_safety.h (made load-bearing for the probe's
 // sweeps) -> here, native/abi/, when the probe's passes were folded into the
-// Bridge as wp_* discovery ops and native/probe/ was deleted (docs/26 Phase
+// Bridge's lab build (FL_LAB_DISCOVERY) as wp_* discovery ops and native/probe/ was deleted (docs/26 Phase
 // B1/C3). The live-confirmed fatals 94/99 were paid for exactly once
 // (PROBE_VERDICT_2026-08-30.md); keeping them in a STATIC ledger is what makes
 // them stay paid on any machine, any spool, any operator. This file must

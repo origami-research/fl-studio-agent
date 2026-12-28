@@ -22,7 +22,7 @@ If ctest fails: stop - do not test live with a red mock-host suite.
 Shell setup used by every step below:
 
 ```bash
-D="$HOME/Documents/Image-Line/FL Studio/Settings/Piano roll scripts/FLMCP"
+D="$HOME/Documents/Image-Line/FL Studio/Settings/Piano roll scripts/FLMCP/<FL process id>"
 PY=mcp-server/.venv/bin/python
 ```
 
@@ -101,50 +101,20 @@ EOF
 
 Record both numbers in the verdict. Expected: UDP p50 <= file p50 (both are tick-bound; UDP removes the filesystem polling and write amplification, the win grows under load and on slower disks).
 
-## 4. Note write over UDP (the v2 command, end to end)
+## 4. A note write over UDP is refused
 
-Both carriers speak the same v2 protocol through one executor, so this is the plain client path:
+Only FL's controller script may ask for an edit, in its own turn (`BRIDGE_FINDINGS.md`). Send one by UDP:
 
 ```bash
-# Open a piano roll on the target channel first.
 $PY - <<'EOF'
 from fl_mcp import bridge_wire
 wire = bridge_wire.BridgeWire(bridge_wire.discover())
-cmd = wire.send(
-    "add_notes",
-    target={"pattern": 1, "channel": 0},
-    notes=[{"key": 60, "start": 0, "length": 1, "velocity": 0.8},
-           {"key": 64, "start": 1, "length": 1},
-           {"key": 67, "start": 2, "length": 1}],
-)
-print("command id:", cmd.id)
+cmd = wire.send("add_notes", notes=[{"key": 60, "start": 0, "length": 1, "velocity": 0.8}])
 print(wire.await_response(cmd, timeout=3.0))
 EOF
 ```
 
-Expected: a `SpoolResponse` with `ok=True, op='add_notes', notes_written=3`, the notes visible in the piano roll with no click or trigger, `"$D/consumed.json"` containing the printed id, and `"$D/responses/<id>.json"` holding the same payload the ack carried.
-The response summary will carry a PPQ WARNING if the command had no ppq stamp - `bridge_wire` sends whatever the caller passes, and the session stamps ppq on its own sends; a warning here is expected for this hand-built command and is not a failure.
-
-Then idempotency, live: re-send the SAME id raw (the client never reuses ids on its own):
-
-```bash
-$PY - <<'EOF'
-import json, socket
-from fl_mcp import bridge_wire
-endpoint = bridge_wire.discover()
-cid = int(input("id printed by the previous step: "))
-cmd = {"proto": 2, "id": cid, "op": "add_notes",
-       "args": {"target": {"pattern": 1, "channel": 0}, "mode": "merge",
-                 "notes": [{"key": 60, "start": 0, "length": 1}]}}
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.connect(("127.0.0.1", endpoint.port))
-sock.settimeout(3.0)
-sock.send(bridge_wire.MAGIC + endpoint.token.encode() + b" " + json.dumps(cmd).encode())
-print(sock.recv(65536).decode())
-EOF
-```
-
-Expected: an ack for the same id again (the recorded response or a `"duplicate": true` ack), and NO second chord in the piano roll.
+Expected: `ok=False`, and no note in FL.
 
 ## 5. Soak: 1000 commands
 

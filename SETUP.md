@@ -3,8 +3,8 @@
 The [README quick start](README.md#quick-start) sets up the released package in one command: `curl -fsSL https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.sh | sh` on macOS, or `irm https://raw.githubusercontent.com/origami-research/fl-studio-agent/main/install.ps1 | iex` in PowerShell on Windows (it prompts for Administrator privileges if needed, installs uv and loopMIDI if missing, adds the `FLMCP Req` and `FLMCP Res` ports, runs `fl-mcp-install`, and configures detected MCP clients: Claude Desktop, Claude Code, Codex, Antigravity, OpenCode, Cursor, VS Code, and Windsurf), then open `FLMCP Agent.flp` in FL Studio.
 This page covers what `fl-mcp-install` does on each OS, the Bridge plugin the server requires, and working from a source checkout.
 
-**Requirements:** FL Studio on macOS or Windows, and [uv](https://docs.astral.sh/uv/). Any version can be set up; FL Studio 2026 is the one we test.
-The server works on the live session, so FL must be open with the agent project.
+**Requirements:** FL Studio on macOS or Windows, and [uv](https://docs.astral.sh/uv/). Setup reads the installed build. FL Studio 2026 is the version we test.
+The server works on the live session, so FL must be open.
 
 ## What `fl-mcp-install` does
 
@@ -15,11 +15,15 @@ Use **Run as administrator** on your own account: the scripts and MIDI settings 
 uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install
 ```
 
+With several versions installed, setup puts the Bridge in each application and assigns MIDI once per major version. It ignores settings left by uninstalled versions. Run `fl-mcp-install --json --list-hosts` to inspect the detected apps without closing FL or changing files. A `ready` entry means the setup prerequisites on disk are present. Check the running song with `fl-mcp-doctor` to verify a connection.
+
+To set up only one installation or use a custom location, set `FL_APP` to the absolute path of its `.app` or `FL64.exe`. Versions sharing the same settings still share their MIDI assignment and controller script.
+
 Each step reports `OK`, `WARN` or `FAIL`. Any failure or a warning on a required step leaves setup incomplete and the command exits nonzero. Resolve the reported issue and rerun the installer. Warnings for sound packs, sound search and MCP client registration are optional and do not block controller installation.
 
 1. `agent_project`: creates `FLMCP Agent.flp` in FL's Projects folder from the packaged template, only if it is missing.
    It is the only project the agent modifies; your own work is never touched, and a backup is written before every change.
-2. `note_script` and `controller_script`: copies FL's piano-roll script and the FLMCP controller script into FL's Settings folder.
+2. `controller_script`: copies the FLMCP controller script into FL's Settings folder. `retired_script` deletes the piano-roll script older versions installed, unless you changed it.
    The server derives its expected controller version from the exact controller source this deploys, so to update, rerun `uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install` (`@latest` makes uvx fetch the newest release instead of reusing its cached one) and restart FL and your client.
    Until then the server sends a stale controller nothing: every live call says which version is installed and which it needs, and `fl-mcp-doctor` reports it.
    A controller older than 0.2.9 could freeze FL.
@@ -38,7 +42,7 @@ Each step reports `OK`, `WARN` or `FAIL`. Any failure or a warning on a required
 
 `--json` prints the same results as one JSON object.
 
-Then open `FLMCP Agent.flp` in FL Studio (File > Open, FL's Projects folder), and start or restart your MCP client, which launches the server.
+Then open FL Studio with any song, and start or restart your MCP client, which launches the server. Either can start first.
 The engine never opens a project itself, and only a project carrying the Bridge takes notes and renders: with FL's default song open, `fl-mcp-doctor` reports that no Bridge is running.
 Check everything with `fl-mcp-doctor` while FL is open: its `status` is `ok` only when every part, the Bridge included, is connected, and `not_ready` otherwise, with a `fix` for each part that is not.
 
@@ -90,14 +94,13 @@ Production boxes are provisioned unattended by `scripts/windows/provision.ps1` a
 **After updating**, restart FL Studio and reconnect your assistant so the engine, controller and Bridge all run the matching release. Keep one Bridge in the open project. Run `fl-mcp-doctor` before editing. If you switch songs, reconnect before asking for another edit. If a reply says the outcome is unknown, inspect the last change in FL first. Retrying immediately can add the same notes twice.
 
 The Bridge is a native FL effect that performs live host operations: targeted live note writes and `render` (it records the mix while FL plays).
-The server requires it: with no Bridge running in FL, note writes and `render` are refused with a fix (open the agent project), and `fl-mcp-doctor` reports `not_ready`.
+The server requires it: with no Bridge running in FL, note writes and `render` are refused with a fix, and `fl-mcp-doctor` reports `not_ready`.
 
 `fl-mcp-install` installs it for you: each release carries a universal macOS library (Apple Silicon and Intel) and a Windows x64 DLL, built by the release workflow, with `SHA256SUMS` and a `BRIDGE-NOTICE.txt`.
 The installer downloads the one for your OS from the release matching the installed package version and installs it only if its SHA-256 matches; `fl-mcp-doctor` reports what is installed (`bridge.source`, `bridge.sha256`).
 
 FL loads native plugins only from inside its own install (the app bundle on macOS, Program Files on Windows), which is where the installer puts it; `FL_APP` points it at an FL installed somewhere unusual.
-The agent project already carries the Bridge on its Master insert.
-For another project: Mixer (F9), an insert slot, add effect, **FL MCP Bridge**, then save.
+The first edit adds the Bridge to a free Master effect slot of the open song; `fl-mcp-doctor --connect` adds it at once.
 If it does not appear, use Options > Manage plugins > Find installed plugins.
 
 The libraries are not code-signed:
@@ -118,9 +121,9 @@ From a checkout of this repository, with CMake and a C++ toolchain:
 
 ```bash
 native/scripts/fetch_sdk.sh
-cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
 cmake --build native/build --target bridge
-uvx --python 3.12 --from fl-studio-agent fl-mcp-install --bridge "native/build/FL MCP Bridge_x64.dylib"
+uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install --bridge "native/build/FL MCP Bridge_x64.dylib"
 ```
 
 On Windows, build from an x64 Native Tools prompt for Visual Studio 2022 (`fetch_sdk.sh` runs in Git Bash), and install from an administrator terminal:
@@ -128,7 +131,7 @@ On Windows, build from an x64 Native Tools prompt for Visual Studio 2022 (`fetch
 ```powershell
 cmake -S native -B native\build-windows -G "Visual Studio 17 2022" -A x64
 cmake --build native\build-windows --config Release --target bridge
-uvx --python 3.12 --from fl-studio-agent fl-mcp-install --bridge "native\build-windows\Release\FL MCP Bridge_x64.dll"
+uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install --bridge "native\build-windows\Release\FL MCP Bridge_x64.dll"
 ```
 
 The Windows build details are in [native/bridge/WINDOWS.md](native/bridge/WINDOWS.md).

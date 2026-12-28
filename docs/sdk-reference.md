@@ -44,7 +44,7 @@ fl.mixer[n] is mixer track n, in use or not: its levels, effects and sends are m
 The playlist's clips, read as fl's own description says: those in the song FL
 opened, then those added this session with Pattern.place, Pattern.automate and
 fl.playlist.place: track (None when FL did not report it), start and length in beats,
-and the pattern (or audio channel) each plays. fl.playlist.place(sound, bars) adds an
+the pattern (or audio channel) each plays, and confirmed (False: it may not be there). fl.playlist.place(sound, bars) adds an
 audio file as a clip.
 
 ### `fl.playlist.window(start: float, length: float, *, arrangement: int | None = None) -> list[PlaylistClip]`
@@ -94,7 +94,9 @@ For example, to cap the velocity of every hit at MIDI 90:
 
 Change fields or use copies such as rolls[0] = theory.transpose(rolls[0], 12).
 Use Track.write() to add, remove or reorder notes. All changes are checked before
-writing. Writes are sequential. If FL refuses one, earlier writes remain in FL.
+writing. Writes are sequential. If FL refuses one, earlier writes remain in FL and the
+error names them. A trial FL can replace one roll at most, so changing more is refused first.
+Notes keep the settings Track.write's "replace" keeps.
 
 ### `pattern.midi(output: str | Path) -> Path`
 
@@ -110,15 +112,20 @@ A channel's piano roll in this pattern: the channel as for fl.channel.
 
 Write to this channel in this pattern. "merge" adds notes. "replace" replaces only this roll.
 
-When editing a saved song on disk, replacing this roll with notes read from it
-keeps their fine pitch, release and other settings. Edit the notes directly
-or use model_copy(). Live writes and fresh notes carry only Note fields.
+"replace" with notes read from this roll keeps what Note has no field for: slides,
+portamento, mute, fine pitch, release, filter and repeats. FL renumbers note groups. A
+new Note, or one copied to another roll or merged, gets FL's defaults for these.
 
-Replacing with notes from this roll checks the whole roll against the
-saved or confirmed version you read. For fresh notes or an empty list,
-read with t.notes() and replace on the same t to get that check on your
-next write. Save manual edits in FL to make them visible. After a channel
-or pattern rename, get the track again before writing.
+"replace" is refused when the roll is not as you last read or wrote it, so an edit
+the user made since is never lost: read the notes again, then replace. A trial FL
+cannot save, so there a roll with notes can be replaced or cleared only in a song that
+was saved with FL MCP in it, before its first change, yours included. In a song never
+saved it cannot be.
+Merge and new patterns still work. After a channel or pattern rename, get the track
+again before writing.
+
+A licensed FL saves the song before a replace, and after every write to check it. Each
+save holds what the user has changed by then too.
 
 Returns how many notes were written and the track's total afterwards.
 The notes are in FL when this returns: read them back with notes(),
@@ -218,6 +225,7 @@ on separate tracks in the same pattern, alongside the existing instruments.
 Hear an instrument preset before using it: load it on the Audition channel, play
 ``notes`` (default: a two-bar phrase from C3 to a C major chord) on that channel
 alone, and record it to ``output``; the Audition channel's notes are put back.
+Needs a licensed FL and a song saved before: refused, with nothing changed, without them.
 Returns the Render (read it with fl.read_wav). Takes about the phrase's length in
 real time, plus loading the plugin. A sample needs no audition: fl.read_wav(sound).
 
@@ -355,8 +363,8 @@ Use candidates[result.index] for the original sound and result.path to listen.
 
 Swap samples on existing sampler channels, keeping their notes and routing.
 Map channel names or indices to library samples or workspace files.
-All names and audio are checked before loading. A refused load triggers
-fl.draft rollback subject to FL's undo limits. Returns FL's load readbacks.
+All names and audio are checked before loading. If FL refuses one, the samples
+loaded before it stay, and the error names them. Returns FL's load readbacks.
 
 ### `fl.collect_samples(samples: dict[str, Sound | str | Path] | None = None, *, project: str | Path | None = None) -> SampleBank`
 
@@ -444,8 +452,8 @@ Rename this pattern; returns it with the name FL now shows.
 Clear the notes of every track in this pattern, as write([], mode="replace") does for one, so
 its clips play no notes. The clips and the pattern stay: fl cannot remove either.
 Automation that Pattern.automate recorded in the pattern stays too; to cancel it, automate
-the same pattern and span again with the control's original value. Returns one
-WriteResult per track cleared.
+the same pattern and span again with the control's original value. Refused where
+Track.write refuses to replace. Returns one WriteResult per track cleared.
 
 ### `pattern.place(bars: int | Sequence[int]) -> list[PlacedClip]`
 
@@ -455,9 +463,8 @@ Give every bar a pattern plays at in one call: FL adds a pattern's clip only
 before its first clip, so a later bar for a pattern already in the song is
 refused (place a copy from fl.new_pattern(name, copy_of=...) there instead).
 FL plays a moment from each bar to add it, and leaves song mode on so a render
-plays the song. fl cannot move or remove a clip. Returns each clip with the track
-FL newly reports playing at that bar; track None means FL reported none, so that
-clip is not confirmed (FL reports only some clips of notes).
+plays the song. fl cannot move or remove a clip. Returns each clip with its track.
+FL shows a clip only by playing its notes: where fl sees none, this raises.
 
 ### `fl.playlist.place(sound: Sound | str | Path, bars: int | Sequence[int]) -> list[PlaylistClip]`
 
@@ -476,7 +483,7 @@ not report an audio clip's track.
 
 Plan sections from existing piano rolls without writing to FL. Supply a
 pattern or a list as for fl.pattern. They start together and repeat at their
-own lengths in four-beat bars. This uses notes only, without playlist offsets,
+own lengths, counted in whole bars of the time signature. This uses notes only, without playlist offsets,
 audio clips or automation.
 
 Each section is a dict with name and bars. Optional keys:
@@ -505,7 +512,7 @@ per-note pan and color stay in FL.
 
 Append the plan at a bar after all known clips. Creates and places one
 editable pattern per section, using the original channels. Returns the clips
-as Pattern.place does. A track of None means FL did not confirm that clip.
+as Pattern.place does.
 
 Use a project copy. FL can save during note writes, earlier writes remain
 if a later one fails, and fl cannot undo clip placement. Save any manual
@@ -550,7 +557,7 @@ before doing arithmetic on a reading.
 Play the song and record the mix to ``output``: how to hear your edits.
 It plays in real time, so it takes about as long as what it records.
 
-``bars``/``start_bar`` record only those bars (four beats a bar; the default is
+``bars``/``start_bar`` record only those bars of the song's time signature (the default is
 the whole song). ``solo`` channels are the only ones heard; ``mute`` channels
 are silenced; channels as for fl.channel. FL's channel mutes are put back after.
 Returns a Render: the WAV's Path, so fl.read_wav(r) reads it, with r.span saying
@@ -639,33 +646,15 @@ Save the song to disk. Never needed for edits to take effect or be heard:
 they are live in FL immediately. Saving also lets fl read changes made in FL's own
 windows. A trial FL Studio cannot save.
 
-### `fl.undo() -> None`
+### `fl.undo() -> NoReturn`
 
-Take back your last change to the song: one fl call, however many steps FL made for
-it, and again for the one before. Note writes, a cleared track, a placed audio clip and a
-loaded sound go back through FL's own undo; levels, routing, sends, the tempo and plugin
-parameters are written back to the value they replaced. FL has no undo for a placed
-pattern clip, an added channel, an added effect or a new pattern: fl.undo raises and
-changes nothing when one of the first three is in the way (a new pattern leaves no step
-for fl to see, so undo leaves it), so set those back yourself. Renders and checks changed
-nothing, so undo goes past them. FL keeps 100 steps, and a solo render uses dozens. Raises
-when you have changed nothing, or when someone edited in FL's own windows since.
+Not available: always raises, and changes nothing. FL does not say whether its last change
+was yours or the user's. To take a change back, the user presses Undo in FL.
 
-### `fl.draft() -> Iterator[Draft]`
+### `fl.draft() -> NoReturn`
 
-Try changes and take them back when the block ends, unless you keep them::
-
-    with fl.draft() as d:
-        fl.channel("Lead").load(preset)
-        fl.pattern(2).track("Lead").write(notes)
-        fl.render("try.wav", bars=2)   # listen to the draft
-        if good:
-            d.keep()
-
-Every change made inside is taken back as fl.undo takes back each, also when the
-block raises; ``d.keep()`` keeps them all. Renders inside the block play the draft.
-It raises on exit, taking back nothing, when the block made a change fl.undo cannot
-revert.
+Not available: always raises, before anything in its block runs, for the reason fl.undo gives.
+Try new notes in a new pattern.
 
 ## Guides
 
@@ -716,9 +705,10 @@ One playlist clip: on ``track``, from ``start`` for ``length`` beats, playing
 ``pattern`` or, for an audio or automation clip, ``channel``, in FL's arrangement
 number ``arrangement``. A clip added this session has track None when FL did not
 report it, and arrangement None: FL adds it to the arrangement it shows and does
-not say which.
+not say which. ``confirmed`` False: fl recorded it and did not see FL play it, so
+it may not be there.
 
-Fields: track: int | None, start: float, length: float, pattern: int | None, channel: int | None, arrangement: int | None.
+Fields: track: int | None, start: float, length: float, pattern: int | None, channel: int | None, arrangement: int | None, confirmed: bool.
 
 ### `Pattern`
 
@@ -746,12 +736,11 @@ One channel's piano roll in one pattern: fl.pattern(p).track(channel).
 
 What one note write left in FL: the result of Track.write and Pattern.clear.
 
-``total`` is how many notes the track's pattern holds after the write, as
-confirmed: FL acknowledged the edit, and where FL can also save, the saved
-project was re-read to confirm it. It is None
-only for a merge onto a track whose earlier notes this session never saw
-(no copy of the song to count from). A write that FL refused or did not
-acknowledge raises instead of returning this.
+FL acknowledged the edit. A licensed FL then saved the song, and the notes were
+read back from its file, unless FL was not seen to write the file it has open.
+``total`` is how many notes the track's pattern holds after the write. It is None
+only for a merge onto a track whose earlier notes fl could not read. A write that
+FL refused or did not acknowledge raises instead of returning this.
 
 Fields: wrote: int, track: str, pattern: int, mode: Literal['merge', 'replace'], total: int | None.
 
@@ -884,10 +873,11 @@ Fields: mixer_track: int, slot: int, plugin: str.
 ### `PlacedClip`
 
 A clip placed in the playlist: ``pattern`` (and its ``name``) from ``bar``, ``beats``
-long, on the playlist ``track`` FL newly reports playing there. ``track`` None: FL
-reported none (it reports only some clips of notes), so the clip is not confirmed.
+long, on the playlist ``track`` FL newly reports playing there; None when that is more
+than one track. ``unchecked``: why the song's earlier clips of this pattern could not be
+checked.
 
-Fields: pattern: int, name: str, bar: int, beats: float, track: int | None.
+Fields: pattern: int, name: str, bar: int, beats: float, track: int | None, unchecked: str | None.
 
 ### `Arrangement`
 
@@ -897,17 +887,18 @@ A snapshot of the selected notes. Print it for the bar ranges and activity.
 
 One planned pattern. start_bar counts from 1 in the plan, source_bar from 1
 in the loop. tracks maps channel indices to notes in beats from this section's
-start. starts counts notes per bar, including each voice of a chord.
+start, beats_per_bar of them to a bar. starts counts notes per bar, including each voice of a chord.
 
-Fields: name: str, start_bar: int, bars: int, source_bar: int, tracks: dict[int, list[Note]].
+Fields: name: str, start_bar: int, bars: int, source_bar: int, beats_per_bar: float, tracks: dict[int, list[Note]].
 
 ### `AutomationTake`
 
-Automation FL recorded and played back: ``target`` moved over ``beats`` from ``bar``,
+Automation FL recorded and played back: ``target`` moved over ``beats`` (``bars`` bars) from ``bar``,
 kept in ``pattern`` (whose clip plays it there). ``points`` are FL's own playback
 (beats from ``bar``, 0..1), ``max_error`` the furthest it played from what was asked.
+``unchecked``: why the song's earlier clips of this pattern could not be checked.
 
-Fields: target: str, pattern: PatternInfo, bar: int, beats: float, points: list[AutomationPoint], max_error: float.
+Fields: target: str, pattern: PatternInfo, bar: int, bars: int, beats: float, points: list[AutomationPoint], max_error: float, unchecked: str | None.
 
 ### `CheckResult`
 
@@ -983,10 +974,6 @@ before and after are loudness-matched sums of the two parts.
 stem is the ducked part alone, with its original level between dips.
 
 Fields: before: Path, after: Path, stem: Path.
-
-### `Draft`
-
-The handle fl.draft() gives: keep() keeps the block's changes.
 
 ### `SceneNote`
 

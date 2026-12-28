@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import functools
 import logging
 import queue
 import subprocess
@@ -30,6 +31,7 @@ from fl_mcp.errors import ToolError
 from fl_mcp.kernel import wire
 from fl_mcp.kernel.launch import KernelProcess, Launcher, Workspace
 from fl_mcp.kernel.probe import loopback_listener
+from fl_mcp.schemas import SavedSong
 from fl_mcp.session import FLSession
 
 log = logging.getLogger(__name__)
@@ -66,6 +68,17 @@ _SERVER_WRITES = {
     "render_stems": "fl.render",
     "separate": "fl.separate",
 }
+# Session calls that tell the model what the song holds now.
+_SONG_READS = frozenset({
+    "channel_names", "effect", "effect_params", "live_channels", "mixer_tracks", "pattern", "patterns", "playlist",
+    "plugin_params", "read_notes", "scene_rolls", "scene_summary", "tempo",
+})
+
+
+# How a call fails when the song it was bound to is no longer the open one.
+_LOST_SONG = frozenset(
+    {"control_plane_unavailable", "note_plane_unavailable", "operation_unsafe", "unsupported_fl_build"}
+)
 
 
 def run_budget_from_env(environ: Mapping[str, str]) -> float:
@@ -172,10 +185,12 @@ class _Kernel:
 
 
 class _Cell:
-    """What one cell's fl calls did in FL, and the budget of the run it belongs to."""
+    """What one cell's fl calls did in FL, and the budget and song of the run it belongs to."""
 
-    def __init__(self, session: FLSession | None, run_budget: RunBudget) -> None:
+    def __init__(self, session: FLSession | None, run_budget: RunBudget, song: str | None) -> None:
         self.budget = run_budget
+        self.song = song
+        self.reached_fl = False
         self.actions = ActionLog(session.track_name if session is not None else None)
 
 
@@ -206,6 +221,7 @@ class KernelHost:
         self._starting: _Kernel | None = None  # a start in progress, which close() kills
         self._start_failure: ToolError | None = None  # why start() could not, for the first run
         self._closed = False
+        self._one_song = False  # Desktop saved this song to protect it: never follow FL to another
         self._lock = threading.Lock()  # MCP runs sync tools on worker threads
 
     def start(self) -> None:
@@ -227,24 +243,38 @@ class KernelHost:
             if self._closed:  # close() ran while it started and may not have seen it
                 self._kernel.kill()
 
-    def checkpoint(self, expected: str) -> RunResult:
-        """Desktop's save runs on the trusted host. A cell can rebind fl or forge stdout."""
-        session = self._session
-
-        def verify() -> None:
-            if self._closed or session is None or session.doctor().project_session != expected:
-                raise ToolError(
-                    "operation_unsafe",
-                    "Could not verify the open FL Studio song.",
-                    "Check which song is open and reconnect before saving.",
-                )
-
+    def checkpoint(self, expected: str) -> tuple[RunResult, SavedSong]:
+        """Desktop's save, and the file it is in. It runs on the trusted host. A cell can rebind fl or forge stdout."""
         with self._lock:
-            verify()
-            assert session is not None
+            self._one_song = True
+            session = self._expected_song(expected)
             session.save_project()
-            verify()
-            return RunResult(outcome="ok", stdout="", actions=["Saved the song"])
+            saved = session.require_saved()
+            self._expected_song(expected)
+            session.live.begin_message()
+            return RunResult(outcome="ok", stdout="", actions=["Saved the song"]), saved
+
+    def require_saved(self, expected: str) -> tuple[RunResult, SavedSong]:
+        """Desktop asks, before it puts back a saved copy, whether that would lose unsaved work, and of which
+        file. Only reads."""
+        with self._lock:
+            session = self._expected_song(expected)
+            saved = session.require_saved()
+            self._expected_song(expected)
+            return RunResult(outcome="ok", stdout="", actions=[]), saved
+
+    def _expected_song(self, expected: str) -> FLSession:
+        """The session, on the song Desktop means."""
+        session = self._session
+        # Desktop saved a copy of the file its user chose. Another song's file has no copy.
+        if (session is not None and not self._closed and session.doctor().project_session == expected
+                and session.is_host_file()):
+            return session
+        raise ToolError(
+            "operation_unsafe",
+            "Could not verify the open FL Studio song.",
+            "Check which song is open, then reconnect.",
+        )
 
     def run(self, code: str) -> RunResult:
         """Run one cell within the run budget. Raises kernel_unavailable if no kernel can start.
@@ -254,6 +284,8 @@ class KernelHost:
         runs model code, so nothing it reports about FL is taken on its word.
         """
         run_budget = RunBudget.starting_now(self._run_budget)
+        # The run is for the song open now, not the one open once the kernel and FL are ready.
+        song = self._session.ticking_song() if self._session is not None else None
         waited = "waiting for the kernel (another call, or its start) used"
         if not self._lock.acquire(timeout=self._run_budget):
             raise budget.did_not_run(run_budget, waited)
@@ -268,7 +300,7 @@ class KernelHost:
             if self._kernel is None or run_budget.left() <= 0:  # a cell sent now would be interrupted at once
                 raise budget.did_not_run(run_budget, waited)
             kernel = self._kernel
-            cell = _Cell(self._session, run_budget)
+            cell = _Cell(self._session, run_budget, song)
             try:
                 result = self._run_cell(kernel, code, cell)
             except BaseException:
@@ -277,9 +309,10 @@ class KernelHost:
                 raise
             if result.outcome == "kernel_lost":
                 self._kernel = None
-            return result.model_copy(
+            result = result.model_copy(
                 update={"stdout": note + result.stdout, "actions": cell.actions.sentences()}
             )
+            return result.with_song_changed(self._session.live.changed_in_message()) if self._one_song else result
         finally:
             self._lock.release()
 
@@ -449,14 +482,32 @@ class KernelHost:
                 "This Python session is not connected to FL Studio.",
                 "Use plain Python here; FL calls need the engine's FL session.",
             )
+        if not cell.reached_fl:
+            if not self._one_song:
+                self._session.follow_song(cell.song)
+            self._session.live.begin_run(in_message=self._one_song)
+            cell.reached_fl = True
+        elif not self._one_song:
+            self._session.stay_in_song()
         kwargs = wire.decode_call(
             call,
             read_audio=lambda path, label: self.workspace.read_audio(path, wire.MAX_AUDIO_BYTES, label),
         )
         if call.method in _SERVER_WRITES:
             kwargs["output"] = self.workspace.output_path(kwargs["output"], _SERVER_WRITES[call.method])
+        serve = functools.partial(getattr(self._session, call.method), **kwargs)
         with budget.serving(cell.budget):  # a call that plays in real time refuses what would not fit
-            value = getattr(self._session, call.method)(**kwargs)
+            try:
+                value = serve()
+            except ToolError as exc:
+                if exc.category not in _LOST_SONG or self._one_song:
+                    raise
+                # FL drops what it was asked just before it loads its script again. An edit is never sent twice.
+                if not self._session.stay_in_song() or call.method not in _SONG_READS:
+                    raise
+                value = serve()
+        if call.method in _SONG_READS:
+            self._session.live.was_read()
         # Recorded the moment FL confirmed it, so it counts even if the cell
         # never reads the reply (an interrupt, a later error, a lost kernel).
         cell.actions.called(call.method, kwargs, value)

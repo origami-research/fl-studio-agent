@@ -75,7 +75,7 @@ try {
     if ($install.Output) { try { $report = $install.Output | ConvertFrom-Json } catch { } }
     # sound_packs and sound_search: the CC0 packs fl.sounds lists and the model and index it ranks
     # by, each checked file by file; warm runs a session's first calls and compiles stretch.
-    $required = 'note_script', 'controller_script', 'sound_packs', 'sound_search', 'warm', 'midi_ports'
+    $required = 'controller_script', 'sound_packs', 'sound_search', 'warm', 'midi_ports'
     foreach ($name in $required) {
         $prop = $report.PSObject.Properties[$name]
         $ok = ($null -ne $prop) -and ($prop.Value.status -eq 'OK')

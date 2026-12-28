@@ -1,13 +1,13 @@
 """fl.meters(): live proof from FL itself that each channel makes sound.
 
-Plays a short span and polls FL's own mixer meters (``mixer.getTrackPeaks``,
-API v1: the current peak of a mixer track, 1.0 = 0 dBFS), keeping each track's
-loudest reading. A channel is heard on the mixer track it is routed to
-(``channels.getTargetFxTrack``, carried by ``state.snapshot``). Each sweep reads
-every track in one controller op (``state.peaks``, controller 0.2.5): one request
-per track, 24 every 50 ms on the 23-channel default project while FL played 23
-sampled instruments, left FL not answering mid-playback (#317). Playback starts
-only once FL answers and its stop is sent again if FL missed it (playback.py).
+FL plays a short span while its controller script reads FL's own mixer meters
+(``mixer.getTrackPeaks``, API v1: the current peak of a mixer track, 1.0 = 0
+dBFS) and keeps each track's loudest reading (a listen job, jobs.py). A channel
+is heard on the mixer track it is routed to (``channels.getTargetFxTrack``,
+carried by ``state.snapshot``). The readings are taken inside FL, on its idle
+loop, and only while its playhead is inside the bars asked for: read from here,
+a sweep came too late for a hit at the end of a bar and counted the next bar's
+first one (#501), and many of them left FL not answering (#317).
 
 What the meters cannot say is reported as such, never guessed: two channels on
 one mixer track are measured together, and a channel routed straight to the
@@ -26,8 +26,9 @@ from typing import TYPE_CHECKING
 from fl_mcp import budget, errors
 from fl_mcp.schemas import CHECK_MAX_BARS, Channel, ChannelCheck, CheckResult, MixerTrack, SessionState
 
-from . import controls, playback
-from .controls import BEATS_PER_BAR, FL_SONGLENGTH_ABSTICKS
+from . import controls, jobs, playback
+from .controls import FL_SONGLENGTH_ABSTICKS, FL_STEPS_PER_BEAT, _live_int
+from .link import LIVE_ANSWER_SECONDS
 
 if TYPE_CHECKING:
     from .facade import FLSession
@@ -37,15 +38,6 @@ MASTER = 0
 # At or below -60 dBFS a meter's peak reads as silence. A meter shows a peak level, not the
 # loudness a render is judged silent by (audio.SILENCE_LUFS), so the two are different numbers.
 SILENCE_DBFS = -60.0
-# Pause between meter sweeps. FL's meters fall back slowly enough that a hit
-# between two sweeps still reads near its peak on the next one; until #317 a sweep
-# came every 0.05 s.
-PEAK_POLL_SECONDS = 0.15
-# What a check says when FL did not confirm the stop after it played.
-MAY_STILL_PLAY = "FL did not confirm it stopped after the meter check, so it may still be playing."
-STOP_FIX = "Stop FL's playback (space bar in FL) if it is still playing, then retry once FL answers."
-# After stopping a song that was already playing, let its meters fall to silence.
-METER_DECAY_SECONDS = 0.5
 
 
 def check(
@@ -53,7 +45,6 @@ def check(
     start_bar: int,
     bars: int,
     *,
-    clock: Callable[[], float],
     sleep: Callable[[float], None],
 ) -> CheckResult:
     """Play ``bars`` bars from ``start_bar`` and report which channels sounded."""
@@ -62,60 +53,32 @@ def check(
     if isinstance(bars, bool) or not isinstance(bars, int) or not 1 <= bars <= CHECK_MAX_BARS:
         raise errors.invalid_argument("check", f"bars must be a whole number from 1 to {CHECK_MAX_BARS}, got {bars!r}")
     if session._ensure_hello() is None:
-        raise errors.fl_stopped_answering("nothing could be played") if session.link.stopped_answering else errors.ToolError(
-            "control_plane_unavailable",
-            "FL Studio is not answering, so nothing could be played.",
-            "FL may still be starting. Retry the check in a moment.",
-            retryable=True,
-        )
-    link = session.link
+        raise session.link.not_answering("ctl.hello", LIVE_ANSWER_SECONDS, "nothing could be played")
     state = session.snapshot()
     if state.tempo_bpm is None or not state.ppq:
         raise errors.fl_api_error("state.snapshot", "it reported no tempo or ticks per beat")
-    start_beat = (start_bar - 1) * BEATS_PER_BAR
-    end_beat = start_beat + bars * BEATS_PER_BAR
+    mode = controls.loop_mode(session)
+    start_beat = controls.bar_start(session, start_bar, mode)
+    end_beat = controls.bar_start(session, start_bar + bars, mode)
     playing = controls.playing_notes(session, state, start_beat, end_beat, "check")
     seconds = (end_beat - start_beat) * 60.0 / state.tempo_bpm
-    budget.require(METER_DECAY_SECONDS + seconds, "This meter check", "check fewer bars")
+    budget.require(playback.QUIET_SECONDS + seconds, "This meter check", "check fewer bars")
     tracks = sorted({MASTER} | {c.mixer_track for c in state.channels if c.mixer_track is not None})
 
-    if state.playing:
-        link.command("transport.stop")
-    # Meters still falling from earlier playback (this check's own prior run,
-    # a render) must not read as sound in this one.
-    sleep(METER_DECAY_SECONDS)
-    link.command("transport.setSongPos", [start_beat * state.ppq, FL_SONGLENGTH_ABSTICKS])
-    playback.confirm_answering(session, "control_plane_unavailable", "the meter check")
-    peaks = dict.fromkeys(tracks, 0.0)
-    try:
-        # Inside the try: a start FL parks and applies late still meets the stop
-        # below, which FL applies after it.
-        link.command("transport.start")
-        deadline = clock() + seconds
-        while True:
-            for track, peak in _peaks(session, tracks).items():
-                peaks[track] = max(peaks[track], peak)
-            if clock() >= deadline:
-                break
-            sleep(PEAK_POLL_SECONDS)
-    except errors.ToolError as failed:
-        # A sweep FL did not answer (#317) is when the stop is most likely missed too: say so.
-        if playback.stop(session) is None:
-            raise
-        raise errors.ToolError(
-            failed.category, f"{failed.message} {MAY_STILL_PLAY}", STOP_FIX, retryable=failed.retryable
-        ) from failed
-    except BaseException:
-        playback.stop(session)
-        raise
-    stop_error = playback.stop(session)
-    if stop_error is not None:
-        raise errors.ToolError(
-            stop_error.category, f"{stop_error.message} {MAY_STILL_PLAY}", STOP_FIX, retryable=True
-        )
+    span = f"bars {start_bar}-{start_bar + bars - 1}"
+    start, end = round(start_beat * state.ppq), round(end_beat * state.ppq)
+    spec: dict[str, object] = {"mode": "listen", "start": start, "meters": tracks}
+    if mode == controls.FL_LOOP_MODE_PATTERN:
+        steps = _live_int(session, "patterns.getPatternLength", [state.current_pattern])
+        spec["lap"] = max(steps, 1) * state.ppq // FL_STEPS_PER_BEAT
+    else:  # nothing plays past the song's end
+        end = min(end, _live_int(session, "transport.getSongLength", [FL_SONGLENGTH_ABSTICKS]) + 1)
+    spec["length"] = end - start
+    playback.silence(session, "control_plane_unavailable", "the meter check", sleep)
+    peaks = _listen(session, spec, tracks, seconds, span)
 
     levels = {track: _dbfs(peak) for track, peak in peaks.items()}
-    results = _attribute(state, levels, playing, f"bars {start_bar}-{start_bar + bars - 1}")
+    results = _attribute(state, levels, playing, span)
     return CheckResult(
         start_bar=start_bar,
         bars=bars,
@@ -126,17 +89,30 @@ def check(
     )
 
 
-def _peaks(session: FLSession, tracks: Sequence[int]) -> dict[int, float]:
-    """One meter sweep in one round trip: FL's current peak on each mixer track, 1.0 = 0 dBFS."""
-    answer = session.link.call("state.peaks", [list(tracks)])
+def _listen(
+    session: FLSession, spec: dict[str, object], tracks: list[int], seconds: float, span: str
+) -> dict[int, float]:
+    """Each track's loudest reading while FL played the bars, 1.0 = 0 dBFS."""
+
+    def unknown(detail: str) -> errors.ToolError:
+        return errors.ToolError(
+            "control_plane_unavailable",
+            f"{detail} Which channels sound in {span} is unknown.",
+            "Leave FL playing until the check ends, then run it again.",
+            retryable=True,
+        )
+
+    status = jobs.run(session, spec, seconds, f"the meter check of {span}", unknown)
+    if status["phase"] == "failed":
+        raise unknown(f"FL stopped or moved before {span} had played: {status.get('error')}.")
+    answer = status.get("peaks")
     try:
-        peaks = {int(track): value for track, value in answer}
+        peaks = {track: float(peak) for track, peak in answer}
     except (TypeError, ValueError) as exc:
-        raise errors.fl_api_error("state.peaks", f"malformed answer {answer!r}") from exc
-    bad = {t: v for t, v in peaks.items() if isinstance(v, bool) or not isinstance(v, int | float)}
-    if bad or sorted(peaks) != sorted(tracks):
-        raise errors.fl_api_error("state.peaks", f"returned {answer!r}, not a level for each of tracks {list(tracks)}")
-    return {track: float(value) for track, value in peaks.items()}
+        raise errors.fl_api_error("ctl.job", f"returned malformed meter peaks {answer!r}") from exc
+    if sorted(peaks) != tracks:
+        raise errors.fl_api_error("ctl.job", f"returned {answer!r}, not a peak for each of tracks {tracks}")
+    return peaks
 
 
 def _dbfs(peak: float) -> float | None:

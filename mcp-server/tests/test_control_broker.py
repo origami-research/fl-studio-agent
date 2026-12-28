@@ -12,10 +12,12 @@ import json
 import runpy
 import socket
 import threading
+import time
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from session_fakes import mailbox
 
 from fl_mcp.core.carriers import control_broker
 from fl_mcp.core.carriers.broker_client import BrokerControl
@@ -61,7 +63,7 @@ def broker(monkeypatch, tmp_path):
     sock = tmp_path / "broker.json"
     # Exercise the production factory selection, substituting only the platform's MIDI driver.
     platform = Mock()
-    platform.control_factory.return_value = lambda: wire
+    platform.wire_factory.return_value = lambda: wire
     monkeypatch.setattr("fl_mcp.core.carriers.control_broker.platform_for", lambda _: platform)
     b = ControlBroker(sock)
     assert b.bind() is True
@@ -76,10 +78,16 @@ def broker(monkeypatch, tmp_path):
         thread.join(timeout=2)
 
 
+@pytest.fixture(autouse=True)
+def running(monkeypatch):
+    """The processes these mailboxes name are running."""
+    monkeypatch.setattr("fl_mcp.fl.process.pid_alive", lambda pid: bool(pid))
+    monkeypatch.setattr("fl_mcp.core.carriers.broker_client.pid_alive", lambda pid: bool(pid))
+
+
 def session_with_pid(tmp_path, pid: int):
     root = tmp_path / f"session-{pid}"
-    (root).mkdir()
-    (root / "bridge_udp.json").write_text(json.dumps({"proto": 2, "port": 1, "token": "t", "pid": pid}))
+    (mailbox(root, pid) / "bridge_heartbeat.txt").write_text(f"pid={pid}\nunix_time={int(time.time())}\n")
     return root
 
 
@@ -283,11 +291,9 @@ def test_version_handshake_with_fake_socket_retires_a_stale_broker(tmp_path):
     broker = owner["ControlBroker"](tmp_path / "broker.sock", wire_factory=FakeWire)
     path.write_bytes(source + b"\n# next install\n")
     client = runpy.run_path(str(path))
-    next_version = client["broker_version"]()
-    assert next_version != broker_version()
-    assert owner["broker_version"]() == broker_version()
+    assert client["broker_version"]() == owner["broker_version"]() == broker_version()
     path.unlink()
-    assert client["broker_version"]() == next_version
+    next_version = "2"
     broker._endpoint = BrokerEndpoint("127.0.0.1", 1, "test-token", tmp_path / "broker.json")
     broker._client_count = 1  # serve_forever increments before handing a socket to its thread.
     conn = FakeSocket(
@@ -308,12 +314,20 @@ def test_version_handshake_with_fake_socket_retires_a_stale_broker(tmp_path):
     assert broker._shutdown.is_set()
 
 
-def test_wire_only_change_retires_the_resident_broker(monkeypatch, tmp_path):
-    changed = tmp_path / "wire.py"
-    changed.write_bytes(Path(control_broker.wire.__file__).read_bytes() + b"\n# new transport\n")
-    monkeypatch.setattr(control_broker.wire, "__file__", str(changed))
-    version = runpy.run_path(control_broker.__file__)["broker_version"]()
-    assert version != broker_version()
+@pytest.mark.parametrize("offered", ["1", "1:05b360f4cd44c18e", "1:ab01020304050607"])
+def test_wire_compatible_clients_share_a_listener_across_builds(broker, offered, monkeypatch, tmp_path):
+    sock, wire = broker
+    with monkeypatch.context() as alternate:
+        alternate.setattr("fl_mcp.core.carriers.broker_client.broker_version", lambda: offered)
+        assert BrokerControl(session_with_pid(tmp_path, 17), sock).await_hello().ppq == 96
+    assert BrokerControl(session_with_pid(tmp_path, 18), sock).await_hello().ppq == 96
+    assert [call["pid"] for call in wire.calls] == [17, 18]
+
+
+@pytest.mark.parametrize("unknown", [None, 1, "1:garbage", "1:" + "a" * 17, "a" * 64, "2:" + "a" * 16])
+def test_unknown_broker_formats_are_never_accepted(unknown):
+    broker = ControlBroker(wire_factory=FakeWire)
+    assert broker._handle({"kind": "broker_hello", "version": unknown})["kind"] == "broker_version_mismatch"
 
 
 def test_client_version_handshake_rejects_a_stale_fake_socket(tmp_path):
@@ -361,12 +375,13 @@ def test_lost_or_invalid_broker_reply_never_authorizes_a_retry(monkeypatch, tmp_
     assert not refused.value.retryable and "Check the song" in refused.value.fix
 
 
-@pytest.mark.parametrize("invalid", [None, [], {"pid": True}, {"pid": "42"}])
-def test_broker_does_not_address_an_invalid_bridge_pid(tmp_path, invalid):
-    (tmp_path / "bridge_udp.json").write_text(json.dumps(invalid))
+@pytest.mark.parametrize("line", ["", "pid=0\n", "pid=-3\n", "pid=True\n"])
+def test_broker_does_not_address_an_invalid_bridge_pid(tmp_path, line):
     client = BrokerControl(tmp_path)
     assert client.target_pid() is None
-    (tmp_path / "bridge_heartbeat.txt").write_text("pid=4242\n")
+    (mailbox(tmp_path, 4242) / "bridge_heartbeat.txt").write_text(line + f"unix_time={int(time.time())}\n")
+    assert client.target_pid() is None
+    (mailbox(tmp_path, 4242) / "bridge_heartbeat.txt").write_text(f"pid=4242\nunix_time={int(time.time())}\n")
     assert client.target_pid() == 4242
 
 
@@ -386,3 +401,154 @@ def test_client_waits_for_old_broker_to_retire_before_spawning(tmp_path, monkeyp
     assert old.closed and spawn.call_count == 1
     client._start_broker()
     assert spawn.call_count == 2  # a subsequent outage can start its own broker
+
+
+def test_mac_editor_and_doctors_share_the_running_host_without_private_ports(broker, monkeypatch):
+    """The ordinary Desktop path has no FLMCP_SPOOL_ROOT."""
+    from fl_mcp.platform import MacPlatform
+    from fl_mcp.session import create_session
+
+    endpoint, wire = broker
+    monkeypatch.delenv("FLMCP_SPOOL_ROOT", raising=False)
+    monkeypatch.setattr("fl_mcp.core.carriers.broker_client.default_endpoint",
+                        lambda _: control_broker.default_endpoint(endpoint))
+    monkeypatch.setattr("fl_mcp.platform.runtime.MidiControl", lambda: pytest.fail("second port pair"))
+    monkeypatch.setattr("fl_mcp.core.carriers.broker_client.fl_pids", lambda: [42])
+    monkeypatch.setattr("fl_mcp.core.carriers.broker_client.pid_alive", lambda pid: pid == 42)
+    editor = create_session(platform=MacPlatform(), prewarm=False)
+    try:
+        assert editor.link.wire().announces_hello
+        assert editor.link.wire().await_hello().ppq == 96
+        for _ in range(2):
+            doctor = create_session(platform=MacPlatform(), prewarm=False)
+            try:
+                assert doctor.link.wire().await_hello().ppq == 96
+            finally:
+                doctor.close()
+        assert editor.link.wire().send_request("ping").ok
+        assert [(call["op"], call["pid"]) for call in wire.calls] == [("ctl.hello", 42)] * 3 + [("ping", 42)]
+    finally:
+        editor.close()
+
+
+def test_desktop_cannot_broadcast_or_follow_a_different_host(broker, monkeypatch):
+    path, wire = broker
+    hosts = []
+    monkeypatch.setattr("fl_mcp.core.carriers.broker_client.fl_pids", lambda: hosts)
+    monkeypatch.setattr("fl_mcp.core.carriers.broker_client.pid_alive", lambda pid: pid in hosts)
+    first = BrokerControl(None, path)
+    with pytest.raises(ToolError):
+        first.await_hello()
+    hosts.extend([42, 43])
+    with pytest.raises(ToolError):
+        first.await_hello()
+    hosts.remove(43)
+    first.await_hello()
+    hosts[:] = [43]
+    assert not first.is_live()
+    with pytest.raises(ToolError):
+        first.send_request("ctl.bound")
+    assert BrokerControl(None, path).await_hello().ppq == 96
+    assert [(call["op"], call["pid"]) for call in wire.calls] == [("ctl.hello", 42), ("ctl.hello", 43)]
+
+
+def test_replug_only_when_last_mac_host_exits(tmp_path, monkeypatch):
+    class Virtual(FakeWire):
+        announces_hello = True
+
+        def close(self):
+            lifecycle.append("close")
+
+    def open_pair():
+        lifecycle.append("open")
+        return Virtual()
+
+    lifecycle = []
+    alive = {42, 43}
+    monkeypatch.setattr(control_broker, "pid_alive", lambda pid: pid in alive)
+    owner = ControlBroker(tmp_path / "broker.json", wire_factory=open_pair)
+    assert owner.bind()
+    try:
+        for pid in [42, 42, 43]:
+            assert owner._handle({"op": "ctl.hello", "pid": pid})["kind"] == "response"
+        assert lifecycle == ["open"]
+        alive.clear()
+        assert owner._handle({"op": "ctl.hello", "pid": 44})["kind"] == "response"
+        assert lifecycle == ["open", "close", "open"]
+        for invalid in [True, 0, None, -1]:
+            assert owner._handle({"op": "ctl.bound", "pid": invalid})["kind"] == "error"
+        assert lifecycle == ["open", "close", "open"]
+    finally:
+        owner.close()
+
+
+def test_an_fl_that_missed_the_ports_gets_new_ones_and_a_connected_one_never_does(tmp_path, monkeypatch):
+    """The app is open first, so FL launches after the ports exist and can miss them (docs/21)."""
+    now = [1000.0]
+
+    class Pair(FakeWire):
+        """Ports as FL 42 sees them: it launches at 1000 and hears only pairs opened after that."""
+
+        announces_hello = True
+
+        def __init__(self):
+            super().__init__()
+            self.opened = now[0]
+            pairs.append(self)
+
+        def close(self):
+            pass
+
+        def send_request(self, op, *args, pid=None, **kwargs):
+            if pid == 42 and self.opened <= 1000.0:
+                raise ToolError("control_plane_unavailable", "silent", "wait", retryable=True)
+            return super().send_request(op, *args, pid=pid, **kwargs)
+
+    pairs: list[Pair] = []
+    clock = Mock(wraps=control_broker.time)
+    clock.monotonic.side_effect = lambda: now[0]
+    monkeypatch.setattr(control_broker, "time", clock)
+    monkeypatch.setattr(control_broker, "pid_alive", lambda pid: True)
+    owner = ControlBroker(tmp_path / "broker.json", wire_factory=Pair)
+    assert owner.bind()
+
+    def ask(pid, op="ctl.hello"):
+        return owner._handle({"op": op, "pid": pid})["kind"]
+
+    try:
+        assert ask(42) == "error"
+        now[0] += control_broker.REPLUG_SECONDS - 1
+        assert ask(42) == "error" and len(pairs) == 1  # a new pair needs time to bind
+        now[0] += 1
+        assert ask(42, "ctl.bound") == "error" and len(pairs) == 1  # never around an edit
+        assert ask(42) == "response" and len(pairs) == 2
+        now[0] += 60
+        assert ask(43) == "response" and ask(42) == "response" and len(pairs) == 2
+    finally:
+        owner.close()
+
+    # A second FL that stays silent never costs the connected one its ports.
+    pairs.clear()
+    owner = ControlBroker(tmp_path / "other.json", wire_factory=Pair)
+    now[0] = 1000.0
+    assert owner.bind()
+    try:
+        assert ask(43) == "response" and ask(42) == "error"
+        now[0] += 60
+        assert ask(42) == "error" and ask(43) == "response" and len(pairs) == 1
+    finally:
+        owner.close()
+
+
+def test_waiting_for_a_rebind_cannot_dispatch_a_late_edit(tmp_path, monkeypatch):
+    wire = FakeWire()
+    owner = ControlBroker(tmp_path / "broker.json", wire_factory=lambda: wire)
+    assert owner.bind()
+    try:
+        clock = iter([1.0, 3.0])
+        monkeypatch.setattr(control_broker.time, "monotonic", lambda: next(clock))
+        reply = owner._handle({"op": "ctl.bound", "pid": 41, "timeout": 1.0})
+        assert reply["category"] == "control_plane_busy"
+        assert not wire.calls
+    finally:
+        owner.close()

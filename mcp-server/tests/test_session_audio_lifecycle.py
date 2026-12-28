@@ -11,13 +11,13 @@ from pathlib import Path
 
 import pytest
 from carrier_fakes import FakeBridge
-from session_fakes import bridge_identity, make_session
+from session_fakes import FakeControl, bridge_identity, mailbox, make_session
 
+from fl_mcp.core.carriers import spool as spool_mod
 from fl_mcp.core.carriers.spool import SpoolCarrier
 from fl_mcp.core.carriers.udp import UdpCarrier
 from fl_mcp.core.transport import Transport
-from fl_mcp.schemas import PlaneStatus, SpoolCommand, SpoolResponse
-from fl_mcp.session import detect as detect_mod
+from fl_mcp.schemas import BRIDGE_PROTO, PlaneStatus, SpoolCommand, SpoolResponse
 from fl_mcp.session import state as state_mod
 from fl_mcp.session.detect import read_heartbeat
 
@@ -34,10 +34,10 @@ def _clock() -> float:
     return NOW
 
 
-def _write_heartbeat(root: Path, *, chunks: int = 0, drops: int = 0) -> None:
-    root.joinpath("bridge_heartbeat.txt").write_text(
-        bridge_identity(pid=1)
-        + "unix_time=%d\nproto=2\nabi=ok\nrender_rate=1\nstreaming=1\n"
+def _write_heartbeat(root: Path, *, pid: int = 413, chunks: int = 0, drops: int = 0) -> None:
+    mailbox(root, pid).joinpath("bridge_heartbeat.txt").write_text(
+        bridge_identity(pid=pid)
+        + f"unix_time=%d\nproto={BRIDGE_PROTO}\nabi=ok\nrender_rate=1\nstreaming=1\n"
         "stream_chunks_sent=%d\nstream_chunks_dropped=%d\nstream_sample_rate=48000\n"
         % (NOW, chunks, drops),
         encoding="utf-8",
@@ -45,8 +45,8 @@ def _write_heartbeat(root: Path, *, chunks: int = 0, drops: int = 0) -> None:
 
 
 def _session(root: Path):
-    transport = Transport([UdpCarrier([root]), SpoolCarrier(root)], roots=[root])
-    session, _ = make_session(transport=transport, session_spool_root=root, clock=_clock)
+    transport = Transport([UdpCarrier(lambda: session.mailboxes()), box := SpoolCarrier(lambda: session.mailboxes())], box)
+    session, _ = make_session(control=FakeControl(), transport=transport, session_spool_root=root, clock=_clock)
     return session
 
 
@@ -91,11 +91,12 @@ class _LifecyclePasses:
 
 def test_session_lifecycle_publishes_and_removes_audio_endpoint(monkeypatch, tmp_path) -> None:
     root = tmp_path / "spool"
-    bridge = FakeBridge(root)
+    bridge = FakeBridge(mailbox(root), pid=413)
     _write_heartbeat(root)
+    monkeypatch.setattr(spool_mod, "spool_roots", lambda: [root])
     session = _session(root)
     monkeypatch.setenv("FLMCP_AUDIO_STREAM", "1")
-    monkeypatch.setattr(detect_mod, "spool_roots", lambda: [root])
+    monkeypatch.setattr(spool_mod, "spool_roots", lambda: [root])
     passes = _LifecyclePasses(monkeypatch, session)
     try:
         session.start_audio_stream_lifecycle()
@@ -117,11 +118,12 @@ def test_live_session_prewarm_and_audio_lifecycle_both_complete(monkeypatch, tmp
     command frames as FL.  This covers the arena shape without launching FL.
     """
     root = tmp_path / "spool"
-    bridge = FakeBridge(root)
+    bridge = FakeBridge(mailbox(root), pid=413)
     _write_heartbeat(root)
+    monkeypatch.setattr(spool_mod, "spool_roots", lambda: [root])
     session = _session(root)
     monkeypatch.setenv("FLMCP_AUDIO_STREAM", "1")
-    monkeypatch.setattr(detect_mod, "spool_roots", lambda: [root])
+    monkeypatch.setattr(spool_mod, "spool_roots", lambda: [root])
     passes = _LifecyclePasses(monkeypatch, session)
     try:
         session.prewarm()
@@ -164,12 +166,11 @@ def test_audio_lifecycle_does_not_interleave_a_session_transport_request(monkeyp
     """
     root = tmp_path / "spool"
     root.mkdir()
-    root.joinpath("bridge_udp.json").write_text('{"pid": 1}', encoding="utf-8")
     _write_heartbeat(root)
     transport = _BlockingStreamTransport()
-    session, _ = make_session(transport=transport, session_spool_root=root, clock=_clock)
+    session, _ = make_session(control=FakeControl(), transport=transport, session_spool_root=root, clock=_clock)
     monkeypatch.setenv("FLMCP_AUDIO_STREAM", "1")
-    monkeypatch.setattr(detect_mod, "spool_roots", lambda: [root])
+    monkeypatch.setattr(spool_mod, "spool_roots", lambda: [root])
     try:
         session.start_audio_stream_lifecycle()
         assert transport.stream_sent.wait(HANG_GUARD_SECONDS)
@@ -188,8 +189,9 @@ def test_audio_lifecycle_does_not_interleave_a_session_transport_request(monkeyp
 
 def test_bridge_pid_change_restarts_and_republishes_audio_endpoint(monkeypatch, tmp_path) -> None:
     root = tmp_path / "spool"
-    first = FakeBridge(root, pid=1)
+    first = FakeBridge(mailbox(root), pid=413)
     _write_heartbeat(root)
+    monkeypatch.setattr(spool_mod, "spool_roots", lambda: [root])
     session = _session(root)
     monkeypatch.setenv("FLMCP_AUDIO_STREAM", "1")
     passes = _LifecyclePasses(monkeypatch, session)
@@ -198,8 +200,9 @@ def test_bridge_pid_change_restarts_and_republishes_audio_endpoint(monkeypatch, 
         port_file = root / "bridge_audio.json"
         passes.wait_until(port_file.exists, "bridge_audio.json was not published")
         first.close()
-        second = FakeBridge(root, pid=2)
-        _write_heartbeat(root)
+        second = FakeBridge(mailbox(root, 2), pid=2)
+        _write_heartbeat(root, pid=2)
+        session.control.target_pid = lambda: 2  # the session has followed the restarted FL
 
         # The pass that sees pid 2 unpublishes the old endpoint before it sends
         # stream_start, so a port file seen after the new Bridge has that request
@@ -219,16 +222,14 @@ def test_bridge_pid_change_restarts_and_republishes_audio_endpoint(monkeypatch, 
 def test_doctor_reports_bridge_stream_drops(monkeypatch, tmp_path) -> None:
     root = tmp_path / "spool"
     root.mkdir()
-    root.joinpath("bridge_udp.json").write_text('{"pid": 1}', encoding="utf-8")
-    _write_heartbeat(root, chunks=8, drops=2)
-    # The native stream is independent of the manual piano-roll script.
-    monkeypatch.setattr(state_mod, "spool_roots", lambda: [root])
+    _write_heartbeat(root, pid=1, chunks=8, drops=2)
+    monkeypatch.setattr(spool_mod, "spool_roots", lambda: [root])
     monkeypatch.setattr(state_mod, "pid_alive", lambda pid: pid == 1)
 
-    status = state_mod._note_plane_status(bridge_installed=True, clock=_clock)
+    status = state_mod._note_plane_status(1, bridge_installed=True, clock=_clock)
 
     assert status == PlaneStatus(
-        connected=True, fl_pid=1, detail=f"spool at {root}; live audio streaming; chunks=8, drops=2, sample_rate=48000"
+        connected=True, fl_pid=1, detail=f"spool at {mailbox(root, 1)}; live audio streaming; chunks=8, drops=2, sample_rate=48000"
     )
-    heartbeat = read_heartbeat(root / "bridge_heartbeat.txt", clock=_clock)
+    heartbeat = read_heartbeat(mailbox(root, 1) / "bridge_heartbeat.txt", clock=_clock)
     assert heartbeat.stream_chunks_dropped == 2

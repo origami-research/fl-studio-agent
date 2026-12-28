@@ -22,11 +22,7 @@ from pathlib import Path
 
 import pytest
 
-try:
-    from harness import flctl
-except ModuleNotFoundError:
-    flctl = None
-
+from e2e.owned_fl import OwnedFL, require_no_fl
 from fl_mcp.core.carriers import wire
 from fl_mcp.fl.paths import fl_app
 from fl_mcp.fl.process import fl_executable_name
@@ -42,13 +38,10 @@ class FLHost:
     """Owns the MIDI ports and the FL process for one live-test module."""
 
     def __init__(self) -> None:
-        if flctl is None:
-            pytest.skip("live-FL e2e needs the private harness")
+        require_no_fl()
         self.ctl = wire.MidiControl()  # ports must exist before FL launches
+        self.fl: OwnedFL | None = None
         self.hello: dict | None = None
-        if flctl.is_running():
-            flctl.stop(force=True)
-            time.sleep(1)
 
     def dismiss_modal(self) -> None:
         """Escape any FL dialog, but only when FL is frontmost."""
@@ -67,7 +60,7 @@ class FLHost:
 
     def launch(self, project: Path | None = None, timeout: float = 150.0) -> dict:
         """Start FL (optionally on a project) and wait for the controller's hello."""
-        flctl.start(project=project)
+        self.fl = OwnedFL(*([str(project)] if project else []))
         deadline = time.time() + timeout
         while time.time() < deadline:
             for event in self.ctl.drain_events():
@@ -81,6 +74,8 @@ class FLHost:
     def open(self, path: Path, timeout: float = 120.0) -> None:
         """Open a project in the running FL and wait until a window title
         proves FL loaded THAT file (the positive control of fact 5)."""
+        if self.fl is None or not self.fl.running():
+            pytest.fail("the FL this test started is gone; opening a file now would start another")
         subprocess.run(["open", "-a", str(fl_app()), str(path)], check=True)
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -110,5 +105,6 @@ class FLHost:
         pytest.fail(f"{op}{args} never answered ok within {budget:g}s")
 
     def close(self) -> None:
-        flctl.stop(force=True)
+        if self.fl is not None:
+            self.fl.close()
         self.ctl.close()

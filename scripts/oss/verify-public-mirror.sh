@@ -116,9 +116,12 @@ fi
 begin_check  # native build and ctest
 if [[ ! -d "$checkout/native/sdk" ]] && ! bash "$checkout/native/scripts/fetch_sdk.sh" >/dev/null 2>&1; then
   record_failure "native build and ctest: the FL Studio SDK could not be fetched (native/scripts/fetch_sdk.sh); configure with -DFL_SDK_DIR=/path/to/licensed-sdk"
-elif ! (cmake -S "$checkout/native" -B "$work_dir/native-build" && cmake --build "$work_dir/native-build" -j 8 && ctest --test-dir "$work_dir/native-build" --output-on-failure); then
+elif ! (cmake -S "$checkout/native" -B "$work_dir/native-build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 && cmake --build "$work_dir/native-build" -j 8 && ctest --test-dir "$work_dir/native-build" --output-on-failure); then
   record_failure "native build or ctest failed"
 else
+  mac_bridge="$work_dir/native-build/FL MCP Bridge_x64.dylib"
+  bash "$repo_dir/scripts/oss/check-macos-bridge.sh" "$mac_bridge" ||
+    record_failure "the Mac Bridge does not run on macOS 14 on both processors, or that could not be checked"
   export FLMCP_BRIDGE_CLI="$work_dir/native-build/bridge_spool_cli"
   if [[ -x "$FLMCP_BRIDGE_CLI" ]]; then
     echo "PASS: native build and ctest"
@@ -242,5 +245,6 @@ fi
 [[ "$status" == PASS ]] || exit 1
 if [[ -n ${OSS_VERIFIED_DIST:-} ]]; then
   [[ ! -e "$OSS_VERIFIED_DIST" ]] || { echo "refusing to replace existing distribution" >&2; exit 2; }
+  cp "$mac_bridge" "$work_dir/release/fl-mcp-bridge-macos-universal.dylib"
   mv "$work_dir/release" "$OSS_VERIFIED_DIST"
 fi

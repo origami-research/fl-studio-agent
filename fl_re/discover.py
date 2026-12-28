@@ -178,7 +178,7 @@ def _build_transport():
     allocates ids - that is Transport's job (the #58 exactly-once id space) -
     so each discovery Command runs through transport.command() (validation +
     sequence id) before request()."""
-    from fl_mcp.core.carriers.spool import SpoolCarrier
+    from fl_mcp.core.carriers.spool import SpoolCarrier, spool_roots
     from fl_mcp.core.transport import Transport
 
     class _PassTransport:
@@ -190,7 +190,8 @@ def _build_transport():
         def request(self, cmd, timeout):  # pragma: no cover - real carrier needs FL
             return self._transport.request(self._transport.command(cmd.op, **cmd.args), timeout)
 
-    return _PassTransport(Transport([SpoolCarrier()]))
+    mailbox = SpoolCarrier(spool_roots)
+    return _PassTransport(Transport([mailbox], mailbox))
 
 
 def _default_dylib() -> Path:

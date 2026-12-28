@@ -2,7 +2,7 @@
 
 It builds the same session the MCP server builds (same environment, same
 defaults), so a box install can prove what a later ``fl-studio-agent`` will see without
-an MCP client. Exit 0 only when every plane is connected.
+an MCP client. Exit 0 only when FL's controller and the Bridge both answer.
 """
 
 from __future__ import annotations
@@ -45,6 +45,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="print JSON (the default)")
     parser.add_argument("--trace", action="store_true",
                         help="probe the first live read and emit a path-free connection trace instead of the normal report")
+    parser.add_argument("--connect", action="store_true",
+                        help="add the FL MCP Bridge to the open song when it lacks one, then report")
     options = parser.parse_args(argv)
 
     # Help, version checks and argument errors must never probe the live host.
@@ -56,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if options.trace:
             return _trace(session)
-        report = session.doctor()
+        report = session.connect() if options.connect else session.doctor()
     finally:
         session.close()
     print(report.model_dump_json())

@@ -19,6 +19,7 @@ from fl_mcp.core.carriers.udp import (
     UdpCarrier,
     discover,
 )
+from fl_mcp.errors import ToolError
 from fl_mcp.schemas import SpoolCommand, SpoolResponse
 
 
@@ -30,7 +31,7 @@ def fake_bridge(tmp_path: Path):
 
 
 def carrier_for(bridge: FakeBridge) -> UdpCarrier:
-    carrier = UdpCarrier(bridge.roots)
+    carrier = UdpCarrier(lambda: bridge.roots)
     assert carrier.is_live()  # endpoint + pong: the carrier connects itself
     return carrier
 
@@ -43,9 +44,10 @@ def test_discover_returns_none_without_port_file(tmp_path: Path) -> None:
     assert discover([tmp_path]) is None
 
 
-def test_discover_ignores_malformed_port_file(tmp_path: Path) -> None:
+def test_discover_never_reads_a_malformed_port_file_as_no_bridge(tmp_path: Path) -> None:
     (tmp_path / PORT_FILE).write_text(json.dumps({"port": 70000, "token": "short"}))
-    assert discover([tmp_path]) is None
+    with pytest.raises(ToolError, match=PORT_FILE):
+        discover([tmp_path])
 
 
 def test_discover_reads_endpoint(fake_bridge: FakeBridge) -> None:
@@ -92,14 +94,14 @@ def test_retransmit_recovers_a_dropped_datagram(fake_bridge: FakeBridge) -> None
     assert {c["id"] for c in with_id} == {1}  # same command, same id
 
 
-def test_timeout_raises_the_note_planes_retryable_error(fake_bridge: FakeBridge) -> None:
+def test_timeout_never_says_to_repeat_the_command(fake_bridge: FakeBridge) -> None:
     carrier = carrier_for(fake_bridge)
     fake_bridge.silent = True
     carrier.send(ping_cmd(1))
     with pytest.raises(errors.ToolError) as excinfo:
         carrier.await_response(1, timeout=0.3)
     assert excinfo.value.category == "note_plane_unavailable"
-    assert excinfo.value.retryable
+    assert not excinfo.value.retryable
 
 
 def test_acks_with_a_wrong_token_are_ignored(fake_bridge: FakeBridge) -> None:
@@ -122,7 +124,7 @@ def test_oversized_command_is_refused_toward_the_file_spool(fake_bridge: FakeBri
 
 def test_is_live_true_when_the_bridge_pongs(fake_bridge: FakeBridge) -> None:
     # THE carrier decision (R4 B3-1): a live endpoint means UDP, end to end.
-    carrier = UdpCarrier(fake_bridge.roots)
+    carrier = UdpCarrier(lambda: fake_bridge.roots)
     assert carrier.is_live() is True
     carrier.send(ping_cmd(1))
     assert carrier.await_response(1, timeout=2.0).ok
@@ -130,7 +132,7 @@ def test_is_live_true_when_the_bridge_pongs(fake_bridge: FakeBridge) -> None:
 
 
 def test_is_live_false_without_an_endpoint(tmp_path: Path) -> None:
-    assert UdpCarrier([tmp_path]).is_live() is False
+    assert UdpCarrier(lambda: [tmp_path]).is_live() is False
 
 
 def test_is_live_false_when_the_endpoint_is_stale(tmp_path: Path) -> None:
@@ -138,7 +140,7 @@ def test_is_live_false_when_the_endpoint_is_stale(tmp_path: Path) -> None:
     # freshness is the round trip, not the file (R4 B2-7).
     bridge = FakeBridge(tmp_path / "root", silent=True)
     try:
-        assert UdpCarrier(bridge.roots, ping_timeout=0.3).is_live() is False
+        assert UdpCarrier(lambda: bridge.roots, ping_timeout=0.3).is_live() is False
     finally:
         bridge.close()
 

@@ -11,17 +11,21 @@ known good, and automation is accepted only when FL plays it back as asked.
 from __future__ import annotations
 
 import itertools
+import shutil
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from session_fakes import HELLO, FakeControl, make_session, snapshot_answer
+from session_fakes import HELLO, FakeControl, bars, live_untargeted_bridge, make_session, snapshot_answer
 
-from fl_mcp import budget, errors, sdk
+from fl_mcp import budget, errors, flp, scene, sdk
 from fl_mcp.actions import ActionLog
-from fl_mcp.schemas import AutomationPoint, PatternInfo, PlacedClip
+from fl_mcp.schemas import AutomationPoint, Note, PatternInfo, PlacedClip, Target
 from fl_mcp.session import WriteRejected
 from fl_mcp.session import arrangement as arrangement_mod
+from fl_mcp.session.notes import all_notes
+from fl_mcp.template import template_path
 
 pytestmark = pytest.mark.usefixtures("known_install")
 
@@ -40,6 +44,7 @@ class FakeSong:
         self.jobs: list[dict[str, Any]] = []
         self.active: dict[int, list[int]] = {}  # start tick -> tracks FL reports playing there
         self.new_tracks: tuple[int, ...] = ()
+        self.first_note = 0.0  # beats into a clip: FL reports its track only as that note sounds
         self.events = 3
         self.playback_offset = 0.0
         self.playback_lag = 0  # ticks: FL plays the value it recorded this much earlier
@@ -59,7 +64,10 @@ class FakeSong:
             status["events"] = self.events
             status["gaps"] = list(self.gaps)
             return status
-        status["tracks"] = list(self.active.get(spec["start"] - 2, []))
+        status["tracks"] = [
+            track for clip, tracks in self.active.items() for track in tracks
+            if spec["start"] - PPQ // 10 <= clip + self.first_note * PPQ <= spec["start"] + spec["length"] + PPQ // 4
+        ]
         record = next((j for j in reversed(self.jobs) if j["mode"] == "record" and j["start"] == spec["start"]), None)
         rows = []
         if record and spec.get("target"):
@@ -92,6 +100,7 @@ class FakeSong:
             "state.snapshot": lambda args: snapshot_answer(CHANNELS),
             "mixer.getCurrentTempo": lambda args: 120000,
             "general.getRecPPQ": lambda args: PPQ,
+            **bars(PPQ),
             "patterns.patternMax": lambda args: 999,
             "patterns.patternCount": lambda args: len(self.lengths),
             "patterns.patternNumber": lambda args: self.selected,
@@ -121,11 +130,15 @@ def _line(points: list[list[float]], tick: float) -> float:
 
 
 @pytest.fixture
-def song(monkeypatch):
-    monkeypatch.setattr(arrangement_mod, "require_record_question_off", lambda: None)
+def song(monkeypatch, tmp_path):
+    monkeypatch.setattr(arrangement_mod, "require_record_question_off", lambda version: None)
     fake = FakeSong()
     control = FakeControl(hello=HELLO, handlers=fake.handlers())
-    session, _ = make_session(control=control)
+    project = tmp_path / "opened.flp"
+    shutil.copyfile(template_path(), project)  # a readable song
+    monkeypatch.setattr(scene, "clips_from_project", lambda _: [])  # with an empty playlist
+    live_untargeted_bridge(monkeypatch, tmp_path)
+    session, _ = make_session(control=control, project=project)
     return fake, session, control
 
 
@@ -178,6 +191,7 @@ def test_a_patterns_clips_go_in_from_the_last_bar_back(song):
     # FL adds a pattern's clip only before its first clip (live), so 17 must go in before 1.
     fake, session, _ = song
     fake.names[2], fake.lengths[2] = "Chorus", 32
+    fake.new_tracks = (6,)
 
     clips = session.place("Chorus", [1, 17])
 
@@ -189,6 +203,7 @@ def test_a_patterns_clips_go_in_from_the_last_bar_back(song):
 def test_a_bar_after_the_patterns_first_clip_is_refused_before_anything_records(song):
     fake, session, _ = song
     fake.names[2], fake.lengths[2] = "Chorus", 32
+    fake.new_tracks = (6,)
     session.place("Chorus", [9])
     before = len(fake.jobs)
 
@@ -209,7 +224,7 @@ def test_a_clips_track_is_the_one_fl_newly_reports_playing(song):
     (clip,) = session.place("Chorus", [9])
 
     assert clip == PlacedClip(pattern=2, name="Chorus", bar=9, beats=8.0, track=5)
-    assert session._placed == [clip], "the playlist read adds what FL added this session"
+    assert session._placed == [(clip, 32)], "the playlist read adds what FL added this session"
 
 
 def test_a_partial_placement_identifies_earlier_bars_and_does_not_invite_replay(song):
@@ -226,11 +241,11 @@ def test_a_partial_placement_identifies_earlier_bars_and_does_not_invite_replay(
         session.place(1, [3, 5, 9])
     assert not refused.value.retryable and "fl.playlist" in refused.value.fix
     assert "bar 5" in refused.value.message and "9" in refused.value.message
-    assert [c.bar for c in session._placed] == [9]
+    assert [c.bar for c, _ in session._placed] == [9]
     assert len(records(fake)) == 2
 
 
-def test_lost_playback_after_recording_keeps_a_tentative_clip(song):
+def test_lost_playback_after_recording_leaves_the_clip_unconfirmed(song):
     fake, session, control = song
 
     def status(args):
@@ -243,10 +258,20 @@ def test_lost_playback_after_recording_keeps_a_tentative_clip(song):
     with pytest.raises(WriteRejected) as refused:
         session.place(1, [9])
     assert not refused.value.retryable
-    assert [(c.bar, c.track) for c in session._placed] == [(9, None)]
-    with pytest.raises(errors.ToolError, match="first clip"):
-        session.place(1, [9])
-    assert len(records(fake)) == 1
+    assert session._placed == []
+    assert_unconfirmed_at_bar_9(session)
+
+
+def assert_unconfirmed_at_bar_9(session):
+    """FL may have the clip, so no read says the bar is empty until FL saves the song."""
+    (clip,) = session.playlist()
+    assert (clip.pattern, clip.start, clip.confirmed) == (1, 32.0, False)
+    start, unchecked = session.first_clip_beat(1)
+    assert start is None and "bar 9 was never confirmed" in unchecked, "and it does not refuse a retry"
+    session.project.write_bytes(session.project.read_bytes() + b"\0")
+    session.control.saves += 1
+    session.control.report()
+    assert session.playlist() == [], "the saved file says what the song holds"
 
 
 @pytest.mark.parametrize(("stage", "value"), [
@@ -269,7 +294,8 @@ def test_placement_needs_valid_playback_and_event_evidence(song, stage, value):
         session.place(1, [5])
     assert not refused.value.retryable
     assert len(records(fake)) == int(stage != "before")
-    assert all(clip.track is None for clip in session._placed)
+    assert session._placed == []
+    assert [c.confirmed for c in session.playlist()] == [False] * (stage != "before")
 
 
 def test_a_placement_fl_recorded_nothing_for_raises(song):
@@ -279,6 +305,7 @@ def test_a_placement_fl_recorded_nothing_for_raises(song):
 
     with pytest.raises(WriteRejected, match="recorded nothing at bar 5"):
         session.place("Chorus", [5])
+    assert session.playlist() == [], "FL recorded nothing, so it added nothing"
 
 
 def test_a_job_fl_stops_raises_its_reason(song):
@@ -298,7 +325,7 @@ def test_recording_cannot_succeed_with_a_missing_or_invalid_receipt(song, job):
     control.handlers["ctl.cancel"] = lambda _: None
     with pytest.raises(WriteRejected, match="job number") as refused:
         session.place(1, [1])
-    assert not refused.value.retryable and session.first_clip_beat(1) is None
+    assert not refused.value.retryable and session.first_clip_beat(1)[0] is None
     assert [op for op, _ in control.calls].count("ctl.cancel") == 1
 
 
@@ -327,7 +354,7 @@ def test_placing_refuses_while_fl_would_ask_what_to_record(monkeypatch, platform
 
     # Exercise the record-question path without changing the installation under the session.
     monkeypatch.setattr(arrangement_mod, "sys", SimpleNamespace(platform=platform))
-    monkeypatch.setattr(install, "fl_settings", lambda section: {})
+    monkeypatch.setattr(install, "fl_settings", lambda section, major: {})
     fake = FakeSong()
     fake.names[2], fake.lengths[2] = "Chorus", 32
     session, _ = make_session(control=FakeControl(hello=HELLO, handlers=fake.handlers()))
@@ -336,6 +363,27 @@ def test_placing_refuses_while_fl_would_ask_what_to_record(monkeypatch, platform
         session.place("Chorus", [5])
     assert "Don't show this in the future" in raised.value.fix
     assert fake.jobs == []
+
+
+def test_placing_reads_the_record_question_of_the_fl_being_controlled(monkeypatch):
+    """Issue #479: the newest installed FL had answered its question; the older one running had not."""
+    import fl_mcp.fl.install as install
+
+    monkeypatch.setattr(arrangement_mod, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(install, "sys", SimpleNamespace(platform="win32"))
+    keys = {r"Software\Image-Line\FL Studio 26\RMC": {"PopupRec": "1"}}
+    monkeypatch.setattr(install, "CurrentUserRegistry", lambda: SimpleNamespace(values=lambda path: keys.get(path, {})))
+    fake = FakeSong()
+    fake.names[2], fake.lengths[2] = "Chorus", 32
+    older = HELLO.model_copy(update={"fl_version": (25, 2, 5, 5319)})
+    session, _ = make_session(control=FakeControl(hello=older, handlers=fake.handlers()))
+
+    with pytest.raises(errors.ToolError, match="asks what to record"):
+        session.place("Chorus", [5])
+    assert fake.jobs == []
+
+    keys[r"Software\Image-Line\FL Studio 25\DSTITF"] = {"PopupRec": "1"}  # where FL 2025 writes the answer
+    arrangement_mod.require_record_question_off((25, 2, 5, 5319))
 
 
 # -- automation -------------------------------------------------------------------------
@@ -534,15 +582,65 @@ def test_a_new_pattern_automates_itself_and_again_over_the_same_bar(song):
     assert again.pattern.number == first.pattern.number
 
 
-@pytest.mark.parametrize("tracks", [(), (2, 5)])
-def test_recorded_events_alone_cannot_confirm_a_placement(song, tracks):
+def test_recorded_events_alone_cannot_confirm_a_placement(song):
     fake, session, _ = song
-    fake.new_tracks = tracks
-    clips = session.place(1, [9])
-    assert clips[0].track is None
-    log = ActionLog()
-    log.called("place", {}, clips)
-    assert log.sentences() == ["FL did not confirm the placement of Pattern 1 at bar 9"]
+    fake.new_tracks = ()
+
+    with pytest.raises(errors.ToolError, match="played no new clip of Pattern 1 at bar 9"):
+        session.place(1, [9])
+    assert session._placed == []
+    assert_unconfirmed_at_bar_9(session)
+
+
+def test_a_trial_save_does_not_say_whether_an_unconfirmed_clip_is_there(song, monkeypatch):
+    _, session, _ = song
+    with pytest.raises(WriteRejected):
+        session.place(1, [9])
+    read = flp.read
+    monkeypatch.setattr(flp, "read", lambda path, **given: replace(read(path, **given), trial_saved=True))
+    session.project.write_bytes(session.project.read_bytes() + b"\0")
+
+    assert [c.bar for c, _ in session.unconfirmed_clips()] == [9]
+
+
+def test_a_clip_confirmed_on_a_retry_is_listed_once(song):
+    fake, session, _ = song
+    with pytest.raises(WriteRejected):
+        session.place(1, [9])
+    fake.new_tracks = (5,)
+
+    session.place(1, [9])
+
+    assert [(c.start, c.track, c.confirmed) for c in session.playlist()] == [(32.0, 5, True)]
+
+
+def test_a_clip_heard_on_two_new_tracks_has_no_track(song):
+    fake, session, _ = song
+    fake.new_tracks = (2, 5)
+
+    assert session.place(1, [9])[0].track is None
+
+
+@pytest.mark.parametrize("known", [True, False])
+@pytest.mark.parametrize("first_note", [0.0, 0.1, 1.0, 2.5, 3.75])
+def test_a_clip_is_confirmed_wherever_its_first_note_falls(song, first_note, known):
+    """Notes fl does not know are not notes at the start of the clip."""
+    fake, session, control = song
+    fake.new_tracks, fake.first_note = (5,), first_note
+    if known:
+        session.store.record_write(
+            Target(pattern=1, channel=1), [], [Note(key=48, start=first_note, length=0.25)], "replace", "bridge", 1,
+            revision=session.live.file.revision(),
+        )
+    else:
+        control.handlers["state.undo_probe"] = lambda args: {"clean": False}  # since the file, and not by fl
+        session.live.forget()
+        with pytest.raises(errors.NotePlaneUnavailable):
+            all_notes(session, patterns={1})
+
+    assert session.place(1, [9])[0].track == 5
+    end = (8 * 4 + 4) * PPQ
+    assert all(j["start"] + j["length"] <= end for j in fake.jobs if j["mode"] == "play"), "the clip can be the song's last"
 
 
 def test_the_action_sentences_say_what_fl_now_has(song):
@@ -558,6 +656,19 @@ def test_the_action_sentences_say_what_fl_now_has(song):
         "Placed Chorus in the song at bars 1, 9",
         "Automated Bass volume over bars 13-16 in pattern 3",
     ]
+
+
+def test_a_song_whose_clips_cannot_be_read_still_takes_a_clip_and_says_so(song):
+    fake, session, _ = song
+    fake.new_tracks = (5,)
+    session.project.write_bytes(b"torn")
+    log = ActionLog(track_name=session.track_name)
+
+    (clip,) = session.place(1, [3])
+    log.called("place", {"pattern": 1, "bars": [3]}, [clip])
+
+    assert clip.track == 5 and "clips are unknown" in clip.unchecked
+    assert log.sentences()[1].startswith("Earlier clips of this pattern could not be checked.")
 
 
 # -- the SDK's arguments ----------------------------------------------------------------
@@ -583,6 +694,7 @@ def test_automation_points_are_checked_before_fl_records_anything(song, points, 
 def test_place_takes_one_bar_or_several(song):
     fake, session, _ = song
     fake.names[2], fake.lengths[2] = "Chorus", 32
+    fake.new_tracks = (6,)
     fl = sdk.FL(session)
 
     assert [c.bar for c in fl.pattern("Chorus").place(25)] == [25]

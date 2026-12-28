@@ -1,7 +1,7 @@
 # R2: ship the live capabilities we already proved
 
 Research deliverable, 2026-08-30.
-This is the implementation plan that turns the probe verdicts (`native/probe/PROBE_VERDICT_2026-08-30.md`, hereafter VERDICT) and the bridge live write verdict (`native/bridge/BRIDGE_FINDINGS.md`, hereafter FINDINGS; `RUNBOOK_BRIDGE_V2.md`) into shipped product: the bridge as the default note-write lane, a user-action event stream, live state reads, and the retirement of everything those capabilities supersede.
+This is the implementation plan that turns the probe verdicts (`native/probe/PROBE_VERDICT_2026-08-30.md`, hereafter VERDICT) and the bridge live write verdict (`native/bridge/BRIDGE_FINDINGS.md`, hereafter FINDINGS) into shipped product: the bridge as the default note-write lane, a user-action event stream, live state reads, and the retirement of everything those capabilities supersede.
 It is a plan, not code.
 Doctrine (#54) binds every choice here: one canonical path per job, capability detection instead of flags, boundaries verify by readback, and every phase names what it deletes.
 
@@ -183,14 +183,14 @@ The Phase 2 checkpoint machinery (§4.4) narrows the gap by diffing at save even
 ### 3.5 Deletions
 
 - `ENV_BRIDGE`, `_bridge_ready`, the flag prose in `session.py` and `doctor()`.
-- **The pyscript note lane**: `fl-scripts/piano-roll/MCP Write Notes.pyscript` (396 lines), its `install.py` entry, and the doctor's note-plane messaging about it. Doctrine #54 §1 named this deletion's trigger ("delete it when the bridge's live verdict lands") and the verdict landed 2026-08-29/30. The file spool itself STAYS - it is the bridge's fallback carrier and the bulk-payload path (docs/22), no longer a pyscript mailbox. The spool docstring sheds its sandbox-consumer prose (`spool.py:1-28` shrinks to the two-carrier story).
+- **The pyscript note lane**: the hand-run note script (396 lines), its `install.py` entry, and the doctor's note-plane messaging about it. Doctrine #54 §1 named this deletion's trigger ("delete it when the bridge's live verdict lands") and the verdict landed 2026-08-29/30. The file spool itself STAYS - it is the bridge's fallback carrier and the bulk-payload path (docs/22), no longer a pyscript mailbox. The spool docstring sheds its sandbox-consumer prose (`spool.py:1-28` shrinks to the two-carrier story).
 - `doctor()` note-plane branch re-keyed to bridge heartbeat + breaker state instead of pyscript installation.
 
 ### 3.6 Tests and live rung
 
 - Router matrix test: (breaker state x heartbeat freshness x pong x selected-channel match) -> lane, all 16 cells.
 - Differential test extension (`test_bridge_differential.py`): routed write through the real `Spool` + `bridge_spool_cli` confirms receipt `backend="bridge"` and `current_pattern_after`.
-- Live rung (orchestrator-run, RUNBOOK_BRIDGE_V2 style): with channel 0 selected, a pattern-2/channel-0 write goes bridge and FL's current pattern becomes 2; a pattern-2/channel-1 write routes file-lane with the mismatch named in the receipt.
+- Live rung (orchestrator-run): with channel 0 selected, a pattern-2/channel-0 write goes bridge and FL's current pattern becomes 2; a pattern-2/channel-1 write routes file-lane with the mismatch named in the receipt.
 
 ## 4. Phase 2 - the observer / user-action event stream
 
@@ -377,7 +377,7 @@ Per #54 §1, flpkit additionally stays as the verifier and the render path - "be
 | 4 | Phase 2b: `observer.py` + concurrency gates + surfacing; delete wire event machinery + `native/probe/` source | pytest; live rung 4.9; docs/24 rows updated in the same PR (maintenance rule) |
 | 5 | Phase 3: `get_state` + `LiveState` + snapshot recomposition + wire read retirement + `state.names` | differential + live rung 5.4 |
 
-Live rungs follow the RUNBOOK_BRIDGE_V2 pattern: orchestrator-executed in a supervised window; repo agents never drive FL.
+Live rungs are orchestrator-executed in a supervised window; repo agents never drive FL.
 
 Dependencies on other research areas, by name:
 

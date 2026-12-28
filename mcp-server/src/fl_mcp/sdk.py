@@ -18,7 +18,7 @@ import re
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated, Any, Literal, overload
+from typing import Annotated, Any, Literal, NoReturn, overload
 
 import numpy as np
 from pydantic import (
@@ -31,7 +31,18 @@ from pydantic import (
     model_validator,
 )
 
-from fl_mcp import arranging, errors, guides, listening, mix_preview, sample_files, sample_preview, scene, sfx
+from fl_mcp import (
+    arranging,
+    errors,
+    flp,
+    guides,
+    listening,
+    mix_preview,
+    sample_files,
+    sample_preview,
+    scene,
+    sfx,
+)
 from fl_mcp.arranging import Section
 from fl_mcp.audio import analyze_samples, compare_samples, read_wav
 from fl_mcp.contract import SceneNotesResult, SceneSummary
@@ -74,7 +85,7 @@ from .schemas import (
     Target,
     WriteResult,
 )
-from .session import FLSession, create_session
+from .session import FLSession, controls, create_session
 from .sfx import SoundEffect
 from .sounds import SEARCH_LIMIT_MAX, is_library_path, is_preset_path
 from .store import diff_notes, roll_revision
@@ -281,16 +292,6 @@ def _audio_payload(file: Path, session: object) -> bytes | Path:
     return file.resolve() if getattr(session, "carries_audio_paths", False) else file.read_bytes()
 
 
-class Draft:
-    """The handle fl.draft() gives: keep() keeps the block's changes."""
-
-    kept = False
-
-    def keep(self) -> None:
-        """Keep every change made in the block."""
-        self.kept = True
-
-
 class Arrangement:
     """A snapshot of the selected notes. Print it for the bar ranges and activity."""
 
@@ -320,7 +321,7 @@ class Arrangement:
     def place(self, bar: int) -> list[PlacedClip]:
         """Append the plan at a bar after all known clips. Creates and places one
         editable pattern per section, using the original channels. Returns the clips
-        as Pattern.place does. A track of None means FL did not confirm that clip.
+        as Pattern.place does.
 
         Use a project copy. FL can save during note writes, earlier writes remain
         if a later one fails, and fl cannot undo clip placement. Save any manual
@@ -511,7 +512,7 @@ class FL:
         """The playlist's clips, read as fl's own description says: those in the song FL
         opened, then those added this session with Pattern.place, Pattern.automate and
         fl.playlist.place: track (None when FL did not report it), start and length in beats,
-        and the pattern (or audio channel) each plays. fl.playlist.place(sound, bars) adds an
+        the pattern (or audio channel) each plays, and confirmed (False: it may not be there). fl.playlist.place(sound, bars) adds an
         audio file as a clip."""
         return Playlist(self)
 
@@ -589,7 +590,7 @@ class FL:
     ) -> Arrangement:
         """Plan sections from existing piano rolls without writing to FL. Supply a
         pattern or a list as for fl.pattern. They start together and repeat at their
-        own lengths in four-beat bars. This uses notes only, without playlist offsets,
+        own lengths, counted in whole bars of the time signature. This uses notes only, without playlist offsets,
         audio clips or automation.
 
         Each section is a dict with name and bars. Optional keys:
@@ -608,6 +609,7 @@ class FL:
         channels = self._session.channel_names()
         planned = arranging.plan(
             sources, sections, self._session.scene_rolls, lambda ref: self._resolve_channel(ref, channels).index,
+            controls.pattern_bar_beats(self._session),
         )
         return Arrangement(self, planned, channels)
 
@@ -728,6 +730,7 @@ class FL:
         """Hear an instrument preset before using it: load it on the Audition channel, play
         ``notes`` (default: a two-bar phrase from C3 to a C major chord) on that channel
         alone, and record it to ``output``; the Audition channel's notes are put back.
+        Needs a licensed FL and a song saved before: refused, with nothing changed, without them.
         Returns the Render (read it with fl.read_wav). Takes about the phrase's length in
         real time, plus loading the plugin. A sample needs no audition: fl.read_wav(sound).
         """
@@ -752,7 +755,7 @@ class FL:
         """Play the song and record the mix to ``output``: how to hear your edits.
         It plays in real time, so it takes about as long as what it records.
 
-        ``bars``/``start_bar`` record only those bars (four beats a bar; the default is
+        ``bars``/``start_bar`` record only those bars of the song's time signature (the default is
         the whole song). ``solo`` channels are the only ones heard; ``mute`` channels
         are silenced; channels as for fl.channel. FL's channel mutes are put back after.
         Returns a Render: the WAV's Path, so fl.read_wav(r) reads it, with r.span saying
@@ -858,8 +861,8 @@ class FL:
     def replace_samples(self, replacements: dict[str | int, Sound | str | Path]) -> list[ChannelSound]:
         """Swap samples on existing sampler channels, keeping their notes and routing.
         Map channel names or indices to library samples or workspace files.
-        All names and audio are checked before loading. A refused load triggers
-        fl.draft rollback subject to FL's undo limits. Returns FL's load readbacks.
+        All names and audio are checked before loading. If FL refuses one, the samples
+        loaded before it stay, and the error names them. Returns FL's load readbacks.
         """
         if not replacements:
             return []
@@ -873,9 +876,14 @@ class FL:
                 raise ValueError("Choose samples for the replacements")
             self.sample(sound)
             plan[channel.index] = (channel, sound)
-        with self.draft() as draft:
-            result = [ch.load(sound) for ch, sound in plan.values()]
-            draft.keep()
+        result: list[ChannelSound] = []
+        for index, (channel, sound) in plan.items():
+            try:
+                result.append(channel.load(sound))
+            except errors.ToolError as exc:
+                if not result:
+                    raise
+                raise errors.partly_done(exc, f"channel {index}", [f"channel {done}" for done in list(plan)[:len(result)]]) from exc
         return result
 
     def collect_samples(
@@ -892,7 +900,7 @@ class FL:
         path = Path(project) if project is not None else None
         refs = {}
         if path is not None:
-            refs = sample_files.project_refs(path)
+            refs = sample_files.project_refs(flp.read(path))
         elif samples is None:
             refs = self._session.sample_references()
         return sample_files.collect(dict(samples or {}), self._audio_file, refs, path)
@@ -1041,40 +1049,15 @@ class FL:
         """
         return self._session.check(start_bar, bars)
 
-    def undo(self) -> None:
-        """Take back your last change to the song: one fl call, however many steps FL made for
-        it, and again for the one before. Note writes, a cleared track, a placed audio clip and a
-        loaded sound go back through FL's own undo; levels, routing, sends, the tempo and plugin
-        parameters are written back to the value they replaced. FL has no undo for a placed
-        pattern clip, an added channel, an added effect or a new pattern: fl.undo raises and
-        changes nothing when one of the first three is in the way (a new pattern leaves no step
-        for fl to see, so undo leaves it), so set those back yourself. Renders and checks changed
-        nothing, so undo goes past them. FL keeps 100 steps, and a solo render uses dozens. Raises
-        when you have changed nothing, or when someone edited in FL's own windows since."""
-        self._session.undo()
+    def undo(self) -> NoReturn:
+        """Not available: always raises, and changes nothing. FL does not say whether its last change
+        was yours or the user's. To take a change back, the user presses Undo in FL."""
+        raise errors.cannot_take_back("fl.undo")
 
-    @contextmanager
-    def draft(self) -> Iterator[Draft]:
-        """Try changes and take them back when the block ends, unless you keep them::
-
-            with fl.draft() as d:
-                fl.channel("Lead").load(preset)
-                fl.pattern(2).track("Lead").write(notes)
-                fl.render("try.wav", bars=2)   # listen to the draft
-                if good:
-                    d.keep()
-
-        Every change made inside is taken back as fl.undo takes back each, also when the
-        block raises; ``d.keep()`` keeps them all. Renders inside the block play the draft.
-        It raises on exit, taking back nothing, when the block made a change fl.undo cannot
-        revert."""
-        mark = self._session.undo_mark()
-        kept = Draft()
-        try:
-            yield kept
-        finally:
-            if not kept.kept:
-                self._session.undo(to=mark)
+    def draft(self) -> NoReturn:
+        """Not available: always raises, before anything in its block runs, for the reason fl.undo gives.
+        Try new notes in a new pattern."""
+        raise errors.cannot_take_back("fl.draft")
 
     def guide(self, name: str | None = None) -> None:
         """Optional reference notes on techniques and this environment: with no name, print
@@ -1395,7 +1378,9 @@ class Pattern(PatternInfo):
 
         Change fields or use copies such as rolls[0] = theory.transpose(rolls[0], 12).
         Use Track.write() to add, remove or reorder notes. All changes are checked before
-        writing. Writes are sequential. If FL refuses one, earlier writes remain in FL.
+        writing. Writes are sequential. If FL refuses one, earlier writes remain in FL and the
+        error names them. A trial FL can replace one roll at most, so changing more is refused first.
+        Notes keep the settings Track.write's "replace" keeps.
         """
         before = self._rolls()
         rolls = PatternNotes(self, before)
@@ -1424,8 +1409,16 @@ class Pattern(PatternInfo):
         for target, _, _, _ in pending:
             if current.get(target.channel) != before[target.channel]:
                 raise ValueError(f"Channel {target.channel} changed during the edit. Read it again.")
+        if len(pending) > 1:
+            self._fl._session.check_overwrites()
         for index, (target, batch, mode, check) in enumerate(pending):
-            result = self._fl._session.write_notes(target, batch, mode, check)
+            try:
+                result = self._fl._session.write_notes(target, batch, mode, check)
+            except errors.ToolError as exc:
+                if not index:
+                    raise
+                done = [f"channel {t.channel}" for t, *_ in pending[:index]]
+                raise errors.partly_done(exc, f"channel {target.channel}", done) from exc
             if result.total != len(batch):
                 raise ValueError(
                     f"Stopped at pattern {self.number}, channel {target.channel}. "
@@ -1449,8 +1442,8 @@ class Pattern(PatternInfo):
         """Clear the notes of every track in this pattern, as write([], mode="replace") does for one, so
         its clips play no notes. The clips and the pattern stay: fl cannot remove either.
         Automation that Pattern.automate recorded in the pattern stays too; to cancel it, automate
-        the same pattern and span again with the control's original value. Returns one
-        WriteResult per track cleared."""
+        the same pattern and span again with the control's original value. Refused where
+        Track.write refuses to replace. Returns one WriteResult per track cleared."""
         return self._fl._session.clear_pattern(self)
 
     def rename(self, name: str) -> Pattern:
@@ -1468,9 +1461,8 @@ class Pattern(PatternInfo):
         before its first clip, so a later bar for a pattern already in the song is
         refused (place a copy from fl.new_pattern(name, copy_of=...) there instead).
         FL plays a moment from each bar to add it, and leaves song mode on so a render
-        plays the song. fl cannot move or remove a clip. Returns each clip with the track
-        FL newly reports playing at that bar; track None means FL reported none, so that
-        clip is not confirmed (FL reports only some clips of notes)."""
+        plays the song. fl cannot move or remove a clip. Returns each clip with its track.
+        FL shows a clip only by playing its notes: where fl sees none, this raises."""
         try:
             args = _BarsArgs(bars=bars if isinstance(bars, int) else list(bars))
         except ValidationError as exc:
@@ -1544,15 +1536,20 @@ class Track:
     def write(self, notes: Sequence[NoteInput], mode: NoteWriteMode = "merge") -> WriteResult:
         """Write to this channel in this pattern. "merge" adds notes. "replace" replaces only this roll.
 
-        When editing a saved song on disk, replacing this roll with notes read from it
-        keeps their fine pitch, release and other settings. Edit the notes directly
-        or use model_copy(). Live writes and fresh notes carry only Note fields.
+        "replace" with notes read from this roll keeps what Note has no field for: slides,
+        portamento, mute, fine pitch, release, filter and repeats. FL renumbers note groups. A
+        new Note, or one copied to another roll or merged, gets FL's defaults for these.
 
-        Replacing with notes from this roll checks the whole roll against the
-        saved or confirmed version you read. For fresh notes or an empty list,
-        read with t.notes() and replace on the same t to get that check on your
-        next write. Save manual edits in FL to make them visible. After a channel
-        or pattern rename, get the track again before writing.
+        "replace" is refused when the roll is not as you last read or wrote it, so an edit
+        the user made since is never lost: read the notes again, then replace. A trial FL
+        cannot save, so there a roll with notes can be replaced or cleared only in a song that
+        was saved with FL MCP in it, before its first change, yours included. In a song never
+        saved it cannot be.
+        Merge and new patterns still work. After a channel or pattern rename, get the track
+        again before writing.
+
+        A licensed FL saves the song before a replace, and after every write to check it. Each
+        save holds what the user has changed by then too.
 
         Returns how many notes were written and the track's total afterwards.
         The notes are in FL when this returns: read them back with notes(),

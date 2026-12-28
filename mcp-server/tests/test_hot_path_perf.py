@@ -19,7 +19,7 @@ from fl_mcp.schemas import ChannelRef, ChannelSound, PatternInfo
 from fl_mcp.session.link import HELLO_FRESH_SECONDS, ControlResponse
 
 
-def test_hello_skips_redundant_ping_after_recent_sysex_and_resets_on_failure_or_close():
+def test_hello_skips_a_redundant_question_after_recent_sysex_and_resets_on_failure_or_close():
     now = [100.0]
     control = FakeControl(
         hello=HELLO,
@@ -32,26 +32,26 @@ def test_hello_skips_redundant_ping_after_recent_sysex_and_resets_on_failure_or_
     )
     session, _ = make_session(control=control, clock=lambda: now[0])
 
-    # Initial probe sends a ping, and the composite read stamps _last_ok_at.
-    assert session.link.hello() is HELLO
+    # Initial probe asks FL who it is, and the composite read stamps _last_ok_at.
+    assert session.link.hello() == HELLO
     assert session.patterns() == [PatternInfo(number=1, name="Pattern 1", beats=4.0)]
-    assert [op for op, _ in control.calls] == ["ping", "state.patterns"]
+    assert control.frames == ["ctl.hello", "ctl.bound"]
 
-    # Within HELLO_FRESH_SECONDS, repeat probes reuse the confirmed hello with 0 extra pings.
+    # Within HELLO_FRESH_SECONDS, repeat probes reuse the confirmed hello with no extra question.
     now[0] += HELLO_FRESH_SECONDS * 0.5
-    assert session.link.hello() is HELLO
-    assert [op for op, _ in control.calls] == ["ping", "state.patterns"]
+    assert session.link.hello() == HELLO
+    assert control.frames == ["ctl.hello", "ctl.bound"]
 
-    # Force=True or expiry re-probes via ping.
-    assert session.link.hello(force=True) is HELLO
-    assert [op for op, _ in control.calls] == ["ping", "state.patterns", "ping"]
+    # Force=True or expiry asks again.
+    assert session.link.hello(force=True) == HELLO
+    assert control.frames == ["ctl.hello", "ctl.bound", "ctl.hello"]
 
-    # Any failed request clears freshness so the very next hello() pings immediately.
+    # Any failed request clears freshness so the very next hello() asks immediately.
     control.handlers["bad.op"] = lambda args: ControlResponse(id=9, ok=False, err="boom")
     with pytest.raises(errors.ToolError):
         session.link.call("bad.op")
-    assert session.link.hello() is HELLO
-    assert [op for op, _ in control.calls] == ["ping", "state.patterns", "ping", "bad.op", "ping"]
+    assert session.link.hello() == HELLO
+    assert control.frames == ["ctl.hello", "ctl.bound", "ctl.hello", "ctl.bound", "ctl.hello"]
 
     # Closing resets cached hello state.
     session.link.close()
@@ -129,6 +129,17 @@ def test_persistent_kernel_writer_handles_burst_rpcs_and_local_audio_end_to_end(
     received_audio: list[bytes] = []
 
     class _BurstSession:
+        live = SimpleNamespace(begin_run=lambda **_: None, was_read=lambda: None)
+
+        def ticking_song(self) -> None:
+            return None
+
+        def follow_song(self, asked_in: str | None) -> None:
+            pass
+
+        def stay_in_song(self) -> bool:
+            return False
+
         def track_name(self, index: int) -> str:
             return f"Ch {index}"
 

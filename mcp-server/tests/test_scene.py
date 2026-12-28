@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 from sdk_fakes import StudioFake
-from session_fakes import FIVE_CHANNEL_PROJECT, HELLO, FakeControl, make_session
+from session_fakes import FIVE_CHANNEL_PROJECT, HELLO, FakeControl, live_untargeted_bridge, make_session
 
 from fl_mcp import errors, scene, sdk
 from fl_mcp.contract import SceneSummary
@@ -312,9 +312,10 @@ def test_the_scene_raises_rather_than_read_the_saved_song_when_fl_does_not_answe
     assert "dialog" in raised.value.fix
 
 
-def test_the_scene_raises_when_fl_stops_answering_partway():
+def test_the_scene_raises_when_fl_stops_answering_partway(monkeypatch, tmp_path):
     """No part of the scene is left out or filled in: FL answered the channels, then not the
     patterns, and the whole scene raises."""
+    live_untargeted_bridge(monkeypatch, tmp_path)
     session, _ = make_session(control=FakeControl(hello=HELLO, handlers={"state.snapshot": lambda args: SNAPSHOT}),
                               project=FIVE_CHANNEL_PROJECT)
 
@@ -337,8 +338,9 @@ def test_channels_and_tempo_are_never_read_from_the_saved_song():
         assert raised.value.category == "control_plane_unavailable", read
 
 
-def test_a_failure_other_than_fl_not_answering_still_raises():
+def test_a_failure_other_than_fl_not_answering_still_raises(monkeypatch, tmp_path):
     """FL refusing a read is its own error, not "FL did not answer"."""
+    live_untargeted_bridge(monkeypatch, tmp_path)
     session, _ = make_session(control=FakeControl(hello=HELLO, handlers={"state.snapshot": lambda args: SNAPSHOT}),
                               project=FIVE_CHANNEL_PROJECT)
 

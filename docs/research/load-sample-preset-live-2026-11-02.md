@@ -33,7 +33,7 @@ Loading a plugin took 2.2 to 3.2 seconds before the Bridge acknowledged; a sampl
 - **Index, the call's "mode"**, does nothing: FL's handler never reads it on either platform, and 0, 1, 2 and -1 loaded alike live.
   The Bridge passes 0.
 - **The channels:** FL loads into every selected channel.
-  The engine selects exactly the target with the controller's `select_channels` and reads FL's selection back: `channels.selectedChannel(1, 0)` and `channels.selectedChannel(1, 1)` must both be the target.
+  The engine selects exactly the target with `channels.selectOneChannel`, in the turn that loads, and reads FL's selection back: `channels.selectedChannel(1, 0)` and `channels.selectedChannel(1, 1)` must both be the target.
   With channels 1 and 3 selected, `selectedChannel(1, 1)` answered 3; with only channel 2 selected, it answered 2.
 
 ## How the engine confirms a load

@@ -17,10 +17,10 @@ OLD = b'# name=FLMCP Bridge Script\nSCRIPT_VER = "0.2.11"\n'
 DEFER = ["--no-clients", "--json", "--defer-controller"]
 STEPS = {
     "agent_project": (install, "install_agent_project"),
-    "note_script": (install, "install_note_script"),
+    "retired_script": (install, "remove_retired_script"),
     "midi_assignment": (install, "configure_midi"),
     "midi_ports": (install, "check_midi_ports"),
-    "bridge": (install.bridge, "install_release"),
+    "bridge": (install.bridge, "install_hosts"),
     "sound_packs": (install.sound_packs, "install"),
     "sound_search": (install.sound_search, "install"),
     "warm": (install, "warm"),
@@ -29,15 +29,14 @@ STEPS = {
 
 
 @pytest.fixture
-def target(tmp_path, monkeypatch):
+def target(tmp_path, monkeypatch, setup_host):
     settings = tmp_path / "制作 🎵" / "FL Studio" / "Settings"
     settings.mkdir(parents=True)
     monkeypatch.setattr(install, "fl_settings_dirs", lambda: [settings])
     monkeypatch.setattr(install, "fl_process_running", lambda: False)
     monkeypatch.setattr(install, "sys", SimpleNamespace(platform="win32"))
     for module, name in STEPS.values():
-        monkeypatch.setattr(module, name, lambda: InstallStep(status="OK", detail="verified"))
-    monkeypatch.setattr(install.bridge, "install_release_only", lambda: InstallStep(status="OK", detail="verified"))
+        monkeypatch.setattr(module, name, lambda *args: InstallStep(status="OK", detail="verified"))
     return settings / "Hardware" / "FLMCP" / "device_FLMCP.py"
 
 
@@ -52,19 +51,19 @@ def test_failed_step_never_switches_controller(target, monkeypatch, fault, exist
     if existing:
         seed(target)
     module, name = STEPS[fault]
-    monkeypatch.setattr(module, name, lambda: InstallStep(status="FAIL", detail="failed"))
+    monkeypatch.setattr(module, name, lambda *args: InstallStep(status="FAIL", detail="failed"))
     steps = install.install_all()
     assert steps[fault].status == "FAIL"
     assert (target.read_bytes() if target.exists() else None) == (OLD if existing else None)
     assert steps["controller_script"].status != "OK"
 
 
-@pytest.mark.parametrize("fault", ["agent_project", "midi_assignment", "note_script", "midi_ports", "bridge", "warm"])
+@pytest.mark.parametrize("fault", ["agent_project", "midi_assignment", "midi_ports", "bridge", "warm"])
 @pytest.mark.parametrize("args", [[], ["--json", "--no-clients"], DEFER], ids=["standalone", "json", "deferred"])
 def test_required_warning_withholds_bytes_and_exits_nonzero(target, monkeypatch, capsys, fault, args):
     seed(target)
     module, name = STEPS[fault]
-    monkeypatch.setattr(module, name, lambda: InstallStep(status="WARN", detail="needs attention"))
+    monkeypatch.setattr(module, name, lambda *args: InstallStep(status="WARN", detail="needs attention"))
     with pytest.raises(SystemExit) as failure:
         install.main([*args, "--no-bridge"] if args == DEFER and fault != "bridge" else args)
     assert failure.value.code == 1
@@ -86,7 +85,7 @@ def test_optional_warnings_still_allow_setup(target, monkeypatch, capsys, args):
         optional.append("mcp_clients")
     for step in optional:
         module, name = STEPS[step]
-        monkeypatch.setattr(module, name, lambda: InstallStep(status="WARN", detail="needs attention"))
+        monkeypatch.setattr(module, name, lambda *args: InstallStep(status="WARN", detail="needs attention"))
     install.main(args)
     out = capsys.readouterr().out
     if "--json" in args:
@@ -112,7 +111,7 @@ def test_managed_plan_never_installs_the_controller(target, monkeypatch, capsys,
     args = [*DEFER]
     if windows:
         args.append("--no-bridge")
-        monkeypatch.setattr(install.bridge, "install_release", lambda: pytest.fail("touched Program Files"))
+        monkeypatch.setattr(install.bridge, "install_hosts", lambda: pytest.fail("touched Program Files"))
     else:
         monkeypatch.setattr(install.sys, "platform", "darwin")
     monkeypatch.setattr(install, "install_mcp_clients", lambda: pytest.fail("changed clients"))

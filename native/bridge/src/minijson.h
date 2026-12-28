@@ -4,9 +4,9 @@
 // drop into FL Studio's application bundle, so every dependency is one more
 // thing that can fail to load inside someone else's DAW.
 //
-// The schema it must handle is flat and known (see docs/03):
+// The schema it must handle is flat and known:
 //
-//   {"proto":1,"id":7,"op":"add_notes","mode":"merge",
+//   {"proto":1,"id":7,"op":"add_notes",
 //    "notes":[{"key":60,"start":0.0,"length":1.0,"velocity":0.8}]}
 //
 // So this supports objects, arrays, numbers, strings, booleans and null - no

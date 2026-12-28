@@ -4,8 +4,11 @@ name: publish
 # after the release commit is merged. It rebuilds the public mirror from a fresh
 # mirror clone of this repository and runs scripts/oss/publish-public-mirror.sh,
 # which verifies that mirror in the same run (the full suite, the macOS sandbox
-# tests and the Bridge build need macOS), pushes main and the tag, verifies
-# both public Bridges, uploads to PyPI and waits for smoke and registration.
+# tests and the Mac Bridge build need macOS), pushes main and the tag, publishes
+# the downloads, uploads to PyPI and waits for smoke and registration.
+# The tested Mac and Windows Bridges and evidence.json come from this repository's
+# prerelease candidate-<tag>. The Mac one must be what this runner's tools build,
+# byte for byte, or the publisher refuses it.
 #
 # Secrets (repository Actions secrets, never printed):
 #   PYPI_API_TOKEN       the PyPI token for fl-studio-agent
@@ -49,6 +52,10 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Rehearse interrupted publication offline
         run: bash scripts/oss/test-publish.sh
+      - name: Download the tested Bridges and the record of the Windows tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "candidate-${{ inputs.tag }}" --dir "$RUNNER_TEMP/candidate"
       - name: Publish
         env:
           TAG: ${{ inputs.tag }}
@@ -65,4 +72,6 @@ jobs:
           scripts/oss/build-public-mirror.sh "$RUNNER_TEMP/mirror.git"
           scripts/oss/publish-public-mirror.sh --repo origami-research/fl-studio-agent --tag "$TAG" \
             --commit "$COMMIT" --wheel-sha256 "$WHEEL_SHA256" \
+            --windows-bridge "$RUNNER_TEMP/candidate/fl-mcp-bridge-windows-x64.dll" --evidence "$RUNNER_TEMP/candidate/evidence.json" \
+            --mac-bridge "$RUNNER_TEMP/candidate/fl-mcp-bridge-macos-universal.dylib" \
             --mirror "$RUNNER_TEMP/mirror.git" --i-approve-publication $RESUME

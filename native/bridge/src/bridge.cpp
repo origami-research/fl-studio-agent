@@ -1,5 +1,5 @@
 // FL MCP Bridge - the production note-writing plugin. Removes the human from
-// the loop: it consumes the same spool the piano roll .pyscript reads and
+// the loop: it consumes the server's spool and
 // applies note edits to the live FL session on its own, silently, with no
 // editor and no user trigger.
 //
@@ -201,6 +201,10 @@ struct TickState : std::enable_shared_from_this<TickState> {
   std::intptr_t host_tag = 0;
   std::unique_ptr<bridge_udp::UdpTransport> udp;
   bridge_core::ProjectEpoch project;
+  bridge_song_file::SongFile song;
+  // Written by the pump, read by the heartbeat that follows it in the same tick.
+  std::mutex project_file_mutex;
+  std::optional<std::string> project_file;
   // Only a datagram can request a repeat acknowledgment. Do not retain large
   // file-only note payloads on the GUI thread.
   bridge_core::ResultCache cache{bridge_core::kMaxConsumedIds, bridge_udp::kMaxDatagramBytes};
@@ -212,10 +216,6 @@ struct TickState : std::enable_shared_from_this<TickState> {
   // in the ring, never a crash.
   bridge_events::EventRing events{kEventRingCapacity};
   std::unique_ptr<bridge_events::EventLog> event_log;
-  // FL's current pattern, learned from our own writes' SetCurrentPattern side
-  // effect and reset to -1 (unknown) on FPD_ProjLoaded. Published as heartbeat
-  // `pat=` for L1's detect(); there is no host getter for it (VERDICT Q2).
-  std::atomic<int> current_pattern{-1};
 
   std::atomic<bool> alive{true};
   std::atomic<bool> pump_queued{false};
@@ -232,6 +232,10 @@ struct TickState : std::enable_shared_from_this<TickState> {
   std::atomic<long long> last_heartbeat_render_blocks{0};
   std::atomic<long long> last_heartbeat_ns{0};
   bridge_capture::Capture capture;
+  // GUI thread only: the edit FL's controller script is making, and whether the user pressed anything around it.
+  bridge_core::ScriptEdit edit;
+  bridge_gui::InputWatch input;
+  bridge_gui::InputWindow input_window;
 
   // Called from the tick, on whatever thread FL ticks us on. Never touches the
   // host. At most one pump is in flight, so a GUI thread that stalls can only
@@ -245,7 +249,7 @@ struct TickState : std::enable_shared_from_this<TickState> {
   // claimed-but-lost window; claim and response remain the same two
   // back-to-back statements on one thread they always were.
   void RequestPump();
-  // GUI thread only. Drains both carriers through the one executor.
+  // GUI thread only. Drains the queue and UDP through the one executor.
   void Pump();
   void Count(const bridge_core::PollOutcome &outcome);
 };
@@ -267,10 +271,12 @@ void WriteHeartbeat(TickState &state, long long tick) {
   hb.gui_pending = state.pumps_requested.load() - state.pumps_ran.load();
   hb.tick_on_gui = bridge_gui::OnGuiThread() ? 1 : 0;
   hb.instances = gLiveInstances.load();
-  hb.proto = bridge_core::kProtoVersion;
   hb.project_epoch = state.project.Publish();
-  hb.pattern = state.current_pattern.load();
-  hb.channel = -1;  // no FL selected-channel getter exists (VERDICT Q2); always unknown
+  {
+    std::lock_guard<std::mutex> guard(state.project_file_mutex);
+    hb.project_file = state.project_file;
+  }
+  hb.song = state.song.Now();
   hb.event_seq = (long long)state.events.last_seq();
   hb.event_dropped = (long long)state.events.dropped();
   hb.abi = state.abi.heartbeat_abi();
@@ -328,18 +334,17 @@ void TickState::Count(const bridge_core::PollOutcome &outcome) {
   if (!outcome.had_command) return;
   ++commands_applied;
   notes_written += outcome.notes_written;
-  // A note write switched FL's current pattern; track it for the heartbeat.
-  if (outcome.pattern_after >= 1) current_pattern.store(outcome.pattern_after);
 }
 
 void TickState::RequestPump() {
   if (pump_queued.exchange(true)) return;
   ++pumps_requested;
   std::shared_ptr<TickState> self = shared_from_this();
-  bridge_gui::RunOnGuiThread([self] {
+  const bool taken = bridge_gui::RunOnGuiThread([self] {
     if (self->alive.load()) self->Pump();
     self->pump_queued.store(false);
   });
+  if (!taken) pump_queued.store(false);
 }
 
 void TickState::Pump() {
@@ -357,6 +362,13 @@ void TickState::Pump() {
       }
     }
     Count(bridge_core::PollOnce(host, host_tag, gSpoolRoots, project, bridge_core::kDefaultPPQ, &cache, &capture));
+    // Every pump: saving under another name changes it without loading a song.
+    std::optional<std::string> name = bridge_core::HostProjectFile(host, host_tag);
+    song.Idle(name);
+    {
+      std::lock_guard<std::mutex> guard(project_file_mutex);
+      project_file = std::move(name);
+    }
     // Drain forwarded FL events after the command drain (same thread discipline
     // as the transport: the ring is the only cross-thread surface, the write is
     // GUI-thread only). A null log means the roots never resolved; events then
@@ -552,14 +564,14 @@ Bridge::Bridge(TPluginTag tag, TFruityPlugHost *host) {
       WriteHeartbeat(*state_, 0);
       return;
     }
+    state_->song.Loading();
     // The tick is Idle_Public, and FL delivers it only while the plugin's UI is
     // visible unless the plugin asks for "always" (licensed SDK FHD_WantIdle,
     // Value 2). This plugin has no UI, so a project saved with its wrapper
     // window closed never ticked at all: live runs 1-8 on 2026-09-04 showed
     // tick=0 for whole matches, unlocked, focused, App Nap disabled. The
     // earlier "no FHD_WantIdle needed" claim held only while a wrapper window
-    // happened to be open. Construction is (G); the request is idempotent and
-    // repeated from Dispatcher on the GUI thread in case a host ignores it here.
+    // happened to be open. Construction is (G) in the SDK, like the abi query above.
     RequestIdleAlways();
     // A failed UDP start (no urandom, no writable root) leaves udp null and
     // the plugin serves the file spool alone - the transport is an upgrade,
@@ -592,7 +604,6 @@ Bridge::Bridge(TPluginTag tag, TFruityPlugHost *host) {
 void Bridge::RequestIdleAlways() {
   if (state_->abi.status() == bridge_abi::Status::kMismatch) return;
   if (idle_requested_.load()) return;
-  if (!bridge_gui::OnGuiThread()) return;  // host calls stay on the GUI thread by construction
   try {
     fl_abi::HostDispatch(state_->host, state_->host_tag, FHD_WantIdle, 0, 2);
     idle_requested_.store(true);
@@ -649,10 +660,7 @@ intptr_t _stdcall Bridge::Dispatcher(intptr_t id, intptr_t index, intptr_t value
   // VMT +208. Live, FL sends the ordinary FPD_* setup messages here
   // (FPD_SetBlockSize with 128, FPD_SetSampleRate with 44100). Some FPD_* run
   // on the real-time mixing thread (GM), so Dispatcher never performs file I/O.
-  if (id == FPD_ProjLoaded) {
-    state_->project.Invalidate();
-    state_->current_pattern.store(-1);
-  }
+  if (id == FPD_ProjLoaded) state_->project.Invalidate();
   state_->abi.ObserveDispatcher(id, value);
   // Forward the subscribed push events to the ring (docs/27 s5-6). This runs on
   // whatever thread FL sends the message on - some FPD_* are (GM), i.e. the
@@ -674,17 +682,53 @@ void _stdcall Bridge::Idle_Public() {
   // (RequestIdleAlways, in the constructor). Before the FPC VMT offsets
   // were understood this same callback was reached as an unnamed "slot 27".
   LogExtSlot(27, 0, 0, 0);
+  if (bridge_gui::OnGuiThread()) {
+    const long long now = MonotonicNanos();
+    state_->edit.EndTurn();
+    state_->input.Idle(now);
+    state_->input_window.Idle(now);
+  }
   Tick();
 }
 void _stdcall Bridge::SaveRestoreState(IStream *stream, BOOL save) {
   (void)stream;
-  (void)save;
+  if (save) state_->song.Saving();
 }
+// VMT +232. FL's controller script calls plugins.getName(track, slot, 0, <index>): FL calls this
+// at once, inside the script's turn, and gives the script the text left in `name` (31 characters
+// at most). This plugin has no parameters to name, so FL asks for no other index.
+//   0             answers "<this plugin's number> <saves>" (SongFile::Answer)
+//   <command id>  keeps that command and answers "<number> <hash>" (ScriptEdit::Prepare)
+//   <number>      the first time, runs it: "ran" when FL was asked to change the song, else
+//                 "refused". Neither is the outcome: that is in responses/<command id>.json
+//   <number>      from then on: "input" when the user may have pressed something in FL from just
+//                 before the edit until now, else "quiet"
 void _stdcall Bridge::GetName(int section, int index, int value, char *name) {
-  (void)section;
-  (void)index;
   (void)value;
-  (void)name;
+  if (section != FPN_Param || index < 0 || name == nullptr || !bridge_gui::OnGuiThread()) return;
+  if (index == 0 && state_->abi.status() != bridge_abi::Status::kMismatch) {
+    snprintf(name, 32, "%s", state_->song.Answer().c_str());
+    return;
+  }
+  if (index == 0 || !state_->abi.allows_host_dispatch()) return;
+  try {
+    bridge_core::ScriptEdit &edit = state_->edit;
+    std::string answer;
+    if (index != edit.number()) {
+      state_->input_window.Open(MonotonicNanos());
+      answer = edit.Prepare(gSpoolRoots, index);
+    } else if (edit.waiting()) {
+      const bridge_core::PollOutcome outcome =
+          edit.Run(state_->host, state_->host_tag, gSpoolRoots, state_->project, bridge_core::kDefaultPPQ);
+      state_->Count(outcome);
+      answer = outcome.reached_fl ? "ran" : "refused";
+    } else {
+      answer = state_->input.Any(state_->input_window.since(), MonotonicNanos()) ? "input" : "quiet";
+    }
+    snprintf(name, 32, "%s", answer.c_str());
+  } catch (...) {
+    WriteStatus("turn_exception");
+  }
 }
 int _stdcall Bridge::ProcessEvent(int event_id, int event_value, int flags) {
   (void)event_id;

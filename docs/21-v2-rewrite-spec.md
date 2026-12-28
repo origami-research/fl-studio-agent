@@ -283,6 +283,8 @@ while with a clean worktree is a red flag the manager should act on early.
 
 ### A11. `FLSession` gains `play()` / `stop()` / `undo()`
 
+**`undo()` is superseded** by [ENGINE-NO-UNDO](design-decisions.md#engine-no-undo): it was removed. `play()` and `stop()` stand.
+
 Lane K flagged this rather than hiding it, which is what the process is for.
 
 **The problem.** `sdk.FL` exposes `play`/`stop`/`undo`, but `FLSession` had no
@@ -407,7 +409,7 @@ Server-side protocol verified live as far as it can be without FL executing the 
 when the script never ran - which is the fail-closed behavior we want.
 
 **Live half - BLOCKED, and it is a human step, not a defect.** The manual lane fires
-the pyscript by sending FL the keyboard shortcut bound to it (`harness/trigger.py`,
+the pyscript by sending FL the keyboard shortcut bound to it (the keystroke trigger,
 default Cmd+Opt+Y). On this machine:
 
 - macOS Automation/Accessibility consent **is** granted (`trigger.check_permission()`
@@ -420,7 +422,7 @@ default Cmd+Opt+Y). On this machine:
 
 Conclusion: **the piano-roll script has never been bound to a shortcut inside FL.**
 That binding is done in FL's own UI and cannot be scripted - the same class of
-one-time human step as the Accessibility grant (`harness/enable_autonomy.py` exists
+one-time human step as the Accessibility grant (a setup helper exists
 precisely because TCC consent is un-scriptable; this is its in-FL sibling).
 
 The MCPTools escape hatch is closed and already documented: FL 2026 ships
@@ -435,8 +437,8 @@ the v2 script - a syntax or sandbox regression introduced by the rewrite would s
 invisible. Only a real run closes that, and that needs the binding.
 
 **To unblock (one-time, ~1 minute in FL):** open the piano roll -> Tools > Scripting,
-find "MCP Write Notes", and bind it to a keyboard shortcut (Cmd+Opt+Y is what
-`harness/trigger.py` sends by default; any other binding works if passed to
+find the note script, and bind it to a keyboard shortcut (Cmd+Opt+Y is what
+the keystroke trigger sends by default; any other binding works if passed to
 `run_piano_roll_script`). After that, `/tmp/g3_live.py` runs end to end unattended.
 
 ### G1 (Lane F) - partial: reader + set_tempo landed and live-verified
@@ -800,7 +802,7 @@ The live manual-lane check passed end to end on real FL 2026 Producer Edition: a
 
 Correction to the setup story this proved: **there is no shortcut to bind.**
 Right-clicking the script in FL 2026 *runs* it (no assign menu exists), and `Cmd+Opt+Y` is FL's built-in "repeat last script" shortcut - so running the script once from the piano roll menu IS the entire setup.
-`harness/enable_autonomy`, `harness/doctor`, and the in-repo instructions were rewritten accordingly (they also still spoke the deleted v1 spool API - the purge's one miss, now fixed, plus a `ping` handler added to the pyscript so verification never touches the piano roll).
+the setup helper, `harness/doctor`, and the in-repo instructions were rewritten accordingly (they also still spoke the deleted v1 spool API - the purge's one miss, now fixed, plus a `ping` handler added to the pyscript so verification never touches the piano roll).
 
 Product consequence, shipped with this addendum: `FLSession` now takes an injected best-effort `trigger` (wired to `harness.trigger.run_piano_roll_script` by `create_session`), so bridge-path writes apply with **zero human action** on machines with Accessibility consent - restoring v1's auto-trigger capability that the rewrite had dropped. A missing trigger or missing consent degrades to the human running the script, never to a failure.
 

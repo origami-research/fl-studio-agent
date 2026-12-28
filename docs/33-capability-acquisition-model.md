@@ -28,7 +28,6 @@ Every acquired capability flows through one of the generic pipelines:
 |---|---|
 | Codec | `.flp` locate -> decode/encode -> splice -> verify-by-readback |
 | Transport | frame -> send -> await/drain over the best live carrier |
-| Router | operation + evidence -> first serving lane, breaker-gated |
 | Discovery | pass spec -> commands -> evidence -> profile update |
 | Provenance | machine-readable tag recording how and when a capability was verified |
 

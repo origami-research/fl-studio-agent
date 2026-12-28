@@ -180,16 +180,20 @@ def test_unsupported_os_gets_no_download(monkeypatch):
     assert release.fetched == []
 
 
-def test_install_main_routes_the_bridge_flags(monkeypatch, tmp_path):
+def test_install_main_routes_the_bridge_flags(mac_release, monkeypatch, tmp_path):
+    from test_install_midi import FRESH
+
+    (tmp_path / "reg.xml").write_text(FRESH)
+    monkeypatch.setattr(install, "reg_xml_path", lambda: tmp_path / "reg.xml")
     calls = []
     monkeypatch.setattr(install, "install_agent_project", lambda: install.InstallStep(status="OK", detail="p"))
-    monkeypatch.setattr(install, "install_note_script", lambda: install.InstallStep(status="OK", detail="n"))
+    monkeypatch.setattr(install, "remove_retired_script", lambda: install.InstallStep(status="OK", detail="n"))
     monkeypatch.setattr(install, "fl_settings_dirs", lambda: [tmp_path])
     monkeypatch.setattr(install, "fl_process_running", lambda: False)
-    monkeypatch.setattr(install, "configure_midi", lambda: install.InstallStep(status="OK", detail="m"))
+    monkeypatch.setattr(install, "configure_midi", lambda majors: install.InstallStep(status="OK", detail="m"))
     monkeypatch.setattr(install.sys, "platform", "darwin")
-    monkeypatch.setattr(install.bridge, "install_release", lambda: calls.append("release") or install.InstallStep(status="OK", detail="r"))
-    monkeypatch.setattr(install.bridge, "install_built", lambda p: calls.append(p) or install.InstallStep(status="OK", detail="b"))
+    monkeypatch.setattr(install.bridge, "_install_release", lambda *args: calls.append("release") or install.InstallStep(status="OK", detail="r"))
+    monkeypatch.setattr(install.bridge, "install_built", lambda p, **kw: calls.append(p) or install.InstallStep(status="OK", detail="b"))
 
     assert "bridge" in install.install_all()
     assert "bridge" not in install.install_all(with_bridge=False)
@@ -356,7 +360,7 @@ def test_desktop_setup_recovers_from_corrupt_bridge_without_switching_controller
     release.files[ASSET] = release.assets[ASSET]
     install.main(DEFER)
     steps = json.loads(capsys.readouterr().out)
-    assert all(steps[key]["status"] == "OK" for key in ("midi_assignment", "note_script", "bridge", "controller_plan"))
+    assert all(steps[key]["status"] == "OK" for key in ("midi_assignment", "bridge", "controller_plan"))
     plan = steps["controller_plan"]
     assert plan["previous_sha256"] == hashlib.sha256(old).hexdigest()
     assert base64.b64decode(plan["script_base64"], validate=True) == controller_script_bytes()
@@ -555,7 +559,7 @@ def test_windows_setup_returns_a_failed_step_if_fl_starts_during_download(monkey
     first = bridge._RepairTarget(dest, installation, bridge.BridgeInstall(installed=False, path=str(dest)))
     attempts = iter([first, ValueError("FL Studio is running")])
 
-    def check():
+    def check(app=None):
         target = next(attempts)
         if isinstance(target, ValueError):
             raise target
@@ -570,7 +574,6 @@ def test_windows_setup_returns_a_failed_step_if_fl_starts_during_download(monkey
 
 @pytest.mark.parametrize(("fault", "code"), [
     ("no-settings", "fl_not_initialized"),
-    ("no-notes", "fl_not_initialized"),
     ("no-reg", "fl_not_initialized"),
     ("no-fl-key", "fl_not_initialized"),
     ("invalid-xml", "invalid_preferences"),
@@ -584,8 +587,6 @@ def test_plan_reports_prerequisites_before_downloading(fault, code, desktop_mac,
     reg = install.reg_xml_path()
     if fault == "no-settings":
         monkeypatch.setattr(install, "fl_settings_dirs", lambda: [])
-    elif fault == "no-notes":
-        monkeypatch.setattr(install, "piano_roll_scripts_dir", lambda: None)
     elif fault == "no-reg":
         reg.unlink()
     elif fault == "no-fl-key":
@@ -617,12 +618,23 @@ def test_plan_reports_prerequisites_before_downloading(fault, code, desktop_mac,
     assert desktop_mac.read_bytes() == b'SCRIPT_VER = "0.2.11"\n'
 
 
+@pytest.mark.parametrize("ours", [True, False], ids=["our-script", "changed-script"])
+def test_managed_plan_removes_only_our_retired_script(desktop_mac, mac_release, capsys, monkeypatch, ours):
+    """Copilot sets FL up through the plan, so the plan has to remove the script an earlier setup left."""
+    script = install.piano_roll_scripts_dir() / install.RETIRED_SCRIPT
+    script.write_bytes(b"ours" if ours else b"ours, then edited")
+    monkeypatch.setattr(install, "RETIRED_SCRIPT_SHA256", hashlib.sha256(b"ours").hexdigest())
+    install.main(["--json", "--plan-devices"])
+    assert json.loads(capsys.readouterr().out)["retired_script"]["status"] == ("OK" if ours else "WARN")
+    assert script.exists() is not ours
+
+
 @pytest.mark.parametrize("fault", ["ok", "unknown-build", "corrupt", "network", "warm", "changed-fl", "changed-settings"])
 def test_managed_plan_has_zero_device_writes(desktop_mac, mac_release, fl, capsys, monkeypatch, fault):
     """Even a successful plan leaves the complete device set untouched."""
     reg = install.reg_xml_path()
-    note = install.piano_roll_scripts_dir() / install.SCRIPT_FILENAME
-    note.write_bytes(b"my notes")
+    note = install.piano_roll_scripts_dir() / install.RETIRED_SCRIPT
+    note.write_bytes(b"my script")
     old = {p: p.read_bytes() for p in (desktop_mac, reg, note)}
     if fault == "corrupt":
         mac_release.files[ASSET] = b"corrupt"
@@ -655,10 +667,10 @@ def test_managed_plan_has_zero_device_writes(desktop_mac, mac_release, fl, capsy
         plan = result["devices"]
         assert plan["build"] == (5735 if fault == "ok" else 9999)
         assert plan["host"] == {"engine": hashlib.sha256(b"fixture engine").hexdigest(), "launcher": None}
-        assert set(plan["files"]) == {"midi", "notes", "plugin", "source", "binary", "label"}
+        assert set(plan["files"]) == {"midi", "plugin", "source", "binary", "label"}
         assert plan["files"]["midi"]["previous"] == hashlib.sha256(old[reg]).hexdigest()
         assert base64.b64decode(plan["files"]["binary"]["data"]) == mac_release.assets[ASSET]
-        assert install._reg_xml_state(base64.b64decode(plan["files"]["midi"]["data"]).decode()) == "ok"
+        assert install._reg_xml_state(base64.b64decode(plan["files"]["midi"]["data"]).decode(), 26) == "ok"
         assert result["controller_plan"]["status"] == "OK"
         assert result["warm"]["status"] == "OK"
         assert {"sound_packs", "sound_search"} <= result.keys()

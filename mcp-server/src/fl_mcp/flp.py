@@ -5,10 +5,8 @@ https://github.com/clarkipeng/flpkit (extracted from this repo, where every
 byte-level fact was corpus- and live-FL-verified). This module is the thin
 seam between it and our typed world:
 
-- New notes satisfy flpkit's NoteLike protocol. For edits to an existing
-  roll, apply the changed fields to the original full-fidelity records.
-- Only ``set_channel_levels`` re-wraps its result into the pydantic
-  ``schemas.ChannelLevels`` the session's typed surface promises.
+- A read note is a ``Note`` that keeps FL's whole record of it (``tool_note``), so
+  ``score`` can write it back with the settings ``Note`` has no field for.
 
 Format-level tests live in flpkit itself; this repo keeps the corpus
 differential, the live-FL gates, and the tests of this seam.
@@ -19,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -34,82 +32,95 @@ from flpkit import (
     FlpPlaylistItem,
     FlpProject,
     codec,
-    set_tempo,
 )
+from flpkit.formats.notes import EVENT_PATTERN_NEW, EVENT_PATTERN_NOTES, NOTE_SIZE, NotesFormat
+from flpkit.formats.notes import Note as NoteRecord
 
-from .schemas import ChannelLevels, EditedNote, NoteWriteMode
+from .schemas import Note
 
 __all__ = [
     "LEVEL_MAX",
     "PAN_CENTRE",
     "VOLUME_DEFAULT",
-    "ChannelLevels",
     "FlpChannel",
     "FlpError",
     "FlpNote",
     "FlpPlaylistItem",
     "FlpProject",
+    "NoteRecord",
     "ProjectGuide",
+    "SongNote",
+    "note_records",
     "notes_at",
     "project_guide",
     "read",
-    "set_channel_levels",
-    "set_tempo",
-    "write_notes",
+    "score",
+    "tool_note",
 ]
 
 
-def write_notes(
-    path: Path, notes: Sequence[flpkit.NoteLike], *, pattern: int, channel: int, mode: NoteWriteMode,
-    event_size_overrides: Mapping[int, int] | None = None,
-) -> list[FlpNote]:
-    """Keep hidden performance data on notes edited in their original roll."""
-    if mode == "replace" and any(isinstance(n, EditedNote) for n in notes):
-        target = flpkit.Target(pattern=pattern, channel=channel)
-        records = codec.read(path, flpkit.NotesFormat(), target, event_size_overrides=event_size_overrides)
-        updated = list(notes)
-        for i, n in enumerate(notes):
-            if not isinstance(n, EditedNote):
-                continue
-            old = records[n.index] if n.index < len(records) else None
-            original = n.original
-            if old is None or (old.key, old.start, old.length, min(old.velocity, 1), old.pan) != (
-                original.key, original.start, original.length, original.velocity, original.pan
-            ):
-                raise FlpError("The original note changed. Read the roll again before editing it.")
-            updated[i] = replace(
-                old, key=n.key, start=n.start, length=n.length, pan=n.pan,
-                velocity=old.velocity if n.velocity == original.velocity else n.velocity,
-            )
-        notes = updated
-    return flpkit.write_notes(
-        path, notes, pattern=pattern, channel=channel, mode=mode, event_size_overrides=event_size_overrides,
-    )
+@dataclass(frozen=True)
+class SongNote(FlpNote):
+    """One note of a song, with FL's whole record of it."""
+
+    record: NoteRecord = field(kw_only=True)
 
 
-def set_channel_levels(
-    path: Path,
-    channel: int,
-    *,
-    volume: float | None = None,
-    pan: float | None = None,
-    pitch_semitones: int | None = None,
-) -> ChannelLevels:
-    """flpkit's patch-and-verify, re-wrapped into the typed schemas model."""
-    levels = flpkit.set_channel_levels(
-        path, channel, volume=volume, pan=pan, pitch_semitones=pitch_semitones
+NOTE_COLOR = 0x0F  # of a record's midi_channel; the bits above are portamento and mute
+
+
+def tool_note(record: NoteRecord) -> Note:
+    """FL's note in tool units, keeping the record for a write back."""
+    note = Note(
+        key=record.key,
+        start=record.start,
+        length=record.length,
+        velocity=min(record.velocity, 1.0),  # FL stores 0..128; 127 is full here
+        pan=record.pan,
+        color=record.midi_channel & NOTE_COLOR,
     )
-    return ChannelLevels(
-        channel=levels.channel,
-        volume=levels.volume,
-        pan=levels.pan,
-        pitch_semitones=levels.pitch_semitones,
+    note._record = record
+    return note
+
+
+def note_records(notes: Iterable[Note], ppq: int) -> list[NoteRecord]:
+    """FL's record of each note as it is now: what it was read with, with its own fields put in, in
+    the steps FL stores. A new note has FL's defaults."""
+    records = []
+    for note in notes:
+        base = note._record or NoteRecord(key=note.key, start=0, length=0)
+        records.append(replace(
+            base,
+            key=note.key,
+            start=int(note.start * ppq + 0.5) / ppq,
+            length=int(note.length * ppq + 0.5) / ppq,
+            # FL's 128 reads as 1.0, so an untouched velocity keeps what FL has.
+            velocity=base.velocity if note.velocity == min(base.velocity, 1.0) else note.velocity,
+            pan=note.pan,
+            midi_channel=base.midi_channel & ~NOTE_COLOR | note.color,
+            raw_values=True,
+        ))
+    return NotesFormat().decode(NotesFormat().encode(records, ppq), ppq)
+
+
+EVENT_VERSION = 199
+SCORE_KIND = 16  # the FLhd header's format number for a score
+
+
+def score(records: Sequence[NoteRecord], ppq: int, fl_version: tuple[int, int, int, int]) -> bytes:
+    """FL's score file (.fsc): one roll's notes with every setting FL keeps for a note. ``fl_version`` is of the FL
+    that will read it: an older one than the score names stops at a dialog until the user closes it."""
+    body = (
+        codec.frame_event(EVENT_VERSION, ".".join(map(str, fl_version)).encode() + b"\0")
+        + codec.frame_event(EVENT_PATTERN_NEW, bytes(2))
+        + codec.frame_event(EVENT_PATTERN_NOTES, NotesFormat().encode(records, ppq))
     )
+    header = SCORE_KIND.to_bytes(2, "little") + (1).to_bytes(2, "little") + ppq.to_bytes(2, "little")
+    return b"FLhd" + len(header).to_bytes(4, "little") + header + b"FLdt" + len(body).to_bytes(4, "little") + body
 
 
 # The project's own comments (FL's File > Project info): text, UTF-16 since FL 11.5.
 EVENT_COMMENTS = 195
-EVENT_VERSION = 199
 _CACHE_LIMIT = 8
 
 
@@ -167,7 +178,17 @@ def _put(cache: OrderedDict, key, value) -> None:
 
 
 def _read_project_from_raw(key: _FileKey, raw: bytes, overrides: Mapping[int, int] | None) -> FlpProject:
-    return flpkit.read(_RawPath(key.path.name, raw), event_size_overrides=overrides)
+    project = flpkit.read(_RawPath(key.path.name, raw), event_size_overrides=overrides)
+    stream = codec.Stream(codec.chunks(raw)[1], overrides)
+    records = [
+        record
+        for event_id, offset, size in stream
+        if event_id == EVENT_PATTERN_NOTES and size % NOTE_SIZE == 0
+        for record in NotesFormat().decode(bytes(stream[offset : offset + size]), project.ppq)
+    ]
+    return replace(project, notes=tuple(
+        SongNote(**vars(note), record=record) for note, record in zip(project.notes, records, strict=True)
+    ))
 
 
 def read(path: Path, *, event_size_overrides: Mapping[int, int] | None = None) -> FlpProject:

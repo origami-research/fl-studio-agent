@@ -15,7 +15,11 @@ ASSETS = (
 )
 
 
-def check_release(tag, commit):
+def check_release(tag, commit, windows_bridge, mac_bridge):
+    # SHA256SUMS was uploaded with the files, so it cannot say that they are the tested ones.
+    tested = {"fl-mcp-bridge-macos-universal.dylib": ("Mac", mac_bridge),
+              "fl-mcp-bridge-windows-x64.dll": ("Windows", windows_bridge)}
+
     # An authenticated gh download can read drafts and private repos that installers cannot.
     def download(name):
         url = f"https://github.com/origami-research/fl-studio-agent/releases/download/{tag}/{name}"
@@ -33,7 +37,11 @@ def check_release(tag, commit):
         data = download(name)
         if name == "SOURCE_COMMIT" and data != f"{commit}\n".encode():
             raise SystemExit(f"release {tag} was built from a different commit")
-        sums.append(f"{hashlib.sha256(data).hexdigest()}  {name}")
+        digest = hashlib.sha256(data).hexdigest()
+        if name in tested and digest != tested[name][1]:
+            raise SystemExit(f"release {tag} has another {tested[name][0]} Bridge than the one tested; "
+                             "stop before PyPI and release a new version from tested files")
+        sums.append(f"{digest}  {name}")
     if sorted(download("SHA256SUMS").decode("ascii").splitlines()) != sorted(sums):
         raise SystemExit(f"release {tag} assets do not match SHA256SUMS")
 

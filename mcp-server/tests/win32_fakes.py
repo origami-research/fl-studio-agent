@@ -1,6 +1,6 @@
 """The Win32 calls behind AppContainerLauncher, recorded instead of made.
 
-Real Windows verification is a box run (docs/38, docs/39); these fakes pin what
+Real Windows verification is a box run (docs/38); these fakes pin what
 the orchestration asks Windows for.
 """
 

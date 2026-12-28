@@ -17,8 +17,8 @@ from fl_mcp.core.carriers.control_broker import (
     broker_version,
     default_endpoint,
 )
-from fl_mcp.errors import ToolError, control_outcome_unknown, control_plane_unavailable
-from fl_mcp.fl.process import bridge_pid
+from fl_mcp.errors import ToolError, control_outcome_unknown, control_plane_unavailable, several_fl_studios
+from fl_mcp.fl.process import bridged_pids, fl_pids, pid_alive
 from fl_mcp.platform.runtime import BrokerEndpoint
 from fl_mcp.schemas import ControlResponse, HelloEvent
 
@@ -27,39 +27,57 @@ _BROKER_START_TIMEOUT = 10.0
 
 class BrokerControl:
 
-    announces_hello = False
-
-    def __init__(self, session_spool_root: Path, endpoint: BrokerEndpoint | Path | None = None) -> None:
+    def __init__(self, session_spool_root: Path | None, endpoint: BrokerEndpoint | Path | None = None) -> None:
         self._session_spool_root = session_spool_root
+        # The unscoped Mac connection still needs the cold virtual-port
+        # identity checks in ControlLink, even though the broker owns the ports.
+        self.announces_hello = session_spool_root is None
         self._endpoint = default_endpoint(endpoint)
         self._hello: HelloEvent | None = None
+        self._pid: int | None = None
         self._broker_spawned = False
 
+    def hold(self, pid: int) -> None:
+        """Address this FL and no other."""
+        self._pid = pid
+
     def target_pid(self) -> int | None:
-        return bridge_pid(self._session_spool_root)
+        if self._pid is not None:
+            return self._pid if pid_alive(self._pid) else None
+        if self._session_spool_root is None:
+            pids = fl_pids()
+            return pids[0] if len(pids) == 1 else None
+        pids = bridged_pids(self._session_spool_root)
+        return pids[0] if len(pids) == 1 else None
 
     def is_live(self) -> bool:
-        return self._hello is not None
+        return self._hello is not None and self.target_pid() == self._pid
 
     def await_hello(self, timeout: float = 5.0) -> HelloEvent:
-        if self._hello is None:
+        if not self.is_live():
             response = self.send_request("ctl.hello", timeout=timeout)
             if not response.ok or not isinstance(response.ret, dict):
                 raise control_plane_unavailable("ctl.hello", timeout)
             self._hello = HelloEvent.model_validate(response.ret)
+        assert self._hello is not None
         return self._hello
 
     def send_request(
         self, op: str, args: list | None = None, kwargs: dict | None = None, timeout: float = 2.0
     ) -> ControlResponse:
         pid = self.target_pid()
+        if self._pid is not None and pid != self._pid:
+            raise control_plane_unavailable(op, timeout)
         if pid is None:
+            if self._session_spool_root is None and len(fl_pids()) > 1:
+                raise several_fl_studios()
             raise ToolError(
                 "control_plane_unavailable",
                 f"FL Studio did not answer {op!r}: it has not finished starting.",
                 "Wait for FL to finish loading, then retry.",
                 retryable=True,
             )
+        self._pid = pid
         conn, reader = self._connect()
         try:
             with conn, reader:
@@ -111,7 +129,7 @@ class BrokerControl:
         raise ToolError(
             "control_plane_unavailable",
             f"The control broker did not come up from {self._endpoint.port_file} within {_BROKER_START_TIMEOUT:g}s.",
-            "Check that python-rtmidi and the configured MIDI ports are available.",
+            "Check that the configured MIDI ports are available.",
             retryable=True,
         )
 
@@ -119,6 +137,7 @@ class BrokerControl:
         if not self._broker_spawned:
             subprocess.Popen(
                 [sys.executable, "-m", "fl_mcp.core.carriers.control_broker"],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,

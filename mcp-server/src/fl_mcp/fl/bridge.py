@@ -26,15 +26,16 @@ import subprocess
 import sys
 import urllib.request
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import truststore
 
-from fl_mcp import __version__
+from fl_mcp import __version__, profile
 from fl_mcp.schemas import BridgeInstall
 
-from .paths import bridge_binary_name, bridge_plugin_dir, fl_app
+from .paths import LinkedPath, bridge_binary_name, bridge_plugin_dir, check_unlinked, fl_app
 from .process import fl_process_running
 from .steps import InstallStep
 
@@ -74,15 +75,15 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def installed() -> BridgeInstall:
+def installed(app: Path | None = None) -> BridgeInstall:
     """What is in FL's plugin folder now; never changes anything."""
     from fl_mcp.profile import installed_bridge_build
 
-    library = bridge_plugin_dir() / bridge_binary_name()
+    library = bridge_plugin_dir(app) / bridge_binary_name()
     if not library.is_file():
         return BridgeInstall(installed=False, path=str(library))
     try:
-        source = (bridge_plugin_dir() / SOURCE_RECORD).read_text(encoding="utf-8").partition("\n")[0].strip() or None
+        source = (library.parent / SOURCE_RECORD).read_text(encoding="utf-8").partition("\n")[0].strip() or None
     except OSError:
         source = None
     return BridgeInstall(
@@ -90,7 +91,7 @@ def installed() -> BridgeInstall:
         path=str(library),
         source=source,
         sha256=_sha256(library.read_bytes()),
-        installed_for=installed_bridge_build(),
+        installed_for=installed_bridge_build(app),
     )
 
 
@@ -99,7 +100,12 @@ def _needs_user(detail: str, *, explicit: bool) -> InstallStep:
     return InstallStep(status="FAIL" if explicit else "WARN", detail=detail)
 
 
-def _place(data: bytes, source: str, *, explicit: bool, dest_dir: Path) -> InstallStep:
+def _place(data: bytes, source: str, *, explicit: bool, target: _RepairTarget | None,
+           undo: contextlib.ExitStack | None = None) -> InstallStep:
+    from . import install
+    from .device_plan import _read
+
+    dest_dir = target.directory if target else bridge_plugin_dir()
     library = dest_dir / bridge_binary_name()
     digest = _sha256(data)
     current = library.is_file() and _sha256(library.read_bytes()) == digest
@@ -111,23 +117,31 @@ def _place(data: bytes, source: str, *, explicit: bool, dest_dir: Path) -> Insta
                            "(set FL_APP to FL Studio's app or FL64.exe if it is installed elsewhere)", explicit=explicit)
     from fl_mcp.profile import BRIDGE_BUILD_RECORD, read_installation
 
+    def publish(path: Path, content: bytes) -> None:
+        before = _read(path)
+        if before == content or (path != library and before and before.replace(b"\r\n", b"\n") == content):
+            return
+
+        def verify() -> None:
+            if (
+                fl_process_running()
+                or (target and checked_plugin_dir(target.app).resolve() != dest_dir)
+                or _read(path) != before
+            ):
+                raise OSError(f"FL Studio or {path} changed. Close FL and rerun fl-mcp-install.")
+
+        install._place(path, content, verify=verify, undo=undo)
+
     try:
         dest_dir.mkdir(exist_ok=True)
-        if not current:
-            # A new file swapped in whole: a partial write never sits where FL loads it, and
-            # macOS never sees a signed library rewritten in place (it kills such a load).
-            staged = dest_dir / f".{bridge_binary_name()}.partial"
-            staged.write_bytes(data)
-            staged.replace(library)
-        # Capital V matches the field in stock plugins' Plugin.nfo (e.g. Fruity Balance).
-        _write_if_changed(dest_dir / "Plugin.nfo", "ps_Vendorname=FL MCP\n", newline="\n")
-        _write_if_changed(dest_dir / SOURCE_RECORD, f"{source}\nsha256 {digest}\n")
-        installation = read_installation()
+        installation = target.installation if target else read_installation()
+        # Keep a previous binary loadable until its records are ready.
+        publish(dest_dir / "Plugin.nfo", b"ps_Vendorname=FL MCP\n")
+        publish(dest_dir / SOURCE_RECORD, f"{source}\nsha256 {digest}\n".encode())
         if installation is not None:
-            _write_if_changed(dest_dir / BRIDGE_BUILD_RECORD, f"{installation.label()}\n")
+            publish(dest_dir / BRIDGE_BUILD_RECORD, f"{installation.label()}\n".encode())
+        publish(library, data)
     except OSError as exc:
-        with contextlib.suppress(OSError):
-            (dest_dir / f".{bridge_binary_name()}.partial").unlink(missing_ok=True)
         if sys.platform == "win32":
             hint = "run fl-mcp-install from a terminal opened as administrator (FL's plugins live in Program Files)"
         else:
@@ -142,51 +156,92 @@ def _place(data: bytes, source: str, *, explicit: bool, dest_dir: Path) -> Insta
     return InstallStep(status="OK", detail=f"{library} ({source}, installed); restart FL Studio to load it")
 
 
-def _write_if_changed(path: Path, text: str, *, newline: str | None = None) -> None:
-    """A current install needs no write, so a rerun from a terminal that is not elevated
-    (to refresh the scripts) reports the Bridge already current instead of Permission
-    denied on Program Files (2026-10-27, a 0.1.3 rerun on Windows). The comparison reads
-    text, so the records Windows wrote with CRLF line endings count as current."""
-    with contextlib.suppress(OSError, UnicodeDecodeError):
-        if path.read_text(encoding="utf-8") == text:
-            return
-    path.write_text(text, encoding="utf-8", newline=newline)
-
-
-def install_built(built: Path) -> InstallStep:
+def install_built(built: Path, *, target: _RepairTarget | None = None,
+                  undo: contextlib.ExitStack | None = None) -> InstallStep:
     """Install a Bridge library you built (``--bridge PATH``)."""
     if not built.is_file():
         return InstallStep(status="FAIL", detail=f"no Bridge library at {built}")
     if built.name != bridge_binary_name():
         return InstallStep(status="FAIL", detail=f"{built.name} is not this OS's Bridge library ({bridge_binary_name()})")
-    return _place(built.read_bytes(), f"local build {built}", explicit=True, dest_dir=bridge_plugin_dir())
+    return _place(built.read_bytes(), f"local build {built}", explicit=True, target=target, undo=undo)
 
 
 class _RepairTarget(NamedTuple):
     directory: Path
     installation: Installation
     previous: BridgeInstall
+    app: Path | None = None
 
 
-def _repair_destination() -> _RepairTarget:
-    """Resolve a readable FL Studio. Refuse redirected or shared Bridge files."""
-    from fl_mcp.profile import BRIDGE_BUILD_RECORD, require_installation
+def checked_plugin_dir(app: Path) -> Path:
+    """Check the whole destination without requiring a closed host or changing it."""
+    from fl_mcp.profile import BRIDGE_BUILD_RECORD
 
-    installation = require_installation()
-    root = fl_app().parent if sys.platform == "win32" else fl_app()
-    dest = bridge_plugin_dir()
-    if not dest.parent.is_dir() or dest.resolve() != root.resolve() / dest.relative_to(root):
-        raise ValueError("Cannot verify FL Studio's native Effects folder")
+    root = app.parent if sys.platform == "win32" else app
+    dest = bridge_plugin_dir(app)
+    if dest.resolve() != root.resolve() / dest.relative_to(root):
+        raise LinkedPath("Cannot verify FL Studio's native Effects folder")
     name = bridge_binary_name()
     for leaf in (name, f".{name}.partial", "Plugin.nfo", SOURCE_RECORD, BRIDGE_BUILD_RECORD):
         path = dest / leaf
-        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink > 1)):
-            raise ValueError(f"Unsafe Bridge destination: {leaf}")
+        check_unlinked(path)
+        if path.exists() and not path.is_file():
+            raise OSError(f"Unsafe Bridge destination: {leaf}")
+    return dest
+
+
+def preferred_host() -> profile.Host | None:
+    """Closed-host default for Doctor, repair and device plans. FL_APP limits the candidates."""
+    candidates = [item for item in profile.installations() if item.installation]
+    for item in candidates:
+        try:
+            if (checked_plugin_dir(item.app) / bridge_binary_name()).is_file():
+                return item
+        except (OSError, RuntimeError):
+            continue
+    return next(iter(candidates), None)
+
+
+def _repair_destination(app: Path | None = None, expected: Installation | None = None) -> _RepairTarget:
+    """Resolve a readable FL Studio. Refuse redirected or shared Bridge files."""
+    from fl_mcp.profile import require_installation
+
+    if app is None:
+        selected = preferred_host()
+        app = selected.app if selected else fl_app()
+    installation = require_installation(app)
+    if expected is not None and installation != expected:
+        raise OSError("FL Studio changed during setup")
+    dest = checked_plugin_dir(app)
+    if not dest.parent.is_dir():
+        raise ValueError("Cannot verify FL Studio's native Effects folder")
     if fl_process_running():
         raise ValueError("FL Studio is running. Leave the Bridge unchanged.")
     # The same path can now contain a different FL Studio or a user's
     # own Bridge. Capture both before leaving the machine to fetch the asset.
-    return _RepairTarget(dest.resolve(), installation, installed())
+    return _RepairTarget(dest.resolve(), installation, installed(app), app)
+
+
+def install_hosts(hosts: dict[Path, Installation], built: Path | None, managed: bool,
+                  undo: contextlib.ExitStack) -> InstallStep:
+    """One verified download, one native Effects folder per installation, even for shared settings."""
+    download = cache(fetch)
+    results = []
+    for app, expected in hosts.items():
+        try:
+            target = _repair_destination(app, expected)
+            if built is not None:
+                step = install_built(built, target=target, undo=undo)
+            elif not managed and sys.platform == "darwin" and (target.previous.source or "").startswith("local build"):
+                step = InstallStep(status="OK", detail=f"{target.directory} (local build kept)")
+            else:
+                step = _install_release(download, target, undo)
+        except (OSError, ValueError, RuntimeError) as exc:
+            step = InstallStep(status="FAIL", detail=str(exc))
+        results.append(f"{app}: {step.detail}")
+        if step.status != "OK":
+            return InstallStep(status="FAIL", detail=f"{app}: {step.detail}. Resolve this and rerun fl-mcp-install.")
+    return InstallStep(status="OK", detail="; ".join(results))
 
 
 def install_release_only() -> InstallStep:
@@ -210,9 +265,9 @@ class Release(NamedTuple):
     library: Path
 
 
-def prepare_release(source: Fetch | None = None) -> Release:
+def prepare_release(app: Path, source: Fetch | None = None) -> Release:
     """Prepare the verified asset for Desktop without touching FL."""
-    result = _download(source or fetch, _repair_destination())
+    result = _download(source or fetch, _repair_destination(app))
     if isinstance(result, InstallStep):
         raise OSError(result.detail)
     return result
@@ -254,21 +309,21 @@ def _download(fetch: Fetch, target: _RepairTarget | None) -> Release | InstallSt
         return InstallStep(status="FAIL", detail=f"{asset} from {tag} has SHA-256 {_sha256(data)}, "
                            f"but the release's {CHECKSUMS_ASSET} says {expected}; nothing was installed")
     # Recheck after network I/O. FL may have launched or the install moved.
-    if target is not None and target != _repair_destination():
+    if target is not None and target != _repair_destination(target.app):
         return InstallStep(status="FAIL", detail="FL Studio installation changed during the download")
     source = f"fl-studio-agent {tag} release"
     return Release(data, source, library)
 
 
-def _install_release(fetch: Fetch, target: _RepairTarget | None) -> InstallStep:
+def _install_release(fetch: Fetch, target: _RepairTarget | None, undo: contextlib.ExitStack | None = None) -> InstallStep:
     result = _download(fetch, target)
     if isinstance(result, InstallStep):
         return result
     data, source, library = result
     expected = _sha256(data)
-    step = _place(data, source, explicit=target is not None, dest_dir=library.parent)
+    step = _place(data, source, explicit=target is not None, target=target, undo=undo)
     if target is not None and step.status == "OK":
-        report = installed()
+        report = installed(target.app)
         if report.sha256 != expected or report.source != source or Path(report.path).resolve() != library:
             return InstallStep(status="FAIL", detail="Could not verify the installed Bridge and source record")
     return step

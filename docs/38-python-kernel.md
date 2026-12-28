@@ -114,15 +114,14 @@ The server derives the ordered labels in `audio` from the validated clips. It om
 The SDK discards pending clips if the cell fails.
 An audio-capable client receives the WAVs directly. A text-only client can use the same method without attachments.
 
-For a reversible audition, record the same passage before and during a temporary edit.
-After `fl.draft()` exits, the recordings remain in the workspace.
+To hear what an edit does, record the same passage before and after it, and write the old value back if it is worse.
 
 ```python
 original = fl.render("original.wav", bars=2)
-with fl.draft():
-    part = fl.channel(0)
-    part.set_levels(volume=part.volume * 0.8)
-    edit = fl.render("edit.wav", bars=2)
+part = fl.channel(0)
+volume = part.volume
+part.set_levels(volume=volume * 0.8)
+edit = fl.render("edit.wav", bars=2)
 check = fl.listen(edit, before=original)
 print(check)
 ```
@@ -314,7 +313,7 @@ There is no launch-mode setting: on Windows the kernel is always an AppContainer
 5. Never grant `ALL APPLICATION PACKAGES` or the kernel SID on the hosting harness's directories, user profiles, the spool root, or any parent of `FLMCP_KERNEL_ROOT`.
 
 The FL user, which runs the MCP server, creates the AppContainer profile and grants the workspace when it is first used; that needs no administrator rights.
-`fl-studio-agent --workspace-only` serves `run` with no FL session, for computer-use runs ([39](39-workspace-tools.md)).
+`fl-studio-agent --workspace-only` serves `run` with no FL session, for computer-use runs.
 
 **Acceptance on a box** (run cells through `run` after provisioning)
 

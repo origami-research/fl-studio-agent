@@ -5,7 +5,9 @@ plugin's state, so it sounds only when FL plays it. The agent project keeps one
 channel for that, "Audition", which nothing in the song plays: the preset is loaded
 there, the notes are written into the pattern that starts the arrangement, that
 channel alone is rendered (the render's own solo), and its notes are written back as
-they were, also when the render failed. The song's notes, mutes and every other
+they were, also when the render failed. Writing them back overwrites the phrase, so it is done only
+while the roll still holds that phrase, and the whole call is refused before it changes anything where FL
+cannot save in between. The song's notes, mutes and every other
 channel end as they began; the Audition channel keeps the preset last heard and its
 name, so the next audition finds it.
 
@@ -18,19 +20,17 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fl_mcp import errors
 from fl_mcp import sounds as stock_sounds
-from fl_mcp.ops import notes as ops_notes
 from fl_mcp.schemas import Audition, Note, Target
 
 from . import controls, loading
 from . import notes as note_ops
-from .controls import BEATS_PER_BAR, live_arrangement_span
+from .controls import live_arrangement_span
 
 if TYPE_CHECKING:
     from .facade import FLSession
@@ -70,12 +70,13 @@ def audition(session: FLSession, preset: str, notes: Sequence[Note] | None, outp
     if not phrase:
         raise errors.invalid_argument("fl.audition", "give at least one note, or none for the default phrase")
     end = max(n.start + n.length for n in phrase)
-    bars = max(1, math.ceil(end / BEATS_PER_BAR - 1e-9))
+    bars = controls.bar_count(session, end, controls.loop_mode(session))
     if bars > MAX_BARS:
         raise errors.invalid_argument("fl.audition", f"the notes run {bars} bars; an audition plays at most {MAX_BARS}")
+    session._require_note_path()
+    note_ops.require_saves(session, f"{preset!r} was not auditioned")
     channel = loading.channels_named(session, (AUDITION_CHANNEL,), "fl.audition")[AUDITION_CHANNEL]
     target = _target(session, channel)
-    session._require_note_path()
     before = note_ops.read_notes(session, target)  # raises when unknown: what to write back must be known first
     try:
         sound = loading.load_sound(session, channel, preset, "preset")
@@ -88,15 +89,27 @@ def audition(session: FLSession, preset: str, notes: Sequence[Note] | None, outp
     sound = sound.model_copy(update={"name": loading.name_channel(session, channel, AUDITION_CHANNEL)})
     try:
         # Inside the try: a write FL applied but did not confirm must still be put back.
-        ops_notes.write_notes(session, target, phrase, "replace")
+        session.note_writer.write(target, phrase, "replace", seen=before)
         render = controls.render_wav(session, output, start_bar=1, bars=bars, solo=(channel,))
     finally:
-        if before:
-            ops_notes.write_notes(session, target, before, "replace")
-        else:
-            ops_notes.clear_notes(session, target)
+        _put_back(session, target, phrase, before)
     log.info("auditioned %s on channel %d (pattern %d)", preset, channel, target.pattern)
     return Audition(sound=sound, render=render)
+
+
+def _put_back(session: FLSession, target: Target, phrase: list[Note], before: list[Note]) -> None:
+    """Give the roll its notes back, if it holds the phrase; if it holds them already, it is left alone."""
+    try:
+        now = note_ops.saved_roll(session, target).notes
+        if not note_ops.same_notes(now, before, session.note_writer.ppq()):
+            session.note_writer.write(target, before, "replace", seen=phrase)
+    except errors.ToolError as exc:
+        raise errors.ToolError(
+            exc.category,
+            f"The audition's notes may still be on the {AUDITION_CHANNEL} channel in pattern {target.pattern}. "
+            f"{exc.message}",
+            f"Read fl.pattern({target.pattern}).track({target.channel}).notes() before changing them. {exc.fix}",
+        ) from exc
 
 
 def _target(session: FLSession, channel: int) -> Target:

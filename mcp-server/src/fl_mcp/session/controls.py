@@ -6,6 +6,7 @@ landed - it never falls through to the file path (the v1 cascade bug).
 
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 import re
@@ -39,7 +40,9 @@ from fl_mcp.schemas import (
 
 from . import playback
 from .audition import Rack, audition
+from .detect import heartbeat_live
 from .link import LIVE_ANSWER_SECONDS
+from .songfile import NEVER_SAVED, UNREPORTED
 
 if TYPE_CHECKING:
     from .facade import FLSession
@@ -66,8 +69,8 @@ FL_LOOP_MODE_PATTERN = 0
 FL_LOOP_MODE_SONG = 1
 FL_SONGLENGTH_ABSTICKS = 2
 FL_STEPS_PER_BEAT = 4
-# The template is 4/4 and the note API speaks beats, so a bar is four beats.
-BEATS_PER_BAR = 4
+# The longest bar FL can be set to, in beats (16/2).
+FL_MAX_BAR_BEATS = 32
 
 log = logging.getLogger(__name__)
 
@@ -83,38 +86,62 @@ PITCH_SEMITONES = 1
 _NUMBER = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*$")
 
 
+def require_can_save(session: FLSession) -> None:
+    """Raise when this FL cannot save the open song, or would stop to ask for its name."""
+    if session.fl_license is FLLicense.TRIAL:
+        raise errors.fl_trial_unsupported("saving")
+    if session.song_file is NEVER_SAVED:
+        # FL would open its Save As window and answer nothing until someone closes it.
+        raise errors.ToolError(
+            "operation_unsafe",
+            "The open song has never been saved under a name of its own, so FL Studio could stop and ask for one. "
+            "Nothing was saved.",
+            "Ask the user to save the song once in FL Studio, under a name of its own. After that fl.save() works.",
+        )
+    if session.song_file is UNREPORTED:
+        raise errors.ToolError(
+            "operation_unsafe",
+            f"{UNREPORTED.why}, and saving a song with no name makes FL Studio stop and ask for one. Nothing was saved.",
+            UNREPORTED.fix,
+            retryable=True,
+        )
+    if session._ensure_hello() is None:
+        # A failed liveness probe does not shrink the save's documented
+        # budget.  In session mode that probe crosses the broker first; using
+        # 0 here made the resulting ctl.save error claim an expired request
+        # even though no save request had received a zero-second timeout.
+        raise session.link.not_answering("ctl.save", LIVE_ANSWER_SECONDS, "nothing was saved")
+
+
 def save_project(session: FLSession) -> None:
     """Save the live project to its .flp via FL's FPT_Save transport command.
 
     Live-verified 2026-09-02: live tempo 145 in RAM then save_project made the
     on-disk .flp reparse to 145 (was 130). FL's globalTransport return for
     FPT_Save is a non-flag internal int that varies per call, so it is NOT
-    surfaced - success is by-effect; a refusal raises below. Never under a
-    trial license (errors.fl_trial_unsupported).
+    surfaced - success is by-effect. ``require_can_save`` comes first.
     """
-    if session.fl_license is FLLicense.TRIAL:
-        raise errors.fl_trial_unsupported("saving")
-    if session._ensure_hello() is None or session.control is None:
-        # A failed liveness probe does not shrink the save's documented
-        # budget.  In session mode that probe crosses the broker first; using
-        # 0 here made the resulting ctl.save error claim an expired request
-        # even though no save request had received a zero-second timeout.
-        raise session.not_answering("ctl.save", LIVE_ANSWER_SECONDS, "nothing was saved")
-    session.link.command("ctl.save")
+    if session.link.call("ctl.save", [session.live.file.saves], timeout=LIVE_ANSWER_SECONDS) is False:
+        raise errors.ToolError(
+            "operation_unsafe",
+            "The song was saved in FL Studio just now, perhaps as another file. Nothing was saved over it.",
+            "Run it again.",
+            retryable=True,
+        )
 
 
 def _live_read(session: FLSession, op: str, args: list) -> object:
     """One live controller read: FL's answer, or a typed error naming why not."""
-    if session._ensure_hello() is None or session.control is None:
-        raise session.not_answering(op, LIVE_ANSWER_SECONDS, "nothing could be read")
+    if session._ensure_hello() is None:
+        raise session.link.not_answering(op, LIVE_ANSWER_SECONDS, "nothing could be read")
     return session.link.call(op, args, timeout=LIVE_ANSWER_SECONDS)
 
 
 def _live_write(session: FLSession, op: str, args: list) -> object:
     """One live controller write: FL's answer, or a typed error naming why not.
     Never a file fallback: the caller reads the change back from FL."""
-    if session._ensure_hello() is None or session.control is None:
-        raise session.not_answering(op, LIVE_ANSWER_SECONDS, "nothing was changed")
+    if session._ensure_hello() is None:
+        raise session.link.not_answering(op, LIVE_ANSWER_SECONDS, "nothing was changed")
     return session.link.call(op, args, timeout=LIVE_ANSWER_SECONDS)
 
 
@@ -125,6 +152,56 @@ def _live_int(session: FLSession, op: str, args: list | None = None) -> int:
     return value
 
 
+# -- bars -------------------------------------------------------------------------
+# A beat is a quarter note. How many make a bar is the open song's to say.
+
+
+def loop_mode(session: FLSession) -> int:
+    """FL_LOOP_MODE_PATTERN or FL_LOOP_MODE_SONG: which of the two a play or a render follows."""
+    return _live_int(session, "transport.getLoopMode")
+
+
+def pattern_bar_beats(session: FLSession) -> float:
+    """Beats in a bar of the project's time signature, which every pattern counts in."""
+    ppq = _live_int(session, "general.getRecPPQ")
+    bar_ticks = _live_int(session, "general.getRecPPB")
+    if ppq <= 0 or bar_ticks <= 0:
+        raise errors.fl_api_error("general.getRecPPB", f"returned {bar_ticks} ticks a bar at {ppq} a beat")
+    return bar_ticks / ppq
+
+
+def _ruler(session: FLSession, tick: int) -> tuple[int, int, int]:
+    """The bar, step and tick FL's song ruler shows at ``tick``: the project's time
+    signature and every signature marker before it. (general.getRecPPB ignores markers.)"""
+    shown = str(_live_read(session, "arrangement.currentTimeHint", [FL_LOOP_MODE_SONG, tick]))
+    try:
+        bar, step, rest = map(int, shown.split(":"))
+    except ValueError:
+        raise errors.fl_api_error("arrangement.currentTimeHint", f"returned {shown!r}, not bar:step:tick") from None
+    return bar, step, rest
+
+
+def bar_start(session: FLSession, bar: int, loop_mode: int = FL_LOOP_MODE_SONG) -> float:
+    """The beat at which ``bar`` starts: in the song, or inside a pattern."""
+    beats = (bar - 1) * pattern_bar_beats(session)
+    if loop_mode == FL_LOOP_MODE_PATTERN:
+        return beats
+    ppq = _live_int(session, "general.getRecPPQ")
+    tick = round(beats * ppq)
+    if _ruler(session, tick) != (bar, 1, 0):  # a signature marker moved it
+        ticks = range(bar * FL_MAX_BAR_BEATS * ppq)
+        tick = bisect.bisect_left(ticks, bar, key=lambda t: _ruler(session, t)[0])
+    return tick / ppq
+
+
+def bar_count(session: FLSession, beats: float, loop_mode: int = FL_LOOP_MODE_SONG) -> int:
+    """How many bars the first ``beats`` beats of the song, or of a pattern, reach into."""
+    if loop_mode == FL_LOOP_MODE_PATTERN:
+        return max(1, math.ceil(beats / pattern_bar_beats(session) - 1e-9))
+    ppq = _live_int(session, "general.getRecPPQ")
+    return _ruler(session, max(0, math.ceil(beats * ppq - 1e-6) - 1))[0]
+
+
 def live_arrangement_span(session: FLSession) -> RenderSpan:
     """How long FL's live arrangement plays from its start, in its current loop mode.
 
@@ -132,11 +209,11 @@ def live_arrangement_span(session: FLSession) -> RenderSpan:
     end, pattern mode the selected pattern's length, both at FL's live tempo.
     The saved .flp is never consulted: a trial FL never saves.
     """
-    loop_mode = _live_int(session, "transport.getLoopMode")
+    mode = loop_mode(session)
     tempo_bpm = _live_int(session, "mixer.getCurrentTempo") / 1000.0
     pattern: int | None = None
     source: Literal["song", "pattern"]
-    if loop_mode == FL_LOOP_MODE_SONG:
+    if mode == FL_LOOP_MODE_SONG:
         source = "song"
         ppq = _live_int(session, "general.getRecPPQ")
         if ppq <= 0:
@@ -149,42 +226,47 @@ def live_arrangement_span(session: FLSession) -> RenderSpan:
                 "Place a pattern on the playlist, or switch FL to pattern mode, then render again.",
             )
         beats = (last_tick + 1) / ppq
-    elif loop_mode == FL_LOOP_MODE_PATTERN:
+    elif mode == FL_LOOP_MODE_PATTERN:
         source = "pattern"
         pattern = _live_int(session, "patterns.patternNumber")
         beats = _live_int(session, "patterns.getPatternLength", [pattern]) / FL_STEPS_PER_BEAT
     else:
-        raise errors.fl_api_error("transport.getLoopMode", f"returned unknown loop mode {loop_mode}")
+        raise errors.fl_api_error("transport.getLoopMode", f"returned unknown loop mode {mode}")
 
     return RenderSpan(
         source=source,
         pattern=pattern,
+        bars=bar_count(session, beats, mode),
         beats=beats,
         tempo_bpm=tempo_bpm,
         seconds=beats * 60.0 / tempo_bpm,
     )
 
 
-def bar_range(span: RenderSpan, start_bar: int, bars: int | None) -> RenderSpan:
+def bar_range(session: FLSession, span: RenderSpan, start_bar: int, bars: int | None) -> RenderSpan:
     """The part of a live span from ``start_bar`` for ``bars`` bars (to its end when None).
 
     A range past the end is cut at the end, so the span says what actually plays; a
-    start past the end is refused. Bars are four beats (BEATS_PER_BAR).
+    start past the end is refused.
     """
     if isinstance(start_bar, bool) or not isinstance(start_bar, int) or start_bar < 1:
         raise errors.invalid_argument("fl.render", f"start_bar must be a whole number from 1, got {start_bar!r}")
     if bars is not None and (isinstance(bars, bool) or not isinstance(bars, int) or bars < 1):
         raise errors.invalid_argument("fl.render", f"bars must be a whole number from 1, or None, got {bars!r}")
-    start = (start_bar - 1) * BEATS_PER_BAR
-    if start >= span.beats:
-        total = max(1, math.ceil(span.beats / BEATS_PER_BAR - 1e-9))
+    total = span.bars
+    if start_bar > total:
         what = "song" if span.source == "song" else f"pattern {span.pattern}"
         raise errors.invalid_argument(
             "fl.render", f"the {what} is {total} bar{'s' if total != 1 else ''} long; start at bar 1 to {total}"
         )
-    end = span.beats if bars is None else min(span.beats, start + bars * BEATS_PER_BAR)
+    mode = FL_LOOP_MODE_SONG if span.source == "song" else FL_LOOP_MODE_PATTERN
+    start = bar_start(session, start_bar, mode)
+    end = span.beats if bars is None else min(span.beats, bar_start(session, start_bar + bars, mode))
     beats = end - start
-    return span.model_copy(update={"start_bar": start_bar, "beats": beats, "seconds": beats * 60.0 / span.tempo_bpm})
+    return span.model_copy(update={
+        "start_bar": start_bar, "bars": total - start_bar + 1 if bars is None else min(bars, total - start_bar + 1),
+        "start_beat": start, "beats": beats, "seconds": beats * 60.0 / span.tempo_bpm,
+    })
 
 
 def playing_notes(
@@ -205,13 +287,14 @@ def playing_notes(
             return None
         length = max(_live_int(session, "patterns.getPatternLength", [pattern]), 1) / FL_STEPS_PER_BEAT
         if start >= length:
-            bars = math.ceil(length / BEATS_PER_BAR)
+            bars = bar_count(session, length, loop_mode)
             raise errors.invalid_argument(
                 tool, f"pattern {pattern} is {bars} bar{'s' if bars != 1 else ''} long; start at bar 1 to {bars}"
             )
-        if session.project is None or not session.project.is_file():
+        try:
+            notes = session.all_notes()
+        except errors.NotePlaneUnavailable:
             return None
-        notes = session.all_notes()
         return {
             c.index: any(overlaps_looped(n, start, end, length) for n in notes.get((pattern, c.index), []))
             for c in state.channels
@@ -227,11 +310,12 @@ def playing_notes(
         )
     ppq = state.ppq or 1
     if start * ppq > last_tick:
-        bars = math.ceil((last_tick + 1) / ppq / BEATS_PER_BAR)
+        bars = bar_count(session, (last_tick + 1) / ppq)
         raise errors.invalid_argument(tool, f"the song is {bars} bars long; start at bar 1 to {bars}")
-    if session.project is None or not session.project.is_file():
+    try:
+        notes = session.all_notes()
+    except errors.NotePlaneUnavailable:
         return None
-    notes = session.all_notes()
     # The song FL opened, plus the clips Pattern.place and Pattern.automate added since.
     clips = [clip for clip in session.playlist() if clip.start < end and clip.start + clip.length > start]
     patterns = {clip.pattern for clip in clips if clip.pattern is not None}
@@ -251,8 +335,8 @@ def overlaps_looped(note: Note, start: float, end: float, length: float) -> bool
 
 
 def _play_seconds(span: RenderSpan) -> float:
-    """How long one render of ``span`` holds FL: the span, its decay tail, and the settle."""
-    return span.seconds + RENDER_TAIL_SECONDS + RENDER_SETTLE_SECONDS
+    """How long one render of ``span`` holds FL: the quiet before it, the span, its decay tail, and the settle."""
+    return playback.QUIET_SECONDS + span.seconds + RENDER_TAIL_SECONDS + RENDER_SETTLE_SECONDS
 
 
 def _check_capture_length(span: RenderSpan) -> None:
@@ -299,7 +383,8 @@ def _live_render(
     refused; a range or a soloed render may be silent, and is returned saying so.
     """
     response_timeout = min(10.0, max(2.0, seconds / 2.0 + 2.0))
-    playback.confirm_answering(session, "render_failed", "the render")
+    # The Bridge starts recording when FL starts playing, so a playing song is stopped first.
+    playback.silence(session, "render_failed", "the render", time.sleep)
     start = _capture_start(session, seconds, response_timeout)
     if not start.ok:
         log.warning("the Bridge refused capture_start: %s", start.err)
@@ -309,42 +394,32 @@ def _live_render(
             "Retry the render in a moment.",
             retryable=True,
         )
-    stop_error: errors.ToolError | None = None
     try:
-        # Position is a controller operation, so it remains on the control wire
-        # rather than reaching from the Bridge into FL on a mixer callback.
-        # The song's start in FL's default mode (a fraction of the song), as every render
-        # until 2026-11-03; any other bar in absolute ticks, as fl.meters positions.
-        position = [0] if start_tick == 0 else [start_tick, FL_SONGLENGTH_ABSTICKS]
-        positioned = session.link.request("transport.setSongPos", position, timeout=LIVE_ANSWER_SECONDS)
-        if not positioned.ok:
-            raise errors.ToolError(
-                "render_failed",
-                positioned.err or "FL refused loop start",
-                "Wait for FL to settle, then retry.",
-                retryable=True,
-            )
-        session.link.command("transport.start")
-        # The Bridge ends recording at its requested frame count. This is only
-        # the bounded transport wait before we ask it to finalize the WAV.
-        time.sleep(seconds + RENDER_SETTLE_SECONDS)
+        with playback.stopping(session):
+            # Position is a controller operation, so it remains on the control wire
+            # rather than reaching from the Bridge into FL on a mixer callback.
+            # The song's start in FL's default mode (a fraction of the song), as every render
+            # until 2026-11-03; any other bar in absolute ticks, as fl.check positions.
+            position = [0] if start_tick == 0 else [start_tick, FL_SONGLENGTH_ABSTICKS]
+            positioned = session.link.request("transport.setSongPos", position, timeout=LIVE_ANSWER_SECONDS)
+            if not positioned.ok:
+                raise errors.ToolError(
+                    "render_failed",
+                    positioned.err or "FL refused loop start",
+                    "Wait for FL to settle, then retry.",
+                    retryable=True,
+                )
+            session.link.command("transport.start")
+            # The Bridge ends recording at its requested frame count. This is only
+            # the bounded transport wait before we ask it to finalize the WAV.
+            time.sleep(seconds + RENDER_SETTLE_SECONDS)
     finally:
-        try:
-            stop_error = playback.stop(session)
-        finally:
-            with session._transport_use():
-                stopped_cmd = session.transport.send("capture_stop")
-                stopped = session.transport.await_response(stopped_cmd, timeout=response_timeout)
+        with session._transport_use():
+            stopped_cmd = session.transport.send("capture_stop")
+            stopped = session.transport.await_response(stopped_cmd, timeout=response_timeout)
 
-    stop_detail = (
-        f"; transport.stop was unacknowledged: {stop_error.message}"
-        if stop_error is not None and stop_error.category == "control_plane_unavailable"
-        else f"; transport.stop failed: {stop_error.message}"
-        if stop_error is not None
-        else ""
-    )
     if not stopped.ok or not stopped.path or stopped.frames_written is None:
-        log.warning("Bridge capture_stop failed: %s%s", stopped.err, stop_detail)
+        log.warning("Bridge capture_stop failed: %s", stopped.err)
         raise errors.ToolError(
             "render_failed",
             "The render recorded no audio.",
@@ -353,7 +428,7 @@ def _live_render(
         )
     captured = Path(stopped.path)
     if not captured.is_file() or captured.stat().st_size <= 44:
-        log.warning("Bridge capture WAV %s is missing or empty%s", captured, stop_detail)
+        log.warning("Bridge capture WAV %s is missing or empty", captured)
         raise errors.ToolError(
             "render_failed",
             "The render's recording is missing or empty.",
@@ -369,8 +444,8 @@ def _live_render(
         or abs(stopped.frames_written - expected_frames) > expected_frames * 0.01
     ):
         log.warning(
-            "Bridge capture did not verify: requested=%s written=%s rate=%s drops=%s%s",
-            expected_frames, stopped.frames_written, stopped.sample_rate, stopped.drop_count, stop_detail,
+            "Bridge capture did not verify: requested=%s written=%s rate=%s drops=%s",
+            expected_frames, stopped.frames_written, stopped.sample_rate, stopped.drop_count,
         )
         raise errors.ToolError(
             "render_failed",
@@ -382,7 +457,7 @@ def _live_render(
         frames, rate = audio.wav_format(captured)
         lufs = audio.integrated_lufs(captured)
     except (OSError, ValueError) as exc:
-        log.warning("Bridge WAV %s could not be read: %s%s", captured, exc, stop_detail)
+        log.warning("Bridge WAV %s could not be read: %s", captured, exc)
         raise errors.ToolError(
             "render_failed",
             f"The render's recording could not be read: {exc}.",
@@ -396,8 +471,8 @@ def _live_render(
         or (refuse_silence and silent)
     ):
         log.warning(
-            "Bridge WAV did not verify: frames=%s/%s rate=%s/%s lufs=%.1f%s",
-            frames, expected_frames, rate, start.sample_rate, lufs, stop_detail,
+            "Bridge WAV did not verify: frames=%s/%s rate=%s/%s lufs=%.1f",
+            frames, expected_frames, rate, start.sample_rate, lufs,
         )
         refused = refuse_silence and silent
         raise errors.ToolError(
@@ -408,12 +483,6 @@ def _live_render(
             else "Retry the render.",
             retryable=True,
         )
-    if stop_error is not None:
-        log.warning(
-            "transport.stop was unacknowledged, also once FL was given time to answer; FL may still "
-            "be playing; the next transport command re-seats it: %s",
-            stop_error.message,
-        )
     output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(captured, output)
     return output, silent
@@ -421,17 +490,17 @@ def _live_render(
 
 def _prepare_render(session: FLSession, start_bar: int, bars: int | None) -> tuple[RenderSpan, RenderSpan, int]:
     """The live span, the part of it to record, and the absolute tick it starts at."""
-    if not session.caps.bridge_live:
+    if not heartbeat_live(session._report()):
         log.warning("render refused: the Master-insert Bridge is not live (check bridge_heartbeat.txt)")
         raise errors.fl_not_prepared("render_failed", "nothing was recorded")
     whole = live_arrangement_span(session)
-    span = bar_range(whole, start_bar, bars)
+    span = bar_range(session, whole, start_bar, bars)
     start_tick = 0
     if start_bar > 1:
         ppq = _live_int(session, "general.getRecPPQ")
         if ppq <= 0:
             raise errors.fl_api_error("general.getRecPPQ", f"returned {ppq} ticks per beat")
-        start_tick = (start_bar - 1) * BEATS_PER_BAR * ppq
+        start_tick = round(span.start_beat * ppq)
     return whole, span, start_tick
 
 
@@ -506,8 +575,7 @@ def render_stems(
     if channels:
         heard, skipped = list(dict.fromkeys(channels)), []
     else:
-        start = (span.start_bar - 1) * BEATS_PER_BAR
-        playing = playing_notes(session, state, start, start + span.beats, "fl.render")
+        playing = playing_notes(session, state, span.start_beat, span.start_beat + span.beats, "fl.render")
         heard = [i for i in rack if playing is None or playing.get(i)]
         skipped = [i for i in rack if i not in heard]
     if by == "channels":
@@ -519,7 +587,7 @@ def render_stems(
             (f"mixer{t}-{names.get(t, '')}", tuple(i for i in heard if rack[i].mixer_track == t)) for t in tracks
         ]
     if not groups:
-        last = span.start_bar + max(1, math.ceil(span.beats / BEATS_PER_BAR - 1e-9)) - 1
+        last = span.start_bar + span.bars - 1
         where = f"bar {last}" if last == span.start_bar else f"bars {span.start_bar}-{last}"
         raise errors.ToolError(
             "invalid_argument",
@@ -563,9 +631,8 @@ def set_tempo(session: FLSession, bpm: float) -> float:
     """Live only, confirmed via the getCurrentTempo readback (BPM x 1000), which it returns.
     When FL does not answer it raises: the saved song is never rewritten in its place,
     which would need FL killed and reopened and would lose its unsaved work."""
-    if session._ensure_hello() is None or session.control is None:
-        raise session.not_answering("mixer.setCurrentTempo", LIVE_ANSWER_SECONDS, "the tempo was not changed")
-    session._history.take_back("mixer.setCurrentTempo", [_live_int(session, "mixer.getCurrentTempo") / 1000.0, 1])
+    if session._ensure_hello() is None:
+        raise session.link.not_answering("mixer.setCurrentTempo", LIVE_ANSWER_SECONDS, "the tempo was not changed")
     resp = session.link.request("mixer.setCurrentTempo", [bpm, 1], timeout=LIVE_ANSWER_SECONDS)
     if not resp.ok:
         # Unsafe-at-current-time means busy (warm-up window after a
@@ -606,19 +673,17 @@ def set_channel_levels(
     if volume is None and pan is None and pitch_semitones is None:
         raise ValueError("nothing to change - pass volume, pan and/or pitch_semitones")
 
-    if session._ensure_hello() is None or session.control is None:
-        raise session.not_answering("channels.setChannelVolume", LIVE_ANSWER_SECONDS, "the levels were not changed")
+    if session._ensure_hello() is None:
+        raise session.link.not_answering("channels.setChannelVolume", LIVE_ANSWER_SECONDS, "the levels were not changed")
     requested = [
         ("volume", "channels.setChannelVolume", [channel, volume, PICKUP_NONE]),
         ("pan", "channels.setChannelPan", [channel, pan, PICKUP_NONE]),
         ("pitch_semitones", "channels.setChannelPitch", [channel, pitch_semitones, PITCH_SEMITONES, PICKUP_NONE]),
     ]
     applied: list[str] = []
-    for (field_name, op, args), (_, get, get_args) in zip(requested, _CHANNEL_LEVEL_READS):
+    for field_name, op, args in requested:
         if args[1] is None:
             continue
-        put = [channel, _live_read(session, get, get_args(channel)), *args[2:]]
-        session._history.take_back(op, put)
         resp = session.link.request(op, args, timeout=LIVE_ANSWER_SECONDS)
         if not resp.ok:
             if errors.is_operation_unsafe(resp.err or ""):
@@ -899,14 +964,13 @@ def set_plugin_param(
             raise errors.fl_api_error("plugins.getParamValue", f"invalid value for {name!r}")
         return float(raw)
 
-    previous = read_value()
+    read_value()  # a parameter FL cannot report could not be confirmed
     if isinstance(target, MixerEffect):
-        # FL can swap a plugin during parameter lookup. Check before recording
-        # an inverse or sending a value to the new occupant of this slot.
+        # FL can swap a plugin during parameter lookup. Check before
+        # sending a value to the new occupant of this slot.
         check_effect(session, target)
     else:
         channel_index(session, target)
-    session._history.take_back("plugins.setParamValue", [previous, index, channel, slot, PICKUP_NONE])
     # FL's generic plugin API is positional: value first, then the index
     # advertised by getParamCount/getParamName/getParamValue.
     session.link.call(

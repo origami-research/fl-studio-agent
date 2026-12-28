@@ -498,15 +498,15 @@ def test_an_unpublished_stem_model_costs_fl_separate_only(tmp_path, spec):
     assert (tmp_path / "clap-text-int8.onnx").read_bytes() == GOOD
 
 
-def test_fl_mcp_install_exits_zero_when_sound_search_is_not_published(tmp_path, monkeypatch, capsys, spec):
+def test_fl_mcp_install_exits_zero_when_sound_search_is_not_published(tmp_path, monkeypatch, capsys, spec, setup_host):
     from fl_mcp.fl import install as install_mod
     from fl_mcp.fl.steps import InstallStep
 
     ok = InstallStep(status="OK", detail="done")
     monkeypatch.setattr(install_mod, "fl_settings_dirs", lambda: [tmp_path])
     monkeypatch.setattr(install_mod, "fl_process_running", lambda: False)
-    for name in ("install_agent_project", "install_note_script", "configure_midi", "check_midi_ports"):
-        monkeypatch.setattr(install_mod, name, lambda ok=ok: ok)
+    for name in ("install_agent_project", "remove_retired_script", "configure_midi", "check_midi_ports"):
+        monkeypatch.setattr(install_mod, name, lambda *args: ok)
     monkeypatch.setattr(install_mod.sound_packs, "install", lambda: ok)
     real = sound_search.install
     monkeypatch.setattr(sound_search, "install", lambda: real(tmp_path, fetch=_not_found))

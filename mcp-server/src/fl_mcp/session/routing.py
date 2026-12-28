@@ -72,9 +72,6 @@ def _require_slot(session: FLSession, call: str, track: int, slot: int) -> None:
 def route_channel(session: FLSession, channel: int, mixer_track: int) -> ChannelRoute:
     """Send a channel's sound to ``mixer_track`` and return the track FL now routes it to."""
     _require_mixer_track(session, "Channel.route", mixer_track)
-    session._history.take_back(
-        "channels.setTargetFxTrack", [channel, _live_int(session, "channels.getTargetFxTrack", [channel])]
-    )
     _live_write(session, "channels.setTargetFxTrack", [channel, mixer_track])
     confirmed = _live_int(session, "channels.getTargetFxTrack", [channel])
     if confirmed != mixer_track:
@@ -93,14 +90,14 @@ def set_send(
     for track in (source, target):
         _require_mixer_track(session, "MixerTrack.send", track)
     was_on = bool(_live_read(session, "mixer.getRouteSendActive", [source, target]))
-    if was_on:  # undo runs these last to first: the send on, FL told, then its level
-        session._history.take_back(
-            "mixer.setRouteToLevel", [source, target, _live_read(session, "mixer.getRouteToLevel", [source, target])]
-        )
-    session._history.take_back("mixer.afterRoutingChanged", [])
-    session._history.take_back("mixer.setRouteTo", [source, target, was_on])
-    _live_write(session, "mixer.setRouteTo", [source, target, on])
+    answer = _live_write(session, "mixer.setRouteTo", [source, target, on])
     _live_write(session, "mixer.afterRoutingChanged", [])
+    # Read the switch back before the level: a send FL refused has none to set.
+    active = _live_read(session, "mixer.getRouteSendActive", [source, target])
+    if not isinstance(active, (bool, int)):
+        raise errors.fl_api_error("mixer.getRouteSendActive", f"reported the send as {active!r}")
+    if bool(active) != on:
+        raise _send_refused(session, source, target, on=on, was_on=was_on, answer=answer)
     if level is not None:
         try:
             _live_write(session, "mixer.setRouteToLevel", [source, target, level])
@@ -110,22 +107,11 @@ def set_send(
                 f"{_where(target)} but did not take its level: {exc.message}",
                 fix="Set the level again; the send keeps the state FL already took.",
             ) from exc
-    active = _live_read(session, "mixer.getRouteSendActive", [source, target])
-    if not isinstance(active, (bool, int)):
-        raise errors.fl_api_error("mixer.getRouteSendActive", f"reported the send as {active!r}")
     # A send that is off has no level: FL answers getRouteToLevel "Index out of range" (live, 2026-11-02).
-    confirmed_level = _live_read(session, "mixer.getRouteToLevel", [source, target]) if active else None
-    if active and not isinstance(confirmed_level, (int, float)):
+    confirmed_level = _live_read(session, "mixer.getRouteToLevel", [source, target]) if on else None
+    if on and not isinstance(confirmed_level, (int, float)):
         raise errors.fl_api_error("mixer.getRouteToLevel", f"reported the send's level as {confirmed_level!r}")
-    sent = MixerSend(
-        source=source, target=target, on=bool(active), level=None if confirmed_level is None else float(confirmed_level)
-    )
-    if sent.on != on:
-        raise WriteRejected(
-            f"FL Studio left the send from {_where(source)} to {_where(target)} {'on' if sent.on else 'off'}.",
-            fix="Check both mixer tracks, then send again.",
-            retryable=False,
-        )
+    sent = MixerSend(source=source, target=target, on=on, level=None if confirmed_level is None else float(confirmed_level))
     if level is not None and sent.level is not None and abs(sent.level - level) > LEVEL_TOLERANCE:
         raise WriteRejected(
             f"FL Studio set the send from {_where(source)} to {_where(target)} to level "
@@ -135,6 +121,39 @@ def set_send(
     return sent
 
 
+def _send_refused(
+    session: FLSession, source: int, target: int, *, on: bool, was_on: bool, answer: object
+) -> WriteRejected:
+    """Why the send did not switch. FL answers setRouteTo -1 when it refuses (live, 26.2.3), which
+    does not say why, so a loop is named only when the routing FL reports shows one."""
+    left = f"FL Studio left the send from {_where(source)} to {_where(target)} {'off' if on else 'on'}"
+    if was_on != on:
+        left += ", so nothing was changed"
+    fix = "Check both mixer tracks in FL's mixer."
+    path = _route(session, target, source) if on else None
+    if path:
+        left += f". The send would be a loop: {' sends to '.join(_where(t) for t in path)}"
+        fix = "Turn off one of the sends on that path, or send to another mixer track."
+    return WriteRejected(f"{left} (mixer.setRouteTo answered {answer!r}).", fix=fix, retryable=False)
+
+
+def _route(session: FLSession, start: int, end: int) -> list[int] | None:
+    """The mixer tracks from ``start`` to ``end`` along the sends FL reports, or None."""
+    try:
+        sends = {t.index: [s.target for s in t.sends] for t in session.mixer_tracks()}
+    except errors.ToolError:
+        return None  # the refusal stands without its reason
+    paths, seen = [[start]], {start}
+    for path in paths:  # grows as it is read: the shortest route first
+        if path[-1] == end:
+            return path
+        for track in sends.get(path[-1], []):
+            if track not in seen:
+                seen.add(track)
+                paths.append([*path, track])
+    return None
+
+
 def set_mixer_levels(
     session: FLSession, track: int, *, volume: float | None = None, pan: float | None = None
 ) -> MixerLevels:
@@ -142,13 +161,12 @@ def set_mixer_levels(
     (-1..1), and return FL's readback of both."""
     _require_mixer_track(session, "MixerChannel.set_levels", track)
     landed: list[str] = []
-    for name, op, get, value in (
-        ("volume", "mixer.setTrackVolume", "mixer.getTrackVolume", volume),
-        ("pan", "mixer.setTrackPan", "mixer.getTrackPan", pan),
+    for name, op, value in (
+        ("volume", "mixer.setTrackVolume", volume),
+        ("pan", "mixer.setTrackPan", pan),
     ):
         if value is None:
             continue
-        session._history.take_back(op, [track, _live_read(session, get, [track]), PICKUP_NONE])
         try:
             _live_write(session, op, [track, value, PICKUP_NONE])
         except errors.ToolError as exc:

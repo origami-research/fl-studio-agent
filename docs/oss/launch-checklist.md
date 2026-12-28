@@ -14,7 +14,26 @@ flpkit 0.8.1 was published on 2026-09-06; the engine now depends on the released
 ## Step 7, mechanised: every release
 
 Releases run on a fresh macOS runner, not on a developer Mac (owner rule of 2026-10-27: no test suites on the owner's Mac).
-After the release commit is merged, start the `publish` workflow by hand; starting it is the publication approval:
+After the release commit is merged, build what will be published and try it in real FL Studio. The publisher refuses to publish anything else, and has no option to skip this:
+
+```bash
+scripts/oss/build-public-mirror.sh /tmp/release/mirror.git
+git clone --branch main /tmp/release/mirror.git /tmp/release/public
+bash /tmp/release/public/scripts/build-wheel.sh --release --out /tmp/release/dist
+live candidate /tmp/release/public /tmp/release/dist/*.whl --installer flstudio_win64_26.2.3.5893.exe \
+  --out /tmp/release/live                                                          # `live`: harness/live/README.md
+# The Mac Bridge users get: build it once, from the same tree, on macOS, then ask that exact file.
+bash /tmp/release/public/native/scripts/fetch_sdk.sh
+cmake -S /tmp/release/public/native -B /tmp/release/mac -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+cmake --build /tmp/release/mac --target bridge
+cp "/tmp/release/mac/FL MCP Bridge_x64.dylib" /tmp/release/live/fl-mcp-bridge-macos-universal.dylib
+bash /tmp/release/public/native/scripts/check_shipped_bridge.sh /tmp/release/live/fl-mcp-bridge-macos-universal.dylib
+bash scripts/oss/check-macos-bridge.sh /tmp/release/live/fl-mcp-bridge-macos-universal.dylib
+gh release create candidate-vX.Y.Z --prerelease --notes "Tested, not published" /tmp/release/live/evidence.json \
+  /tmp/release/live/fl-mcp-bridge-windows-x64.dll /tmp/release/live/fl-mcp-bridge-macos-universal.dylib  # in the private repository
+```
+
+Then start the `publish` workflow by hand; starting it is the publication approval:
 
 ```bash
 # After review of the filtered main commit and the Desktop wheel pin
@@ -32,16 +51,20 @@ The workflow runs the same two commands a release machine would:
 ```bash
 scripts/oss/build-public-mirror.sh <mirror.git>
 scripts/oss/publish-public-mirror.sh --repo origami-research/fl-studio-agent --tag vX.Y.Z --mirror <mirror.git> \
-  --commit "$REVIEWED_PUBLIC_COMMIT" --wheel-sha256 "$REVIEWED_WHEEL_SHA256" --i-approve-publication
+  --commit "$REVIEWED_PUBLIC_COMMIT" --wheel-sha256 "$REVIEWED_WHEEL_SHA256" \
+  --windows-bridge fl-mcp-bridge-windows-x64.dll --mac-bridge fl-mcp-bridge-macos-universal.dylib \
+  --evidence evidence.json --i-approve-publication
 ```
+
+`--mac-bridge` is required, also with `--resume`. The verification builds the library again only to compare: the two must be equal byte for byte, so build the file with the compiler and SDK of the machine that publishes it (the `publish` workflow's runner, if that is where it runs). After packing and before the first push the publisher runs `native/scripts/check_shipped_bridge.sh` on the packed file, for both processors: FL's song changes only when its controller script asks. A missing file, other bytes, or a check that fails or cannot run stops the release with nothing pushed.
 
 Before a release, bump `version` in `mcp-server/pyproject.toml`, run `python3 scripts/install_links.py` (it regenerates `server.json` and the bundle manifest with the new version) and `uv run fl-mcp-contract > ../contracts/fl-mcp.json` from `mcp-server/` (the contract carries the version), relock with `uv lock`, and add the release notes at `docs/releases/vX.Y.Z.md`, all merged on main.
 
-The publish script runs the verifier on the mirror in the same invocation, builds and smoke-tests the release wheel and sdist and packs the Claude Desktop bundle from the mirror's `main`, confirms the PyPI version is free and a token is present (`UV_PUBLISH_TOKEN` or `~/.config/pypi/token`, never printed), and checks the target repository (the tag is new and its `main` is an ancestor).
+The publish script first runs the verifier on the mirror in the same invocation, which builds and smoke-tests the release wheel and sdist. It then checks the live record against that wheel: the record must name this exact public commit, wheel and Windows Bridge, come from the current cases, show every case passed on every required FL version, and list on each machine exactly the engine files that are in the wheel (`scripts/oss/evidence.py`). It then packs the Claude Desktop bundle from the mirror's `main`, confirms the PyPI version is free and a token is present (`UV_PUBLISH_TOKEN` or `~/.config/pypi/token`, never printed), and checks the target repository (the tag is new and its `main` is an ancestor).
 
 1. The publisher pushes the verified commit to public `main` and its lightweight tag. That tag starts `.github/workflows/release.yml`. Keep announcements on hold while the new version is visible on GitHub ahead of PyPI.
-2. The public workflow builds and tests both Bridges at that commit through `.github/workflows/native.yml`. It publishes the universal Mac library, Windows x64 DLL, Claude Desktop bundle, Bridge notice, `SOURCE_COMMIT` and `SHA256SUMS`. Retries leave published assets untouched.
-3. After the native release job succeeds, the publisher independently downloads each asset anonymously using the same URLs as `fl-mcp-install`. It checks the entire manifest, the source commit, public main and tag before uploading any Python file.
+2. The publisher creates the GitHub release with the Windows DLL that was tested in FL Studio, the `--mac-bridge` file that passed its check, the Claude Desktop bundle, Bridge notice, `SOURCE_COMMIT` and `SHA256SUMS`. The public workflow no longer builds the Bridge: another build has other bytes, which nobody would have tried in FL. Retries leave published assets untouched.
+3. The publisher downloads each asset anonymously using the same URLs as `fl-mcp-install`. It checks the entire manifest, that each downloaded Bridge has the hash of the tested file (`SHA256SUMS` agreeing is not enough), the source commit, public main and tag before uploading any Python file.
 4. The publisher compares both PyPI file digests with the verified builds and checks a clean install, installed commands and `fl-mcp-contract`. In the public run a Linux job waits for both Python files. A fresh Mac then exercises the published package over stdio before the registry job publishes `server.json` using GitHub OIDC. The publisher waits for this run to pass.
 
 Updates are fast-forward only.
@@ -58,6 +81,7 @@ The publisher requires a fresh PASS, a clean removal set, release notes, a match
 - Run the same publication with `-f resume=true` (script flag `--resume`). Keep main at the release commit until it finishes. An existing tag must match that exact public commit and main. A matching main with no tag can resume the tag push.
 - If the tag push started no public run, a public maintainer can run `gh workflow run release.yml -R origami-research/fl-studio-agent --ref vX.Y.Z` and resume the publisher. For failed jobs, inspect the run and use `gh run rerun RUN_ID -R origami-research/fl-studio-agent --failed`. This includes a timed-out wait for PyPI. The publisher token needs only Actions read.
 - Resume accepts only byte-identical, unyanked Python files. If PyPI accepted just the wheel or sdist, it sends the missing file. A mismatched commit or conflicting public file stops the run. Investigate before choosing a new version. Never move a public tag or overwrite downloads.
+- A release that stopped while its downloads were being uploaded can be left as a draft, which the anonymous download check refuses. Delete the draft (`gh release delete vX.Y.Z -R origami-research/fl-studio-agent`, without `--cleanup-tag`) and resume with the same Bridges and record.
 
 ## How the mirror is built
 
@@ -65,6 +89,7 @@ Only paths in `docs/oss/public-allowlist.txt` are published; `AGENTS.md`, `taste
 `scripts/oss/build-public-mirror.sh <dest.git>` rewrites a fresh mirror clone of the private repository:
 
 1. Paths: the history removal set goes first, then only the public allowlist stays.
+   A test file that imports `harness/` at its top goes in the removal set; the private suite still runs it, and the public tree, which has no `harness/`, never gets it.
 2. Public HEAD must already satisfy the history redactions; the build refuses otherwise, so the published `main` is exactly what was reviewed.
    CI runs this same check (`build-public-mirror.sh --check-head`) on every pull request, so a change that would make the build refuse fails before it merges.
 3. File contents: the private product's name and links into its repository are rewritten in every file version.

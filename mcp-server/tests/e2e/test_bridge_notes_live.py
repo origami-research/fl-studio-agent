@@ -13,8 +13,8 @@ import sys
 
 import pytest
 
+from e2e.owned_fl import require_no_fl
 from fl_mcp.fl.paths import fl_app
-from fl_mcp.fl.process import fl_process_running
 
 pytestmark = pytest.mark.e2e
 
@@ -25,8 +25,7 @@ def test_bridge_rewrite_receipts_follow_live_state() -> None:
         pytest.skip("live-FL e2e disabled; set FL_E2E=1 to run")
     if not fl_app().exists():
         pytest.skip("FL Studio not installed")
-    if fl_process_running():
-        pytest.skip("bridge receipt probe requires FL Studio closed before it starts")
+    require_no_fl()
 
     source = '''
 import json
@@ -36,7 +35,7 @@ track = fl.pattern().track(0)
 track.write([Note(key=48, start=0, length=1)], mode="merge")
 replaced = track.write([Note(key=60, start=0, length=1)], mode="replace")
 merged = track.write([Note(key=64, start=1, length=1)], mode="merge")
-backend = fl._session.store.last_action().backend
+backend = list(fl._session.store.history())[-1].backend
 read = [n.key for n in track.notes()]
 print("BRIDGE_RECEIPTS=" + json.dumps([replaced.model_dump(), merged.model_dump(), backend, read]))
 '''

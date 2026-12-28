@@ -45,8 +45,8 @@ def test_exec_prints_trailing_result_and_restores_environment(monkeypatch, tmp_p
     spool = tmp_path / "spool"
     project = tmp_path / "song.flp"
     endpoint = BridgeEndpoint(proto=2, port=9000, token="a" * 32, pid=7)
-    monkeypatch.delenv(dev_session.ENV_PROJECT, raising=False)
-    monkeypatch.delenv(dev_session.ENV_SPOOL, raising=False)
+    monkeypatch.delenv(dev_session.ENV_AGENT_PROJECT, raising=False)
+    monkeypatch.delenv(dev_session.ENV_SPOOL_ROOT, raising=False)
     monkeypatch.setattr(dev_session, "launch_fl", lambda *args, **kwargs: None)
     monkeypatch.setattr(dev_session, "_wait_for_bridge", lambda root: endpoint)
     monkeypatch.setattr(dev_session, "_wait_for_hello", lambda root: None)
@@ -55,8 +55,8 @@ def test_exec_prints_trailing_result_and_restores_environment(monkeypatch, tmp_p
 
     assert dev_session.main(["--project", str(project), "--spool", str(spool), "--exec", "1 + 2"]) == 0
     assert capsys.readouterr().out == "3\n"
-    assert dev_session.ENV_PROJECT not in dev_session.os.environ
-    assert dev_session.ENV_SPOOL not in dev_session.os.environ
+    assert dev_session.ENV_AGENT_PROJECT not in dev_session.os.environ
+    assert dev_session.ENV_SPOOL_ROOT not in dev_session.os.environ
 
 
 def test_teardown_requires_its_own_marker(monkeypatch, tmp_path):

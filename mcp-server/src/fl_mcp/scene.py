@@ -37,7 +37,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from . import flp
@@ -72,12 +71,6 @@ def rows_from_notes(notes: Mapping[tuple[int, int], Sequence[Note]]) -> list[Sce
     ]
 
 
-def project_rows(project: Path) -> list[SceneRow]:
-    """Rows decoded from a saved project file (ticks -> beats)."""
-    proj = flp.read(Path(project))
-    return rows_from_project(proj)
-
-
 def rows_from_project(proj: flp.FlpProject) -> list[SceneRow]:
     """Rows decoded from an already parsed project file (ticks -> beats)."""
     return [
@@ -104,12 +97,6 @@ class ClipRow:
     pattern: int | None = None
     channel: int | None = None
     arrangement: int = 0
-
-
-def read_clips(project: Path) -> list[ClipRow]:
-    """Load playlist clips via the flp reader (ticks -> beats). The test seam."""
-    proj = flp.read(Path(project))
-    return clips_from_project(proj)
 
 
 def clips_from_project(proj: flp.FlpProject) -> list[ClipRow]:
@@ -326,6 +313,8 @@ def _playlist(clips: Sequence[PlaylistClip], arrangements: list[int | None]) -> 
     untracked = sum(c.track is None for c in clips)
     if untracked:
         digest["untracked"] = untracked
+    if unconfirmed := sum(not c.confirmed for c in clips):
+        digest["unconfirmed"] = unconfirmed
     digest["arrangements"] = [
         {
             "arrangement": arrangement,

@@ -9,19 +9,21 @@
 // exercised under ASan/UBSan against a mock host with a temp spool dir, with
 // no FL Studio in the loop (bridge_core_test.cpp, bridge_udp_test.cpp).
 //
-// The spool protocol is docs/03 / mcp-server/src/fl_mcp/spool.py (proto 2),
-// shared with the piano roll .pyscript so either consumer applies a command
-// exactly once via the shared ledger. The Bridge serves the same commands
-// over TWO carriers - this file spool and the localhost UDP transport
-// (bridge_udp.*, docs/22) - through ONE executor (ExecuteCommand) and that
-// one ledger; only delivery and disposal differ per carrier.
+// The spool protocol is mcp-server/src/fl_mcp/core/carriers/spool.py (proto 2);
+// the ledger makes each command apply exactly once. Commands that leave the song alone come
+// over this file spool's queue or the localhost UDP transport (bridge_udp.*, docs/22), on the
+// Bridge's own tick; a song-changing one is a file that FL's controller script runs through ScriptEdit.
+// All go through ONE executor (ExecuteCommand) and that one ledger.
 #pragma once
 
+#include <chrono>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +31,8 @@
 // The SDK types (TFruityPlugHost, TNotesParams, ...) are anonymous-struct
 // typedefs, so they cannot be forward-declared; include the header directly.
 #include FL_MCP_PLUGIN_API_HEADER
+
+#include "bridge_song_file.h"
 
 // L2's generated capability profile (gen_layout output): version-specific
 // constants + the struct-assert wall. Included here after the SDK API so a
@@ -43,11 +47,17 @@
 
 namespace bridge_core {
 
-// Must match mcp-server/src/fl_mcp/schemas.py SCHEMA_VERSION and the pyscript's
-// PROTO_VER; a mismatched command is claimed and refused with an error response.
+// Must match mcp-server/src/fl_mcp/schemas.py SCHEMA_VERSION;
+// a mismatched command is claimed and refused with an error response.
 constexpr int kProtoVersion = 2;
-// A v2 reader must refuse writes it cannot bind to the recipient song.
-constexpr int kMutationProto = 3;
+// What a song-changing command means, published as the heartbeat's proto=. Must match
+// schemas.py BRIDGE_PROTO. 6: add_notes only adds, at FL's current pattern and selected
+// channel; load_in_channel carries a whole roll to replace or clear one; every Bridge file is
+// in <FLMCP>/<FL process id>/; and a song-changing command runs only inside a turn of FL's
+// controller script, which sets the target and checks the command first (ScriptEdit).
+// 7: the Bridge counts FL's saves and names the open song's file (bridge_song_file.h), which an edit that
+// overwrites notes relies on.
+constexpr int kMutationProto = 7;
 
 // One per plugin instance. Dispatcher can run on the mixer thread. It only
 // retires the old epoch. The next heartbeat creates the replacement.
@@ -71,8 +81,10 @@ constexpr int kDefaultPPQ = fl_profile::kDefaultPPQ;
 #else
 constexpr int kDefaultPPQ = 96;
 #endif
-constexpr int kMaxConsumedIds = 64;   // ledger ring size
+constexpr int kMaxConsumedIds = 64;   // ledger ring size; a receipt outlives it (AlreadyConsumed)
 constexpr int kMaxNotesPerCommand = 5000;  // schemas.AddNotesArgs max_length
+constexpr int kMaxEditWaitSeconds = 120;  // furthest ahead a song-changing command's expires_at may be
+constexpr std::chrono::seconds kMaxTurn{1};
 
 struct CaptureReceipt {
   bool ok = false;
@@ -106,13 +118,12 @@ class CaptureControl {
 // `home` must be non-null.
 std::string UserDataDir(const char *home);
 
-// The spool roots the Bridge reads/writes, most-preferred first. Mirrors
-// mcp-server/src/fl_mcp/flpaths.py SPOOL_SUBDIRS: FL grants writes under
-// "Piano roll scripts" recursively but not elsewhere in Settings.
-// `home` is injectable so tests can point at a temp dir instead of the real
-// Image-Line tree. A non-empty `spool_root` is a per-session override and
-// deliberately replaces the fallback roots: a session has one mailbox.
+// The folder that holds every FL's mailbox: Settings/Piano roll scripts/FLMCP under
+// `home` (FL grants writes under "Piano roll scripts" only), or a non-empty
+// `spool_root`. None without a home.
 std::vector<std::string> SpoolRoots(const char *home, const char *spool_root = nullptr);
+// This FL's own mailbox, <spool root>/<process id>, made ready for this process. Two FLs
+// that share a folder overwrite each other's heartbeat and take each other's commands.
 std::vector<std::string> LiveSpoolRoots();
 
 // Owns a malloc'd TNotesParams sized for `count` notes. Frees on destruction.
@@ -145,26 +156,22 @@ void SetNoteVol(TNoteParams *note, float vol);
 float NoteVol(const TNoteParams &note);
 
 // Build a TNotesParams from a note command's `args` object
-// ({target:{pattern,channel}, notes:[...], mode, ppq}). `ppq_default` is used
+// ({target:{pattern,channel}, notes:[...], ppq}). `ppq_default` is used
 // only when args carries no "ppq" stamp (flagged in the buffer). Conversion:
 //   start/length (beats) -> Position/Length (PPQ ticks)
 //   velocity 0..1        -> Vol (Single 0..1, FL default 100/128) - same scale,
 //                           so this one is a clamp, not a conversion
 //   pan 0..1 (0.5 centre)-> Pan (centred at 0)
 //   key                  -> Note; color -> Color; Target=1 (piano roll)
-// `empty_first` forces NPF_EmptyFirst (the clear_notes mapping); otherwise
-// `mode:"replace"` sets it.
+// It only adds notes. A replaced or emptied roll arrives as a score file
+// (load_in_channel): this struct cannot carry every setting of a note.
 //
-// THE TARGET MUST BE CONCRETE: `target.pattern` >= 1 and `target.channel` >= 0,
-// exactly the bounds schemas.Target already guarantees ("channel names and the
-// 'current' default are resolved AT THE TOOL BOUNDARY, never carried as a -1
-// sentinel into the core"). Anything else returns a null `params` with `error`
-// set, and the command is refused with that message. The SDK does define -1 as
-// "current pattern / selected channel", but nothing makes FL able to resolve
-// it - there may be no selected channel - and an unresolved -1 used as an array
-// index takes the whole DAW down with an access violation, which is strictly
-// worse than an error response. So the Bridge never sends one.
-NotesParamsBuffer BuildNotesParams(const minijson::Value &args, int ppq_default, bool empty_first);
+// FL WRITES AT ITS CURRENT PATTERN AND SELECTED CHANNEL, always: the server puts FL
+// on the target and confirms both before it sends the command. Naming the pattern
+// in PatNum makes FL switch to it, which selects the channel stored with that
+// pattern and sends the notes there; ChanNum is never read (BRIDGE_FINDINGS.md,
+// "How FL 2026 resolves the target").
+NotesParamsBuffer BuildNotesParams(const minijson::Value &args, int ppq_default);
 
 // --- load_in_channel: FHD_LoadInChannel (id 43) -------------------------------
 // The SDK header: "send a file to the selected channel(s) (mainly for Edison),
@@ -191,23 +198,14 @@ struct PollOutcome {
   bool had_command = false;   // a fresh, not-yet-consumed command was found and handled
   int id = 0;
   bool ok = false;
+  bool reached_fl = false;    // FL was asked to change the song
   int notes_written = 0;
-  // The pattern this command made current, or -1. A successful note write to
-  // PatNum >= 1 switches FL's current pattern (the SetCurrentPattern side
-  // effect decoded from FL's id-17 handler, FINDINGS); the plugin tracks it so
-  // the heartbeat can publish `pat=` for L1's detect() without a getter (no
-  // host call reads the current pattern - VERDICT Q2).
-  int pattern_after = -1;
   std::string op;
   std::string error;
 };
 
 // Everything the heartbeat file publishes, so the format is pure string work a
-// test can pin without the plugin shell. The three fields the shared-surfaces
-// contract (docs/27 s6) adds for L1's detect() are `proto`, `pattern` and
-// `channel`; `pattern`/`channel` are -1 when unknown (channel is ALWAYS -1 -
-// FL exposes no selected-channel getter, so the router proves the channel via
-// the wire, not the heartbeat).
+// test can pin without the plugin shell.
 struct HeartbeatState {
   long long tick = 0;
   int applied = 0;
@@ -220,10 +218,9 @@ struct HeartbeatState {
   long long gui_pending = 0;
   int tick_on_gui = 0;
   int instances = 0;
-  int proto = kProtoVersion;
   std::string project_epoch;
-  int pattern = -1;
-  int channel = -1;
+  std::optional<std::string> project_file;  // HostProjectFile, read in the same tick as the epoch
+  std::optional<bridge_song_file::Report> song;  // absent while FL writes the song
   long long event_seq = 0;    // highest forwarded event seq (resync point for L3)
   long long event_dropped = 0;
   const char *abi = "probing";
@@ -237,8 +234,13 @@ struct HeartbeatState {
   int stream_sample_rate = 0;
 };
 
+// The open song's file name as FL gives it: no folder, no .flp, "" for a song never
+// saved. FL's SDK calls it a PWideChar; FL 26 returns UTF-8. None when FL returned
+// anything that is not one line of UTF-8. GUI thread only.
+std::optional<std::string> HostProjectFile(TFruityPlugHost *host, std::intptr_t host_tag);
+
 // The heartbeat text, newline-terminated key=value lines. The key set and
-// order are a consumed contract (L1's detect() parses proto/pat/chan; existing
+// order are a consumed contract (L1's detect() parses proto; existing
 // tools read the rest), so a test pins them.
 std::string FormatHeartbeat(const HeartbeatState &state);
 
@@ -314,7 +316,15 @@ struct ExecResult {
   bool duplicate = false;  // id already in the ledger; nothing was executed
 };
 
-// THE executor - both carriers feed this with the command JSON verbatim.
+// THE executor - every carrier feeds this with the command JSON verbatim. A song-changing
+// command that is not `in_turn` (ScriptEdit::Run) is claimed and refused.
+//
+// Before a song-changing command reaches FL, responses/<id>.json says that its outcome is unknown.
+// The final receipt replaces that. So a crash, a call that never returns or a full disk leaves
+// "unknown", never nothing and never an earlier success; and with no way to write a receipt the
+// command does not run. The receipt is also what keeps the command from ever running again: a copy
+// that comes later, by any carrier, is answered as a duplicate and leaves the receipt as it is.
+// A score file must come with the TextHash of its bytes, checked right before FL reads it.
 // GUI THREAD ONLY: it calls back into the host, which FL forbids from a locked
 // mixer callback and which deadlocked live from the extended tick. The shell
 // guarantees the thread by construction (bridge_gui.h); nothing here checks.
@@ -324,7 +334,7 @@ struct ExecResult {
 // it from the queue when the server dies first). For id-carrying commands:
 // claims the id in the ledger BEFORE anything else - same ordering as the
 // pyscript; this is the crash-safety invariant, do not reorder - then checks
-// proto, dispatches the op (add_notes/clear_notes via
+// proto, dispatches the op (add_notes via
 // fl_abi::HostDispatch(host, host_tag, FHD_AddNotesToPR, ...) + FHD_SetDirty;
 // load_in_channel via FHD_LoadInChannel with a ChannelFileName + FHD_SetDirty -
 // see native/abi/fl_host_abi.h for why it is never `host->Dispatcher(...)`), and
@@ -334,7 +344,42 @@ struct ExecResult {
 ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
                           const std::vector<std::string> &roots, const ProjectEpoch &project, int ppq_default,
                           const std::string &payload_json, ResultCache *cache,
-                          CaptureControl *capture = nullptr);
+                          CaptureControl *capture = nullptr, bool in_turn = false);
+
+// The one way a song-changing command runs. FL's controller script asks twice in one turn, which
+// holds FL's GUI thread, so no edit by hand comes between the two:
+//   1. Prepare(command id) reads the command's file once and keeps that text. The answer is
+//      "<number> <hash of the text>". The script compares the hash with the one the engine gave
+//      it, so another command under the same id never runs.
+//   2. Run() runs the kept text, once. The file is not read again.
+// A script does both within milliseconds, so an edit it kept for longer never runs: the turn that
+// checked the target is over. GUI thread only.
+class ScriptEdit {
+ public:
+  // "" when there is no such command, it was withdrawn or it has run. Replaces an edit that is
+  // still waiting to run.
+  std::string Prepare(const std::vector<std::string> &roots, int id);
+  // No outcome (had_command false) unless an edit waits to run.
+  PollOutcome Run(TFruityPlugHost *host, std::intptr_t host_tag, const std::vector<std::string> &roots,
+                  const ProjectEpoch &project, int ppq_default);
+  // The script's turn is over: an edit it prepared and did not run never runs.
+  void EndTurn();
+
+  // The number in the last answer; 0 before one. It stays after the run, so the script can ask
+  // about that edit.
+  int number() const { return number_; }
+  bool waiting() const { return waiting_; }
+
+ private:
+  bool waiting_ = false;
+  int number_ = 0;
+  std::string text_;
+  std::chrono::steady_clock::time_point prepared_;
+};
+
+// FNV-1a, 64 bits, as 16 hex digits: of a command's text, or a score file's bytes. Must match the
+// engine's edit_hash.
+std::string TextHash(const std::string &text);
 
 // The file-spool carrier: consume the lowest-id fresh command listed in any
 // root's commands/queue.json (not in the ledger, file readable and not a
@@ -350,6 +395,8 @@ PollOutcome PollOnce(TFruityPlugHost *host, std::intptr_t host_tag,
 // --- spool primitives, exposed for tests -------------------------------------
 std::vector<int> QueueIds(const std::vector<std::string> &roots);  // sorted, deduped
 std::vector<int> ReadConsumedIds(const std::vector<std::string> &roots);
+// Whether the command was taken: it is in the ledger, or it has a receipt. The ledger forgets its
+// oldest ids; a receipt stays for as long as this FL runs.
 bool AlreadyConsumed(const std::vector<std::string> &roots, int id);
 int RecordConsumed(const std::vector<std::string> &roots, int id);  // returns #roots that accepted
 

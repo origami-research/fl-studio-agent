@@ -1,13 +1,14 @@
 // Differential-test shim: consume a v2 spool exactly as the Bridge plugin
-// would - same bridge_core::PollOnce, same mock host as the unit test - and
+// would - same bridge_core, same mock host as the unit test - and
 // print one JSON line per consumed command (the poll outcome plus the exact
 // TNotesParams the host received). The Python side
 // (mcp-server/tests/test_bridge_differential.py) writes the spool with the
 // REAL Spool class and asserts over this output: the seam where the two
 // languages drift.
 //
-// Usage: bridge_spool_cli --home <dir> [--ppq N]
-// Drains the spool (polls until no fresh command remains), then exits 0.
+// Usage: bridge_spool_cli --home <dir> [--ppq N] [--turn ID]...
+// Runs each --turn command as FL's controller script asks for it, then drains the
+// queue (polls until no fresh command remains) and exits 0.
 
 #include <cstdio>
 #include <cstdlib>
@@ -46,27 +47,35 @@ std::string ChordJson(const bridge_mock::CapturedChord &c) {
 int main(int argc, char **argv) {
   const char *home = nullptr;
   int ppq = bridge_core::kDefaultPPQ;
+  std::vector<int> turns;
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--home") == 0 && i + 1 < argc) {
       home = argv[++i];
     } else if (strcmp(argv[i], "--ppq") == 0 && i + 1 < argc) {
       ppq = atoi(argv[++i]);
+    } else if (strcmp(argv[i], "--turn") == 0 && i + 1 < argc) {
+      turns.push_back(atoi(argv[++i]));
     } else {
-      fprintf(stderr, "usage: bridge_spool_cli --home <dir> [--ppq N]\n");
+      fprintf(stderr, "usage: bridge_spool_cli --home <dir> [--ppq N] [--turn ID]...\n");
       return 2;
     }
   }
   if (home == nullptr) {
-    fprintf(stderr, "usage: bridge_spool_cli --home <dir> [--ppq N]\n");
+    fprintf(stderr, "usage: bridge_spool_cli --home <dir> [--ppq N] [--turn ID]...\n");
     return 2;
   }
 
   std::vector<std::string> roots = bridge_core::SpoolRoots(home);
   bridge_mock::MockHost host;
-  while (true) {
+  for (size_t turn = 0;; ++turn) {
     const size_t chords_before = host.chords.size();
-    bridge_core::PollOutcome out = bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, ppq);
-    if (!out.had_command) break;
+    bridge_core::PollOutcome out =
+        turn < turns.size() ? bridge_mock::InTurn(host.as_host(), roots, turns[turn], bridge_mock::kProject, 0, ppq)
+                            : bridge_core::PollOnce(host.as_host(), 0, roots, bridge_mock::kProject, ppq);
+    if (!out.had_command) {
+      if (turn < turns.size()) continue;
+      break;
+    }
 
     std::string json = "{\"id\": " + std::to_string(out.id);
     json += out.ok ? ", \"ok\": true" : ", \"ok\": false";

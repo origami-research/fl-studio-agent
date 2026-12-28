@@ -11,6 +11,23 @@ import pytest
 
 from fl_mcp.fl_scripts import device_FLMCP as flmcp
 
+ASK_SAVES = flmcp._ask_saves  # the script's own; the tests below replace it
+
+
+def quiet_history(**also):
+    """FL's ``general`` module while nothing changes its undo history."""
+    return SimpleNamespace(
+        getUndoHistoryPos=lambda: 0, getUndoHistoryCount=lambda: 0, getUndoHistoryLast=lambda: 0,
+        getChangedFlag=lambda: 0, **also,
+    )
+
+
+@pytest.fixture(autouse=True)
+def nothing_edited(monkeypatch):
+    monkeypatch.setattr(flmcp, "general", quiet_history())
+    monkeypatch.setattr(flmcp, "_ask_saves", lambda: [1, 0])
+
+
 # --- frame encode/decode ---------------------------------------------------
 
 
@@ -168,8 +185,10 @@ def test_dispatch_save_uses_documented_global_transport_command(monkeypatch):
     monkeypatch.setattr(flmcp, "transport", fake_transport)
 
     assert flmcp._dispatch({"id": 5, "op": "ctl.save"}) is None
-    bound = {"id": 6, "op": "ctl.bound", "args": [flmcp._INSTANCE, "ctl.save", []]}
-    assert flmcp._dispatch(bound) == {"id": 6, "ok": True, "ret": 8}
+    for seen, asked in (([1, 1], False), ([1, 0], True)):  # a save since the engine looked can be a Save As
+        bound = {"id": 6, "op": "ctl.bound", "args": [flmcp._INSTANCE, "ctl.save", [seen]]}
+        assert flmcp._dispatch(bound) == {"id": 6, "ok": True, "ret": asked}
+        assert len(calls) == asked
     assert calls == [(fake_midi.FPT_Save, 1, fake_midi.PME_System, fake_midi.GT_All)]
 
 
@@ -486,29 +505,125 @@ def test_undo_probe_composite_op(monkeypatch):
             getUndoHistoryCount=lambda: 5,
             getUndoHistoryLast=lambda: 0,
             getUndoLevelHint=lambda: "1/5",
+            getChangedFlag=lambda: 1,
         ),
     )
+    monkeypatch.setattr(flmcp, "_edits", 0)
+    monkeypatch.setattr(flmcp, "_outside", 0)
+    monkeypatch.setattr(flmcp, "_seen", None)
+    monkeypatch.setattr(flmcp, "_ask_saves", lambda: [7, 2])
     result = flmcp._dispatch({"id": 9, "op": "state.undo_probe"})
     assert result == {
         "id": 9,
         "ok": True,
-        "ret": {"history_pos": 5, "history_count": 5, "history_last": 0, "history_hint": "1/5"},
+        "ret": {"history_pos": 5, "history_count": 5, "history_last": 0, "history_hint": "1/5",
+                "edits": 0, "outside": 0, "clean": False, "saves": [7, 2]},
     }
+
+
+def test_only_a_change_made_between_two_turns_counts_as_made_outside_the_script(monkeypatch):
+    fl = SimpleNamespace(pos=3)
+    monkeypatch.setattr(flmcp, "general", SimpleNamespace(
+        getUndoHistoryPos=lambda: fl.pos, getUndoHistoryCount=lambda: fl.pos, getUndoHistoryLast=lambda: 0,
+        getChangedFlag=lambda: 1,
+    ))
+    flmcp._look()
+    edits, outside = flmcp._edits, flmcp._outside
+    fl.pos += 1
+    flmcp.OnIdle()
+    assert (flmcp._edits, flmcp._outside) == (edits + 1, outside + 1)
+
+    flmcp._own(lambda: vars(fl).update(pos=fl.pos + 1))
+    flmcp.OnIdle()
+    assert (flmcp._edits, flmcp._outside) == (edits + 2, outside + 1)
+
+    monkeypatch.setattr(flmcp, "_send_event", lambda *_: None)
+    monkeypatch.setattr(flmcp, "_INSTANCE", flmcp._INSTANCE)
+    flmcp.OnProjectLoad(0)
+    fl.pos = 9  # the next song's own history
+    flmcp.OnIdle()
+    assert (flmcp._edits, flmcp._outside) == (0, 0)
+    fl.pos -= 1
+    flmcp.OnIdle()
+    assert (flmcp._edits, flmcp._outside) == (1, 1)
+
+
+@pytest.mark.parametrize("says, asked", [([1, 3], True), ([1, 4], False), ([2, 3], False), (None, False)])
+def test_fl_is_asked_to_save_only_while_no_other_save_was_made(monkeypatch, says, asked):
+    pressed = []
+    for name, value in {
+        "_ask_saves": lambda: says, "midi": SimpleNamespace(FPT_Save=92, PME_System=2, GT_All=16),
+        "transport": SimpleNamespace(globalTransport=lambda *given: pressed.append(given)),
+    }.items():
+        monkeypatch.setattr(flmcp, name, value, raising=False)
+    bound = {"id": 1, "op": "ctl.bound", "args": [flmcp._INSTANCE, "ctl.save", [[1, 3]]]}
+    assert flmcp._dispatch(bound) == {"id": 1, "ok": True, "ret": asked}
+    assert pressed == [(92, 1, 2, 16)] * asked
+
+
+def _mixer(monkeypatch, tracks, answer="1 0"):
+    """A mixer whose tracks hold the Bridge at these (track, slot) places. Returns the places the script looked at."""
+    asked = []
+
+    def valid(track, slot):
+        asked.append((track, slot))
+        return (track, slot) in tracks
+
+    monkeypatch.setattr(flmcp, "mixer", SimpleNamespace(trackCount=lambda: 3, isTrackPluginValid=valid))
+    monkeypatch.setattr(flmcp, "plugins", SimpleNamespace(
+        getPluginName=lambda *_: flmcp.BRIDGE_PLUGIN_NAME, getName=lambda *_: answer))
+    monkeypatch.setattr(flmcp, "_bridge_at", (-1, -1))
+    return asked
+
+
+def test_the_bridge_is_found_again_where_it_was_and_where_the_user_moves_it(monkeypatch):
+    tracks = {(0, 4)}
+    asked = _mixer(monkeypatch, tracks)
+    assert (flmcp._find_bridge(), len(asked)) == ((0, 4), 5)
+    asked.clear()
+    assert (flmcp._find_bridge(), asked) == ((0, 4), [(0, 4)])
+    tracks.clear()
+    tracks.add((2, 1))
+    assert flmcp._find_bridge() == (2, 1)
+    tracks.clear()
+    with pytest.raises(ValueError, match="no mixer track holds the FL MCP plugin"):
+        flmcp._find_bridge()
+
+
+@pytest.mark.parametrize("tracks, answer, says", [
+    ({(0, 4)}, "7 2", [7, 2]), (set(), "7 2", None),
+    *[({(0, 4)}, answer, None) for answer in ("", "FL MCP Bridge", "7", "7 2 1", "7 two", "7.0 2")],
+])
+def test_only_two_whole_numbers_say_what_was_heard(monkeypatch, tracks, answer, says):
+    _mixer(monkeypatch, tracks, answer)
+    assert ASK_SAVES() == says
+
+
+def test_the_bridge_is_asked_only_when_a_request_needs_it(monkeypatch):
+    """Looking for a missing Bridge takes ten calls a mixer track, and FL's own turns come many times a second."""
+    asked = []
+    monkeypatch.setattr(flmcp, "general", SimpleNamespace(
+        getUndoHistoryPos=lambda: 3, getUndoHistoryCount=lambda: 3, getUndoHistoryLast=lambda: 0,
+        getUndoLevelHint=lambda: "", getChangedFlag=lambda: 0))
+    monkeypatch.setattr(flmcp, "_ask_saves", lambda: asked.append(1))
+    flmcp.OnIdle()
+    assert asked == []
+    assert flmcp._undo_probe()["saves"] is None
+    assert asked == [1]
+
+
+def test_requests_are_answered_when_fl_fails_the_look(monkeypatch):
+    served = []
+    monkeypatch.setattr(flmcp, "general", SimpleNamespace(getChangedFlag=lambda: 0))
+    monkeypatch.setattr(flmcp, "_serve_inbox", lambda: served.append(1))
+    with pytest.raises(AttributeError):
+        flmcp.OnIdle()
+    assert served == [1]
 
 
 def test_unknown_composite_op():
     result = flmcp._dispatch({"id": 10, "op": "state.does_not_exist"})
     assert result == {"id": 10, "ok": False, "err": "unknown composite op 'state.does_not_exist'"}
-
-
-def test_select_channels_selects_exactly_one_channel(monkeypatch):
-    selected = []
-    monkeypatch.setattr(flmcp, "channels", SimpleNamespace(selectOneChannel=lambda *args: selected.append(args)))
-
-    result = flmcp._dispatch({"id": 12, "op": "select_channels", "args": [[4]]})
-
-    assert result == {"id": 12, "ok": True, "ret": 4}
-    assert selected == [(4, 1)]  # by FL's global index
 
 
 def test_set_mutes_sets_each_channel_explicitly_in_one_round_trip_and_reads_every_one_back(monkeypatch):
@@ -574,7 +689,7 @@ def test_channels_are_fls_global_indices_whatever_filter_group_the_rack_shows(mo
     counted only that group's channels, so a write could land on the wrong channel."""
     rack = _FilteredRack(["Kick", "Snare", "Bass", "Piano"], shown=[2, 3])  # the group shows Bass, Piano
     monkeypatch.setattr(flmcp, "channels", rack)
-    monkeypatch.setattr(flmcp, "general", SimpleNamespace(getRecPPQ=lambda: 96))
+    monkeypatch.setattr(flmcp, "general", quiet_history(getRecPPQ=lambda: 96))
     monkeypatch.setattr(flmcp, "mixer", SimpleNamespace(getCurrentTempo=lambda: 120.0, trackCount=lambda: 0))
     monkeypatch.setattr(flmcp, "transport", SimpleNamespace(isPlaying=lambda: False, getSongPos=lambda: 0.0))
     monkeypatch.setattr(flmcp, "patterns", SimpleNamespace(patternNumber=lambda: 1, patternCount=lambda: 1))
@@ -583,28 +698,13 @@ def test_channels_are_fls_global_indices_whatever_filter_group_the_rack_shows(mo
     assert [(c["idx"], c["name"], c["target_mixer_track"]) for c in snap["channels"]] == [
         (0, "Kick", 10), (1, "Snare", 11), (2, "Bass", 12), (3, "Piano", 13)
     ]
-    flmcp._dispatch({"id": 16, "op": "select_channels", "args": [[1]]})
+    monkeypatch.setattr(flmcp, "_find_bridge", lambda: (0, 8))
+    monkeypatch.setattr(flmcp, "plugins", SimpleNamespace(getName=lambda *_: ""))
+    target = {"pattern": None, "channel": 1, "name": None, "start": None, "saved": None}
+    flmcp._dispatch({"id": 16, "op": "ctl.edit", "args": ["a" * 32, "0" * 16, target]})
     assert rack.selected == 1  # Snare, which the group does not even show
     muted = flmcp._dispatch({"id": 17, "op": "ctl.set_mutes", "args": [[[0, 1]]]})
     assert muted["ret"] == [[0, True]] and rack.muted == {0: True, 1: False, 2: False, 3: False}
-
-
-def test_peaks_reads_every_requested_track_in_one_round_trip(monkeypatch):
-    """fl.meters' sweep: one request for all tracks, not one per track (#317)."""
-    reads = []
-
-    def peak(track, mode):
-        reads.append((track, mode))
-        return track / 10
-
-    monkeypatch.setattr(flmcp, "mixer", SimpleNamespace(getTrackPeaks=peak))
-
-    result = flmcp._dispatch({"id": 15, "op": "state.peaks", "args": [[0, 3, 7]]})
-
-    assert result == {"id": 15, "ok": True, "ret": [[0, 0.0], [3, 0.3], [7, 0.7]]}
-    assert reads == [(0, 2), (3, 2), (7, 2)]  # midi.PEAK_LR: the louder of left and right
-    refused = flmcp._dispatch({"id": 16, "op": "state.peaks", "args": [0, 3]})
-    assert refused["ok"] is False and "track indices" in refused["err"]
 
 
 def test_plugin_params_reads_a_plugins_parameters_in_one_round_trip(monkeypatch):
@@ -643,13 +743,26 @@ def test_plugin_params_reads_a_plugins_parameters_in_one_round_trip(monkeypatch)
 def test_ctl_hello_answers_the_same_fields_the_wire_pushes(monkeypatch):
     versions = (26, 1, 5, 5384, "Producer Edition")
     monkeypatch.setattr(flmcp, "ui", SimpleNamespace(getVersion=lambda mode=4: versions[mode]))
-    monkeypatch.setattr(flmcp, "general", SimpleNamespace(getRecPPQ=lambda: 96))
+    monkeypatch.setattr(flmcp, "general", quiet_history(getRecPPQ=lambda: 96))
     monkeypatch.setattr(flmcp, "mixer", SimpleNamespace(getCurrentTempo=lambda: 120.0))
     response = flmcp._dispatch({"id": 904, "op": "ctl.hello"})
     assert response["ok"] is True
     assert set(response["ret"]) >= {"script_ver", "fl_ver", "ppq"}
     assert response["ret"]["fl_version"] == [26, 1, 5, 5384]
     assert response["ret"]["controller_id"] == flmcp._INSTANCE
+
+
+def test_the_script_says_how_long_ago_fl_loaded_it_and_opening_a_song_is_no_load(monkeypatch):
+    monkeypatch.setattr(flmcp, "ui", SimpleNamespace(getVersion=lambda mode=4: 26))
+    monkeypatch.setattr(flmcp, "general", quiet_history(getRecPPQ=lambda: 96))
+    monkeypatch.setattr(flmcp, "mixer", SimpleNamespace(getCurrentTempo=lambda: 120.0))
+    monkeypatch.setattr(flmcp, "midi", SimpleNamespace(PL_Start=0, PL_LoadOk=100))
+    monkeypatch.setattr(flmcp, "_send_frames", lambda *_, **__: None)
+    now = flmcp._LOADED + 7.25
+    monkeypatch.setattr(flmcp, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: 0.0))
+    flmcp.OnProjectLoad(0)
+    flmcp.OnProjectLoad(100)
+    assert flmcp._dispatch({"id": 1, "op": "ctl.hello"})["ret"]["loaded_for"] == pytest.approx(7.25)
 
 
 def test_bound_request_only_reaches_the_controller_that_answered(monkeypatch):

@@ -50,5 +50,4 @@ one action only:
    survival.
 
 The creation writer may use only an FL-authored new-clip record as its template
-and must preserve every unproven byte.  Until that pair exists, the strict E2E
-gate in `test_automation_create_minimal_pair.py` is the executable boundary.
+and must preserve every unproven byte.  No creator exists until that pair does.

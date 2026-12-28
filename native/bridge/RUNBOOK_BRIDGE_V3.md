@@ -1,8 +1,8 @@
 # RUNBOOK - Bridge v3 live verification (bulkhead + heartbeat additions + event forwarding + wp_* discovery)
 
-Orchestrator-run, supervised-window procedure, in the RUNBOOK_BRIDGE_V2 pattern.
+Orchestrator-run, supervised-window procedure.
 Repo agents never launch, kill, or drive FL; this document is the contract for the human/orchestrator who does.
-Scope: what PR "L4 native" added - the completed bulkhead invariant set, the heartbeat `proto=`/`pat=`/`chan=` lines, `bridge_events.jsonl` forwarding, and the `wp_*` discovery ops that replaced the deleted `native/probe/` source. Findings and evidence remain retained.
+Scope: what PR "L4 native" added - the completed bulkhead invariant set, the heartbeat `proto=` line, `bridge_events.jsonl` forwarding, and the `wp_*` discovery ops that replaced the deleted `native/probe/` source. Findings and evidence remain retained.
 
 ## 0. Offline gate (run before any live step)
 
@@ -13,7 +13,7 @@ cmake --build native/build -j
 ctest --test-dir native/build --output-on-failure
 ```
 
-All five tests must pass (`bridge_core_test`, `bridge_events_test`, `bridge_gui_test`, `bridge_udp_test`, `bridge_abi_check`).
+All tests must pass.
 This IS the bulkhead promotion gate in executable form; the checklist below maps each invariant to its enforcement.
 
 ## 1. The bulkhead invariant set (R2 s2.2) - where each lives
@@ -21,8 +21,8 @@ This IS the bulkhead promotion gate in executable form; the checklist below maps
 | # | Invariant | Enforced by | Proven by |
 |---|---|---|---|
 | 1 | Static fatal-id ledger; only live-proven ids issued in normal operation | `native/abi/fl_dispatch_ledger.h` (ids 94/99 + hazard table); the executor issues only `FHD_AddNotesToPR`, `FHD_SetDirty`; wp ops consult `IsUnsafe`/`IsDocumented` before EVERY dispatcher call | `bridge_core_test` sections 15-16 (94/99 never reach the mock host over a full sweep range) |
-| 2 | Claim-before-execute | `ExecuteCommand` records the id in `consumed.json` before any host call; wp ops ride the same executor | `bridge_core_test` sections 8, 16 |
-| 3 | Concrete targets only | `BuildNotesParams` refuses pattern < 1 / channel < 0 | section 2b |
+| 2 | Claim-before-execute | `ExecuteCommand` records the id in `consumed.json` before any host call; wp ops ride the same executor | `bridge_core_test` sections 8, 8b |
+| 3 | FL is on the target before a note write | the controller script selects and confirms the pattern and channel in the turn that runs the edit (`ScriptEdit`); `BuildNotesParams` always sends `PatNum = -1` | `test_session_bridge.py`; `bridge_core_test` |
 | 4 | Bounded tick work, no blocking syscalls on host threads, socket thread never calls the host | pump caps (`kMaxUdpCommandsPerPump`, `kMaxEventsPerPump`); event enqueue is a lock-free ring stamp; wp_timing iters capped at 2000 | `bridge_events_test` section 6 (race harness); `bridge_udp_test` |
 | 5 | Exception containment at the tick boundary | `Pump()`/`Tick()` try/catch; the un-catchable FPC longjmp is exactly what invariants 1-3 exist to never trigger | crash-free live window |
 | 6 | Struct layout enforced at build time | static_assert wall in `bridge_core.cpp` (hand-written fallback) or L2's `native/generated/fl_profile_generated.h` when present, plus `check_vtable.sh` (`bridge_abi_check`) | the build itself |
@@ -32,29 +32,21 @@ Live confirmation of the set as a whole: one supervised window in which sections
 ## 2. Heartbeat additions (docs/27 s6 - what L1's detect() reads)
 
 Install and load the bridge (`native/scripts/install_bridge.sh`, insert "FL MCP Bridge" on any mixer insert or open a project that carries it).
-Read `<spool>/bridge_heartbeat.txt` where `<spool>` = `~/Documents/Image-Line/FL Studio/Settings/Piano roll scripts/FLMCP`.
+Read `<spool>/bridge_heartbeat.txt` where `<spool>` = `~/Documents/Image-Line/FL Studio/Settings/Piano roll scripts/FLMCP/<FL process id>`.
 
 Expected new keys (after the existing tick/applied/... block):
 
 ```
-proto=2
-pat=-1
-chan=-1
+proto=5
 event_seq=0
 event_dropped=0
 ```
 
-Semantics to verify live:
-
-1. Fresh load: `pat=-1` (unknown) and `chan=-1`.
-2. Send a live note write targeting pattern 2 (any channel) through the server or `bridge_spool_cli`-style spool command; after the ack, `pat=2` - the bridge learned it from its own write's SetCurrentPattern side effect.
-3. `chan=` stays `-1` FOREVER.
-   This is correct, not a bug: FL exposes no selected-channel getter (VERDICT Q2; CI_ ids are mixer-track only), so the router must prove channel matches via the wire (`channels.selectedChannel()`), never via the heartbeat.
-4. Open a different project (File > Open): the next heartbeat shows `pat=-1` again (FPD_ProjLoaded reset).
+Verify live: the server accepts this Bridge, and a server that speaks another `proto` refuses to edit through it.
 
 ## 3. Event forwarding (docs/27 s5-6 - nothing in the engine reads it today)
 
-Tail `<spool>/bridge_events.jsonl` (also mirrored in the parent `Piano roll scripts` root).
+Tail `<spool>/bridge_events.jsonl`.
 Line schema (pinned with L3; one JSON object per line, raw FPD ids, no coalescing):
 
 ```
@@ -81,13 +73,13 @@ Invariants to spot-check:
 
 ## 4. wp_* discovery ops (the folded probe; fl_re.discover's native side)
 
-The four probe passes are now ordinary v2 spool/UDP commands through the ONE executor - claimed once in the ledger, answered in `responses/<id>.json`, ack shape `{"id", "ok", "result": {...}, "backend": "bridge"}` (no `op` echo: `SpoolResponse.op` is a closed literal and wp ops ride the `result` field instead).
+No Bridge that ships has these; build one for a throwaway FL with `cmake -DFL_LAB_DISCOVERY=ON`.
+The probe passes are ordinary v2 spool/UDP commands through the ONE executor - claimed once in the ledger, answered in `responses/<id>.json`, ack shape `{"id", "ok", "result": {...}, "backend": "bridge"}` (no `op` echo: `SpoolResponse.op` is a closed literal and wp ops ride the `result` field instead).
 
 | Op | Args | Result |
 |---|---|---|
 | `wp_getters` | none | every curated safe getter called with its real convention (guarded buffer for 36/37/38); per-getter `ret`, `ret_class`, `buf_hex` |
 | `wp_timing` | `{"iters": 200}` (cap 2000) | per-getter min/median/max/mean ns + `poll_bundle.median_sum_ns` |
-| `wp_target` | `{"ppq": 96, "steps": [{"pattern": 2, "channel": 0}, ...]}` | one note per step, unique key per step (84+step); verdict comes from Cmd+S + flpkit readback, exactly like the probe's target pass |
 | `wp_sweep` | `{"start": 88, "end": 109}` | skips documented (0-87) + ledger fatals (94/99) + quarantined ids by construction; per-id `ret`/`ret_class`/`ret_hex` |
 
 Example (file carrier; UDP works identically through `bridge_wire`):

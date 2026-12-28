@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 import pytest
+from session_fakes import linked
 
 from fl_mcp import __version__, doctor
 from fl_mcp.schemas import BridgeInstall, DoctorReport, PlaneStatus
@@ -78,7 +79,6 @@ def test_trace_preserves_first_outcome_and_never_prints_project_data(monkeypatch
     from session_fakes import HELLO, FakeControl
 
     from fl_mcp import errors
-    from fl_mcp.session.link import ControlLink
 
     calls = []
 
@@ -91,7 +91,7 @@ def test_trace_preserves_first_outcome_and_never_prints_project_data(monkeypatch
     control = FakeControl(hello=HELLO, handlers={"private-op": read})
 
     class TraceSession(_Session):
-        link = ControlLink(control, lambda: control)
+        link = linked(control, lambda: control)
 
         def tempo(self):
             return self.link.call("private-op", ["private sample"])
@@ -116,5 +116,5 @@ def test_trace_preserves_first_outcome_and_never_prints_project_data(monkeypatch
     obj = json.loads(raw)
     assert obj["first_read"] == ("passed" if first else "failed")
     assert obj["recheck"] == recheck
-    assert obj["steps"][0]["phase"] == "request"
-    assert obj["steps"][0]["result"] == ("reply" if first else "unavailable")
+    assert [(step["phase"], step["result"]) for step in obj["steps"]] == [
+        ("attach", "reply"), ("verify", "reply"), ("request", "reply" if first else "unavailable")]

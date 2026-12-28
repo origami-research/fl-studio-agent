@@ -5,7 +5,7 @@ it reports ``installed`` when it changed something and ``already current`` when
 it found the file already right, so rerunning it after an upgrade is the fix
 for a stale controller. Done with FL closed:
   1. the agent project            -> <FL user data>/Projects/FLMCP Agent.flp (only if missing)
-  2. the piano-roll note script  -> Settings/Piano roll scripts/
+  2. the piano-roll script FL MCP used to install is removed, if unchanged
   3. the controller script        -> Settings/Hardware/FLMCP/ (committed last)
   4. the MIDI controller assignment (input+output ports) and the FL options the
      engine depends on (FL_OPTIONS) -> FL's registry: reg.xml on macOS,
@@ -55,21 +55,31 @@ import tomllib
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from importlib.resources import files
 from pathlib import Path
 from typing import Literal, Protocol
 
+from fl_mcp import profile
 from fl_mcp.controller_version import controller_script_bytes
 
 from . import bridge, sound_packs, sound_search
-from .paths import bridge_binary_name, fl_settings_dirs, numba_cache_dir, piano_roll_scripts_dir, reg_xml_path
+from .paths import (
+    InvalidPreferences,
+    LinkedPath,
+    bridge_binary_name,
+    fl_settings_dirs,
+    numba_cache_dir,
+    piano_roll_scripts_dir,
+    reg_xml_path,
+)
 from .process import fl_process_running
 from .steps import InstallStep
 
 if sys.platform == "win32":
     import winreg
 
-SCRIPT_FILENAME = "MCP Write Notes.pyscript"
+# FL MCP used to install this piano-roll script. Run by hand, it applied queued edits a second time.
+RETIRED_SCRIPT = "MCP Write Notes.pyscript"
+RETIRED_SCRIPT_SHA256 = "e3dccb4649927bca35a58a79b9e0436d090eb317bd3194a36f89cfe9832f2bdb"  # every release
 CONTROLLER_FILENAME = "device_FLMCP.py"
 CONTROLLER_SUBDIR = "FLMCP"  # under Settings/Hardware/
 
@@ -200,26 +210,42 @@ def _is_opencode_v2(root_map: Mapping[str, object]) -> bool:
     return isinstance(sv, dict) and not ({"type", "command", "url"} & sv.keys())
 
 
+def _read_client_config(spec: McpClientSpec) -> tuple[str, dict]:
+    """A client's settings file and what it says. ValueError: not the shape this client writes."""
+    try:
+        raw = spec.path.read_text(encoding="utf-8")
+        doc = tomllib.loads(raw) if spec.fmt == "toml" else json.loads(raw)
+    except (OSError, tomllib.TOMLDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"could not parse ({exc})") from exc
+    if not isinstance(doc, dict) or (spec.root_key in doc and not isinstance(doc[spec.root_key], dict)):
+        raise ValueError(f"expected {spec.root_key} map")
+    if spec.fmt == "opencode" and not isinstance(doc.get(spec.root_key, {}).get("servers", {}), dict):
+        raise ValueError(f"expected {spec.root_key}.servers map")
+    return raw, doc
+
+
+def _client_servers(spec: McpClientSpec, doc: Mapping[str, object]) -> tuple[dict, bool, dict]:
+    """The root map, whether it is OpenCode's v2 shape, and the map of server entries."""
+    root_map = doc.get(spec.root_key) or {}
+    opencode_v2 = spec.fmt == "opencode" and _is_opencode_v2(root_map)
+    return root_map, opencode_v2, root_map["servers"] if opencode_v2 else root_map
+
+
 def _install_one_mcp_client(spec: McpClientSpec, uvx_cmd: str) -> tuple[Literal["ok", "warn", "fail"], str]:
     path = spec.path
     existed = path.is_file()
     raw, doc = "", {}
     if existed:
         try:
-            raw = path.read_text(encoding="utf-8")
-            doc = tomllib.loads(raw) if spec.fmt == "toml" else json.loads(raw)
-        except (OSError, tomllib.TOMLDecodeError, json.JSONDecodeError) as exc:
-            return "warn", f"{spec.label} ({path}): could not parse ({exc}); left untouched"
-        if not isinstance(doc, dict) or (spec.root_key in doc and not isinstance(doc[spec.root_key], dict)):
-            return "warn", f"{spec.label} ({path}): expected {spec.root_key} map; left untouched"
-        if spec.fmt == "opencode" and not isinstance(doc.get(spec.root_key, {}).get("servers", {}), dict):
-            return "warn", f"{spec.label} ({path}): expected {spec.root_key}.servers map; left untouched"
+            raw, doc = _read_client_config(spec)
+        except UnicodeDecodeError:
+            raise  # not a settings problem this function reports
+        except ValueError as exc:
+            return "warn", f"{spec.label} ({path}): {exc}; left untouched"
     elif path.exists():
         return "warn", f"{spec.label} ({path}): not a regular file; left untouched"
 
-    root_map = doc.get(spec.root_key) or {}
-    opencode_v2 = spec.fmt == "opencode" and _is_opencode_v2(root_map)
-    servers = root_map["servers"] if opencode_v2 else root_map
+    root_map, opencode_v2, servers = _client_servers(spec, doc)
     existing = servers.get(MCP_SERVER_KEY)
     entry = spec.server_entry(uvx_cmd, existing if isinstance(existing, dict) else None, opencode_v2=opencode_v2)
     if existing == entry:
@@ -237,10 +263,7 @@ def _install_one_mcp_client(spec: McpClientSpec, uvx_cmd: str) -> tuple[Literal[
         rendered = json.dumps({**doc, spec.root_key: next_root}, indent=2) + "\n"
 
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if existed:
-            shutil.copy2(path, path.with_name(f"{path.name}.bak"))
-        path.write_text(rendered, encoding="utf-8")
+        _rewrite(path, rendered)
         readback = path.read_text(encoding="utf-8")
         stored = tomllib.loads(readback) if spec.fmt == "toml" else json.loads(readback)
     except OSError as exc:
@@ -289,44 +312,92 @@ def _warn(detail: str) -> InstallStep:
     return InstallStep(status="WARN", detail=detail)
 
 
-def _place(dest: Path, data: bytes, *, verify: Callable[[], None] | None = None) -> InstallStep:
-    """Publish a complete, read-back script. Never truncate one FL can load."""
-    if dest.is_file() and dest.read_bytes() == data:
+def _rewrite(path: Path, text: str) -> None:
+    """Swap in a complete new settings file, keeping the old one beside it as ``.bak``.
+    A linked file (dotfiles) stays a link: the file it points at is replaced."""
+    if path.is_file():
+        _place(path.with_name(f"{path.name}.bak"), path.read_bytes())
+    _place(path.resolve(), text.replace("\n", os.linesep).encode("utf-8"))
+
+
+def _restore_device(dest: Path, staged: os.stat_result, data: bytes, before: bytes | None) -> None:
+    """Undo only our own swap. A failed rename or a concurrent edit is not ours to replace."""
+    from .device_plan import _read
+
+    def verify() -> None:
+        if fl_process_running() or not os.path.samestat(staged, dest.lstat()) or _read(dest) != data:
+            raise OSError(f"Cannot safely restore {dest}. Close FL Studio and rerun fl-mcp-install.")
+
+    if _read(dest) == before:
+        return
+    verify()
+    if before is None:
+        dest.unlink()
+    else:
+        _place(dest, before, verify=verify)
+
+
+def _place(dest: Path, data: bytes, *, verify: Callable[[], None] | None = None,
+           undo: contextlib.ExitStack | None = None) -> InstallStep:
+    """Publish a complete, read-back file. Never truncate one that is in use."""
+    before = dest.read_bytes() if dest.is_file() else None
+    if before == data:
         return InstallStep(status="OK", detail=f"{dest} (already current)")
     dest.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.ExitStack() as cleanup:
         with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".tmp", delete=False) as temp:
             staged = Path(temp.name)
             cleanup.callback(staged.unlink, missing_ok=True)
+            if dest.is_file():
+                staged.chmod(dest.stat().st_mode)  # a new temporary file is private to its owner
             temp.write(data)
             temp.flush()
             os.fsync(temp.fileno())
         # Close before replacement on Windows. No fallible cleanup after the swap.
         if staged.read_bytes() != data:
-            raise OSError(f"Could not verify the staged script for {dest}")
+            raise OSError(f"Could not verify the new copy of {dest}")
         if verify:
             verify()
+        if undo is not None:
+            # Register before rename so an interrupt immediately after it is recoverable too.
+            undo.callback(_restore_device, dest.resolve(), staged.stat(), data, before)
         staged.replace(dest)
         cleanup.pop_all()
+        if undo is not None and dest.read_bytes() != data:
+            raise OSError(f"Could not verify {dest}")
     return InstallStep(status="OK", detail=f"{dest} (installed)")
 
 
-def install_note_script() -> InstallStep:
-    """Copy the packaged piano-roll script into Settings/Piano roll scripts/."""
-    target_dir = piano_roll_scripts_dir()
-    if target_dir is None:
-        searched = "\n  ".join(str(p) for p in fl_settings_dirs()) or "(none)"
-        raise FileNotFoundError(
-            "Could not find FL Studio's 'Piano roll scripts' folder; start FL Studio once, then rerun.\n"
-            "Searched:\n  " + searched
-        )
-    return _place(target_dir / SCRIPT_FILENAME, files("fl_mcp.fl_scripts").joinpath(SCRIPT_FILENAME).read_bytes())
+def remove_retired_script() -> InstallStep:
+    """Delete the retired piano-roll script, only if it is byte for byte the one FL MCP installed.
+    A script that cannot be read or deleted is a warning: setup does not depend on it."""
+    folder = piano_roll_scripts_dir()
+    if folder is None:
+        return InstallStep(status="OK", detail=f"{RETIRED_SCRIPT} is not installed")
+    path = folder / RETIRED_SCRIPT
+    try:
+        if hashlib.sha256(path.read_bytes()).hexdigest() != RETIRED_SCRIPT_SHA256:
+            return _warn(f"Kept {path}: it differs from the script FL MCP installed. "
+                         "Running it can repeat an edit, so delete it if you do not need it.")
+        path.unlink()
+    except FileNotFoundError:
+        return InstallStep(status="OK", detail=f"{RETIRED_SCRIPT} is not installed")
+    except OSError as exc:
+        return _warn(f"Could not remove {path}: {exc.strerror}. "
+                     "Running it can repeat an edit, so delete it if it is there.")
+    return InstallStep(status="OK", detail=f"Removed {path}, which FL MCP no longer uses")
 
 
 @dataclass(frozen=True)
 class _ControllerTarget:
     path: Path
     previous_sha256: str | None
+
+    def verify(self) -> None:
+        if fl_process_running():
+            raise OSError("Close FL Studio before changing the controller, then rerun fl-mcp-install.")
+        if _controller_target() != self:
+            raise OSError("The controller or FL settings changed during installation. Rerun fl-mcp-install.")
 
 
 class ControllerPlan(InstallStep):
@@ -339,13 +410,16 @@ class ControllerPlan(InstallStep):
 
 
 def _controller_target() -> _ControllerTarget:
-    settings = next((s for s in fl_settings_dirs() if s.is_dir()), None)
-    if settings is None:
+    roots = list(dict.fromkeys(s for s in fl_settings_dirs() if s.is_dir()))
+    if not roots:
         raise FileNotFoundError("Could not find FL Studio's Settings folder; start FL Studio once, then rerun.")
+    if len(roots) != 1:
+        raise InvalidPreferences("Multiple FL settings folders. Select the user data folder in FL Studio, close it and rerun.")
+    settings = roots[0]
     if not settings.is_absolute() or ".." in settings.parts:
-        raise OSError("FL Studio's Settings folder must be an absolute path without parent references.")
+        raise InvalidPreferences("FL Studio's Settings folder must be an absolute path without parent references.")
     dest = settings / "Hardware" / CONTROLLER_SUBDIR / CONTROLLER_FILENAME
-    for path in (settings, dest.parent.parent, dest.parent, dest):
+    for path in (settings.parent, settings, dest.parent.parent, dest.parent, dest):
         try:
             info = path.lstat()
         except FileNotFoundError:
@@ -353,31 +427,28 @@ def _controller_target() -> _ControllerTarget:
         if stat.S_ISLNK(info.st_mode) or (
             hasattr(info, "st_reparse_tag") and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
         ):
-            raise OSError(f"Cannot install through a linked controller path at {path}")
+            raise LinkedPath(f"Cannot install through a linked controller path at {path}")
         if path != dest and not stat.S_ISDIR(info.st_mode):
             raise OSError(f"Expected a controller folder at {path}")
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    if info.st_nlink != 1:
+        raise LinkedPath(f"Cannot install through a linked controller file at {dest}")
+    if not stat.S_ISREG(info.st_mode):
         raise OSError(f"Expected an ordinary unlinked controller file at {dest}")
     return _ControllerTarget(dest, hashlib.sha256(dest.read_bytes()).hexdigest())
 
 
-def install_controller(target: _ControllerTarget, *, defer: bool) -> InstallStep:
+def install_controller(target: _ControllerTarget, *, defer: bool,
+                       undo: contextlib.ExitStack | None = None) -> InstallStep:
     """A managed update returns bytes to its owner without creating any controller files."""
-    def verify() -> None:
-        if fl_process_running():
-            raise OSError("Close FL Studio before changing the controller, then rerun fl-mcp-install.")
-        if _controller_target() != target:
-            raise OSError("The controller or FL settings changed during installation. Rerun fl-mcp-install.")
-
     data = controller_script_bytes()
-    verify()
+    target.verify()
     if defer:
         return ControllerPlan(
             status="OK", detail="Controller prepared for activation. No controller file changed.",
             path=str(target.path), previous_sha256=target.previous_sha256,
             sha256=hashlib.sha256(data).hexdigest(), script_base64=base64.b64encode(data).decode("ascii"),
         )
-    return _place(target.path, data, verify=verify)
+    return _place(target.path, data, verify=target.verify, undo=undo)
 
 
 def install_agent_project() -> InstallStep:
@@ -392,7 +463,6 @@ def install_agent_project() -> InstallStep:
 
 
 IMAGE_LINE_KEY = r"Software\Image-Line"
-_FL_SETTINGS_KEY = re.compile(r"FL Studio (\d+)")
 
 
 class FLRegistry(Protocol):
@@ -425,13 +495,19 @@ class CurrentUserRegistry:
             key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, path)
         except FileNotFoundError:
             return {}
+        # Setup replaces whole device keys, but owns just the named values in General.
+        section = path.removeprefix(IMAGE_LINE_KEY + "\\").partition("\\")[2]
+        device = section in WINDOWS_ASSIGNMENT or section == RES_INPUT
+        options = {name.casefold() for name in FL_OPTIONS.get(section, {})}
         found: dict[str, str] = {}
         with key:
             while True:
                 try:
-                    name, data, _kind = winreg.EnumValue(key, len(found))
+                    name, data, kind = winreg.EnumValue(key, len(found))
                 except OSError:  # ERROR_NO_MORE_ITEMS ends the enumeration
                     return found
+                if (device or name.casefold() in options) and (kind != 1 or not isinstance(data, str)):  # REG_SZ
+                    raise InvalidPreferences(f"Expected a string in HKCU\\{path} for {name}")
                 found[name] = str(data)
 
     def set_values(self, path: str, values: Mapping[str, str]) -> None:
@@ -489,74 +565,81 @@ _MAC_SETTINGS = {**MACOS_ASSIGNMENT, **FL_OPTIONS}
 RES_INPUT = rf"Devices\MIDI input\{RES_PORT_NAME}"
 
 
-def _newest_fl_key(registry: FLRegistry) -> str | None:
-    versions = [(int(m.group(1)), name) for name in registry.subkeys(IMAGE_LINE_KEY)
-                if (m := _FL_SETTINGS_KEY.fullmatch(name))]
-    return f"{IMAGE_LINE_KEY}\\{max(versions)[1]}" if versions else None
+def fl_settings(section: str, major: int, registry: FLRegistry | None = None) -> dict[str, str]:
+    """Read one section of FL Studio ``major``'s settings, e.g. the dismissed questions in RMC.
 
-
-def fl_settings(section: str, registry: FLRegistry | None = None) -> dict[str, str]:
-    """Read one section of the newest FL settings, e.g. the dismissed questions in RMC."""
+    FL names its settings by major version alone (26.1 and 26.2 share "FL Studio 26").
+    A section FL has not written is empty; settings that cannot be read raise."""
     if registry is None and sys.platform == "darwin":
-        try:
-            node = _newest_fl_xml(ET.parse(reg_xml_path()).getroot())
-        except (OSError, ET.ParseError):
-            return {}
+        node = _fl_xml(ET.parse(reg_xml_path()).getroot(), major)
         target = _xml_subkey(node, section.split("\\")) if node is not None else None
         if target is None:
             return {}
         return {v.attrib["Name"]: v.text or "" for v in target.findall("Value") if "Name" in v.attrib}
     registry = registry if registry is not None else CurrentUserRegistry()
-    root = _newest_fl_key(registry)
-    return registry.values(f"{root}\\{section}") if root is not None else {}
+    return registry.values(f"{IMAGE_LINE_KEY}\\FL Studio {major}\\{section}")
 
 
-def configure_midi_registry(registry: FLRegistry) -> InstallStep:
-    """Give the newest ``FL Studio <N>`` settings key the FLMCP controller
-    assignment and FL_OPTIONS, then read both back. FL reads them at startup and
-    rewrites them on a clean exit, so the caller closes FL first."""
-    root = _newest_fl_key(registry)
-    if root is None:
-        return _warn(f"no HKCU\\{IMAGE_LINE_KEY}\\FL Studio <N> key; start FL once as this user, then rerun the install")
-    registry.delete_key(f"{root}\\{RES_INPUT}")
-    for subkey, values in {**WINDOWS_ASSIGNMENT, **FL_OPTIONS}.items():
-        path = f"{root}\\{subkey}"
-        if subkey in WINDOWS_ASSIGNMENT:  # the assignment owns its keys; an option shares its key with FL's own
-            registry.delete_key(path)
-        registry.set_values(path, values)
-        stored = registry.values(path)
-        if {name: stored.get(name) for name in values} != values:
-            return InstallStep(status="FAIL", detail=f"HKCU\\{path} reads back {stored}, wrote {values}")
-    return _ok(f"HKCU\\{root}")
+def configure_midi_registry(registry: FLRegistry, majors: tuple[int, ...]) -> InstallStep:
+    """Validate all roots before the first write. Retry only the entries that still differ."""
+    from .device_plan import PlanError, registry_plan
+
+    changes = []
+    for major in majors:
+        try:
+            changes.extend(registry_plan(registry, major))
+        except PlanError as exc:
+            return _warn(f"FL Studio {major}: {exc}. Close it and rerun fl-mcp-install.")
+    for row in changes:
+        path, values = row["key"], row["after"]
+        if row["before"] == values:
+            continue
+        try:
+            if fl_process_running():
+                return _warn(f"Close FL Studio and rerun fl-mcp-install to finish HKCU\\{path}.")
+            device = "\\Devices\\" in path
+            if device:  # Device keys are ours. FL options share a key with unrelated settings.
+                registry.delete_key(path)
+            if values is not None:
+                registry.set_values(path, values)
+            stored = registry.values(path)
+            if not device:
+                stored = {name: stored.get(name) for name in values}
+            if stored != (values or {}):
+                return InstallStep(status="FAIL", detail=f"HKCU\\{path} did not read back. Rerun fl-mcp-install.")
+        except OSError as exc:
+            return InstallStep(status="FAIL", detail=f"HKCU\\{path}: {exc}. Rerun fl-mcp-install.")
+    return _ok(", ".join(f"HKCU\\{IMAGE_LINE_KEY}\\FL Studio {major}" for major in majors))
 
 
-def configure_midi() -> InstallStep:
-    """Write the FLMCP controller assignment and FL_OPTIONS into FL's registry
-    (FL closed): the newest ``FL Studio <N>`` subtree in reg.xml on macOS, or
-    configure_midi_registry on Windows, then verify readback.
-    """
+def configure_midi(majors: tuple[int, ...]) -> InstallStep:
+    """Assign each installed major once. All Mac versions share one file and backup."""
+    from .device_plan import PlanError, _midi_xml, _read
+
     if fl_process_running():
         return _warn("FL Studio is running; close it before changing its MIDI registry")
     if sys.platform == "win32":
-        return configure_midi_registry(CurrentUserRegistry())
+        return configure_midi_registry(CurrentUserRegistry(), majors)
     reg_xml = reg_xml_path()
-    if not reg_xml.is_file():
-        return _warn(f"reg.xml not found at {reg_xml}. Start FL Studio once, close it and rerun fl-mcp-install.")
-    original = reg_xml.read_text(encoding="utf-8")
-    state = _reg_xml_state(original)
-    if state == "ok":
-        return _ok("reg.xml; already current")
-    if state == "midi_disabled":
-        return _warn("MIDI output is disabled. Enable MIDI output in FL Studio, quit it and rerun fl-mcp-install.")
-    if state != "stale":
-        return _warn("reg.xml has no FL Studio <N> key; start FL once, then rerun the install")
-    data = _patch_reg_xml(original)
-    if _reg_xml_state(data) != "ok":
-        return _warn("Unexpected MIDI settings. Check FL Studio's MIDI settings, close it and rerun fl-mcp-install.")
-    _write_reg_xml(reg_xml, data)
-    if _reg_xml_state(reg_xml.read_text(encoding="utf-8")) != "ok":
-        return InstallStep(status="FAIL", detail=f"{reg_xml} did not read back the MIDI assignment and {FL_OPTIONS}")
-    return _ok("reg.xml; backup written")
+    original = data = _read(reg_xml)
+    for major in majors:
+        try:
+            data = _midi_xml(data, major)
+        except PlanError as exc:
+            return _warn(f"FL Studio {major}: {exc}. Close it and rerun fl-mcp-install.")
+    where = "reg.xml for " + ", ".join(f"FL Studio {major}" for major in majors)
+    if data == original:
+        return _ok(f"{where}; already current")
+
+    def verify() -> None:
+        if fl_process_running() or _read(reg_xml) != original:
+            raise OSError("FL Studio or its preferences changed. Close FL and rerun fl-mcp-install.")
+
+    _place(reg_xml.with_name("reg.xml.bak"), original, verify=verify)
+    _place(reg_xml, data, verify=verify)
+    if _read(reg_xml) != data:
+        return InstallStep(status="FAIL", detail=f"{where} did not read back. Rerun fl-mcp-install.")
+    return _ok(f"{where}; backup written")
 
 
 _REG_XML_TAG = re.compile(r'<Key\s+Name="([^"]*)"\s*(/)?>|</Key>')
@@ -566,36 +649,31 @@ _DUP_PORT_RE = re.compile(rf"(?:{re.escape(REQ_PORT_NAME)}|{re.escape(RES_PORT_N
 def _xml_subkey(node: ET.Element, parts: tuple[str, ...] | list[str]) -> ET.Element | None:
     cur: ET.Element | None = node
     for part in parts:
-        cur = next((k for k in cur.findall("Key") if k.get("Name") == part), None) if cur is not None else None
+        if cur is None:
+            return None
+        children = [k for k in cur.findall("Key") if k.get("Name") == part]
+        if len(children) > 1:
+            raise ValueError(f"Ambiguous FL Studio settings key {part}")
+        cur = children[0] if children else None
     return cur
 
 
-def _newest_fl_xml(xml_root: ET.Element, major: int | None = None) -> ET.Element | None:
-    seen: set[tuple[str, ...]] = set()
-    versions: list[tuple[int, tuple[str, ...], ET.Element]] = []
-
-    def walk(node: ET.Element, path: tuple[str, ...] = ()) -> None:
-        for child in node.findall("Key"):
-            cur = (*path, child.get("Name", ""))
-            if cur not in seen:
-                seen.add(cur)
-                if len(cur) > 1 and cur[-2] == "Image-Line" and (m := _FL_SETTINGS_KEY.fullmatch(cur[-1])):
-                    versions.append((int(m.group(1)), cur, child))
-            walk(child, cur)
-
-    walk(xml_root)
-    if major is not None:
-        versions = [v for v in versions if v[0] == major]
-    return max(versions, key=lambda item: (item[0], item[1]))[2] if versions else None
+def _fl_xml(xml_root: ET.Element, major: int) -> ET.Element | None:
+    matches = xml_root.findall(f'.//Key[@Name="Image-Line"]/Key[@Name="FL Studio {major}"]')
+    if matches and len(xml_root.findall(f'.//Key[@Name="FL Studio {major}"]')) != 1:
+        raise ValueError(f"Ambiguous FL Studio {major} preferences")
+    return matches[0] if matches else None
 
 
-def _reg_xml_state(text: str, major: int | None = None) -> Literal["ok", "stale", "no_fl", "invalid", "midi_disabled"]:
+def _reg_xml_state(text: str, major: int) -> Literal["ok", "stale", "no_fl", "invalid", "midi_disabled"]:
     try:
-        fl_node = _newest_fl_xml(ET.fromstring(text), major)
+        fl_node = _fl_xml(ET.fromstring(text), major)
     except ET.ParseError:
         return "invalid"
     if fl_node is None:
         return "no_fl"
+    # Check every owned path before returning "stale" for the first missing value.
+    sections = {key: _xml_subkey(fl_node, key.split("\\")) for key in _MAC_SETTINGS}
     switches = fl_node.findall('./Key[@Name="General"]/Value[@Name="Enable MIDI output"]')
     if switches:
         if len(switches) != 1 or switches[0].get("Type") != "2" or switches[0].text not in ("0", "1"):
@@ -607,7 +685,7 @@ def _reg_xml_state(text: str, major: int | None = None) -> Literal["ok", "stale"
         if sec is not None and any(_DUP_PORT_RE.fullmatch(k.get("Name", "")) for k in sec.findall("Key")):
             return "stale"
     for subkey, expected in _MAC_SETTINGS.items():
-        target = _xml_subkey(fl_node, subkey.split("\\"))
+        target = sections[subkey]
         if target is None:
             return "stale"
         for name, val in expected.items():
@@ -650,14 +728,13 @@ def _own_values(data: str, body: tuple[int, int], name: str) -> list[re.Match[st
     return found
 
 
-def _patch_reg_xml(data: str, major: int | None = None) -> str:
-    """Target the verified FL app for Desktop. Standalone setup uses the newest preferences."""
-    target = str(major) if major is not None else r"\d+"
-    data = re.sub(rf'<Key\s+Name="(FL Studio {target})"\s*/>', r'<Key Name="\1"></Key>', data)
-    versions = [(int(m.group(1)), path) for path in _reg_xml_keys(data)
-                if len(path) > 1 and path[-2] == "Image-Line" and (m := _FL_SETTINGS_KEY.fullmatch(path[-1]))]
-    root = max(v for v in versions if major is None or v[0] == major)[1]
-    r0, r1 = _reg_xml_keys(data)[root]
+def _patch_reg_xml(data: str, major: int) -> str:
+    """Patch the one verified settings subtree, leaving stale versions byte-for-byte intact."""
+    name = f"FL Studio {major}"
+    data = re.sub(rf'<Key\s+Name="{name}"\s*/>', f'<Key Name="{name}"></Key>', data)
+    spans = _reg_xml_keys(data)
+    (root,) = (path for path in spans if path[-2:] == ("Image-Line", name))
+    r0, r1 = spans[root]
     target_names = "|".join(
         re.escape(part) for sub in _MAC_SETTINGS for part in sub.split("\\")
     )
@@ -690,11 +767,6 @@ def _patch_reg_xml(data: str, major: int | None = None) -> str:
                 pos = spans[path][1]
                 data = data[:pos] + element + "\n" + data[pos:]
     return data
-
-
-def _write_reg_xml(reg_xml: Path, data: str) -> None:
-    shutil.copy2(reg_xml, reg_xml.with_name(f"{reg_xml.name}.bak"))
-    reg_xml.write_text(data, encoding="utf-8")
 
 
 LOOPMIDI_FIX = (
@@ -757,11 +829,50 @@ def warm(cache: Path | None = None) -> InstallStep:
 
 def _blocking_steps(results: Mapping[str, InstallStep]) -> list[str]:
     """Withhold the controller and fail setup on exactly the same outcomes."""
-    optional = {"sound_packs", "sound_search", "mcp_clients"}
+    optional = {"skipped_hosts", "retired_script", "sound_packs", "sound_search", "mcp_clients"}
     return [
         name for name, step in results.items()
         if step.status == "FAIL" or (step.status != "OK" and name not in optional)
     ]
+
+
+def _setup_hosts(
+    expected: dict[Path, profile.Installation] | None = None, *,
+    managed: bool = False, results: dict[str, InstallStep] | None = None,
+) -> dict[Path, profile.Installation]:
+    """Standalone setup uses the same disk prerequisites as --list-hosts."""
+    from .device_plan import _host_row
+
+    if fl_process_running():
+        raise OSError("Close FL Studio and rerun fl-mcp-install.")
+    hosts = {}
+    skipped = []
+    reasons = {
+        "not_initialized": "open this version once to create its settings",
+        "midi_disabled": "enable MIDI output in this version",
+        "invalid_preferences": "check this version's MIDI settings",
+        "linked": "linked installation or device path",
+        "unreadable": "cannot verify the installation or its device files",
+    }
+    for host in profile.installations():
+        if host.installation is None:
+            skipped.append(f"{host.app}: {host.error}")
+            continue
+        if not managed:
+            state = _host_row(host)["state"]
+            if state != "ready":
+                skipped.append(f"{host.app}: {reasons[state]}")
+                continue
+        hosts[host.app] = host.installation
+    if skipped and (managed or not hosts):
+        raise OSError("Cannot set up " + "; ".join(skipped) + ". Close FL Studio and rerun fl-mcp-install.")
+    if not hosts:
+        raise OSError("No FL Studio found. Install FL Studio or set FL_APP to the app or FL64.exe.")
+    if expected is not None and hosts != expected:
+        raise OSError("FL Studio changed during setup. Rerun fl-mcp-install.")
+    if skipped and results is not None:
+        results["skipped_hosts"] = _warn("Skipped " + "; ".join(skipped) + ". Close FL and rerun to include them.")
+    return hosts
 
 
 def install_all(
@@ -776,23 +887,21 @@ def install_all(
     results: dict[str, InstallStep] = {}
     try:
         target = _controller_target()
+        hosts = _setup_hosts(managed=defer_controller, results=results)
     except OSError as exc:
-        results[controller] = InstallStep(status="FAIL", detail=str(exc))
-
+        results["midi_assignment"] = InstallStep(status="FAIL", detail=str(exc))
+        if with_bridge or bridge_library is not None:
+            results["bridge"] = InstallStep(status="FAIL", detail=str(exc))
+        results[controller] = InstallStep(status="FAIL", detail=f"Controller unchanged. {exc}")
+        return results
+    majors = tuple(sorted({host.major for host in hosts.values()}))
     steps: dict[str, Callable[[], InstallStep]] = {
         "agent_project": install_agent_project,
-        "note_script": install_note_script,
-        "midi_assignment": configure_midi,
+        "retired_script": remove_retired_script,
+        "midi_assignment": lambda: configure_midi(majors),
     }
     if sys.platform == "win32":
         steps["midi_ports"] = check_midi_ports
-    if bridge_library is not None:
-        steps["bridge"] = lambda: bridge.install_built(bridge_library)
-    elif with_bridge:
-        # Desktop must verify the destination on both sides of the download
-        # and read back the installed release before offering a controller plan.
-        managed_mac = defer_controller and sys.platform == "darwin"
-        steps["bridge"] = bridge.install_release_only if managed_mac else bridge.install_release
     steps.update(sound_packs=sound_packs.install, sound_search=sound_search.install, warm=warm)
     if with_clients:
         steps["mcp_clients"] = install_mcp_clients
@@ -802,21 +911,39 @@ def install_all(
         except OSError as exc:
             results[name] = InstallStep(status="FAIL", detail=str(exc))
 
-    if controller in results:
-        return results
+    needs_bridge = bridge_library is not None or with_bridge
     blocked = _blocking_steps(results)
     if blocked:
-        results[controller] = _warn(f"Controller unchanged. Resolve {', '.join(blocked)} and rerun fl-mcp-install.")
-    else:
-        try:
-            results[controller] = install_controller(target, defer=defer_controller)
-        except OSError as exc:
-            results[controller] = InstallStep(status="FAIL", detail=str(exc))
+        unchanged = f"Resolve {', '.join(blocked)} and rerun fl-mcp-install."
+        if needs_bridge:
+            results["bridge"] = _warn(f"Bridge unchanged. {unchanged}")
+        results[controller] = _warn(f"Controller unchanged. {unchanged}")
+        return results
+
+    try:
+        # Keep the old Bridge files recoverable until the shared controller commits.
+        with contextlib.ExitStack() as undo:
+            if needs_bridge:
+                _setup_hosts(hosts, managed=defer_controller)
+                target.verify()
+                step = bridge.install_hosts(hosts, bridge_library, defer_controller, undo)
+                results["bridge"] = step
+                if step.status != "OK":
+                    results[controller] = _warn("Controller unchanged. Resolve bridge and rerun fl-mcp-install.")
+                    return results
+            _setup_hosts(hosts, managed=defer_controller)
+            results[controller] = install_controller(target, defer=defer_controller, undo=undo)
+            if results[controller].status == "OK":
+                undo.pop_all()
+    except OSError as exc:
+        results[controller] = InstallStep(status="FAIL", detail=str(exc))
+        if needs_bridge:
+            results["bridge"] = InstallStep(status="FAIL", detail=f"Bridge setup incomplete. {exc}")
     return results
 
 
 NEXT_STEPS = (
-    "Next: open FLMCP Agent.flp in FL Studio (File > Open, FL's Projects folder), "
+    "Next: open your song in FL Studio, "
     "then start or restart your MCP client (it launches the server). "
     "Check the connection any time with fl-mcp-doctor."
 )
@@ -830,6 +957,7 @@ def main(argv: list[str] | None = None) -> None:
         "Safe to rerun; close FL Studio first."
     )
     parser.add_argument("--json", action="store_true", help="print one JSON object of step results")
+    parser.add_argument("--list-hosts", action="store_true", help="report FL installations and setup prerequisites")
     parser.add_argument("--plan-devices", action="store_true",
                         help="prepare a managed device transaction without writing FL settings or plugins")
     parser.add_argument("--bundle", type=Path, help="verified local release files for --plan-devices only")
@@ -848,6 +976,12 @@ def main(argv: list[str] | None = None) -> None:
                         help="with --json only, verify and install just the official Bridge for the detected FL app")
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
+    if args.list_hosts:
+        if sorted(argv) != ["--json", "--list-hosts"]:
+            parser.error("expected --json --list-hosts")
+        from .device_plan import list_hosts
+        print(json.dumps({"hosts": list_hosts()}))
+        return
     if args.plan_devices or args.bundle is not None:
         allowed = ["--json", "--plan-devices"]
         if args.bundle is not None:

@@ -155,6 +155,11 @@ class FLBuild:
     arch: str
     system: str = "macOS"
 
+    @property
+    def major(self) -> int:
+        """FL stores preferences by major, including across different minor releases."""
+        return int(self.version.partition(".")[0])
+
     def label(self) -> str:
         return f"FL {self.version} build {self.build} ({self.arch})"
 
@@ -322,7 +327,7 @@ _FALLBACK_FACTS = {
     "flp.playlist_stride": ("88", "flpkit stride detector's FL 2026 answer"),
     "flp.note_flags_default": ("0x4000", "flpkit NOTE_FLAGS_DEFAULT"),
     "fst": ("11.5.5, 52-byte wrapper", "git 2ad0d74: native/probe/make_fst.py"),
-    "spool_roots": ("Piano roll scripts[/FLMCP]", "fl_mcp/fl/paths.py SPOOL_SUBDIRS"),
+    "spool_roots": ("Piano roll scripts/FLMCP", "fl_mcp/fl/paths.py SPOOL_SUBDIRS"),
     "tick": ("probe verdicts of 2026-08-30", "native/probe/PROBE_VERDICT_2026-08-30.md"),
 }
 
@@ -382,7 +387,9 @@ def _file_stamp(path: Path) -> tuple[int, ...]:
 def _build_from_version(text: str, arch: str, system: str) -> FLBuild | None:
     """Split FL's four-part version ("26.2.3.5893") into version and build."""
     parts = text.split(".")
-    if len(parts) != 4 or not all(part.isascii() and part.isdecimal() for part in parts):
+    if len(parts) != 4 or not all(part.isascii() and part.isdecimal() and len(part) <= 10 for part in parts):
+        return None
+    if not int(parts[0]) or not int(parts[3]):
         return None
     return FLBuild(".".join(parts[:3]), int(parts[3]), arch, system)
 
@@ -415,12 +422,39 @@ def _windows_version(path: Path) -> str | None:
     return f"{high >> 16}.{high & 0xFFFF}.{low >> 16}.{low & 0xFFFF}"
 
 
-def require_installation() -> Installation:
+@dataclass(frozen=True)
+class Host:
+    app: Path
+    installation: Installation | None
+    error: OSError | None = None
+
+
+def inspect_host(app: Path) -> Host:
+    try:
+        return Host(app, require_installation(app))
+    except OSError as exc:
+        return Host(app.absolute(), None, exc)
+
+
+def installations() -> list[Host]:
+    """Inspect every candidate independently. Folder names never identify or rank a build."""
+    hosts = [inspect_host(app) for app in dict.fromkeys(flpaths.fl_apps())]
+
+    def version(host: Host) -> tuple[int, ...]:
+        found = host.installation
+        return (*map(int, found.version.split(".")), found.build) if found else ()
+
+    return sorted(hosts, key=version, reverse=True)
+
+
+def require_installation(app: Path | None = None) -> Installation:
     """Read the installed FL Studio, or raise OSError saying why it cannot be read."""
-    app = flpaths.fl_app()
+    app = app or flpaths.fl_app()
+    if not app.is_absolute() or ".." in app.parts:
+        raise OSError(f"Set FL_APP to an absolute path without parent references: {app}")
     windows = sys.platform == "win32"
     if windows:
-        engine, described_by = app.with_name("FLEngine_x64.dll"), app
+        engine, described_by = app.parent / "FLEngine_x64.dll", app
         found = app.name.lower() == "fl64.exe" and app.is_file()
     elif sys.platform == "darwin":
         contents = app / "Contents"
@@ -428,6 +462,8 @@ def require_installation() -> Installation:
         found = described_by.is_file()
     else:
         raise OSError("FL Studio requires macOS or Windows")
+    for path in ((app.parent, app, engine) if windows else (app, contents, described_by, engine.parent, engine)):
+        flpaths.check_unlinked(path)
     if not found:
         target = "FL64.exe" if windows else "the FL Studio app"
         raise OSError(f"No FL Studio found at {app}. Install FL Studio, or set FL_APP to the full path of {target}.")
@@ -554,9 +590,9 @@ def _fallback_profile() -> CapabilityProfile:
 BRIDGE_BUILD_RECORD = "bridge_installed_for.txt"
 
 
-def installed_bridge_build() -> str | None:
+def installed_bridge_build(app: Path | None = None) -> str | None:
     """The exact build the installer put the native dylib beside, if recorded."""
-    record = flpaths.bridge_plugin_dir() / BRIDGE_BUILD_RECORD
+    record = flpaths.bridge_plugin_dir(app) / BRIDGE_BUILD_RECORD
     try:
         return record.read_text(encoding="utf-8").strip() or None
     except OSError:

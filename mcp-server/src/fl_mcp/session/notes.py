@@ -1,58 +1,56 @@
-"""The note lanes (docs/30 Surface 3 concrete Lanes) and the session's note state.
+"""Writing notes into the open song, and what the session knows of its notes.
 
-- **FileLane ("project-write")**: raw surgery via flpkit + an FL reload. The
-  only lane that honors a pattern/channel target by construction - the
-  pyscript/spool lane is TARGET-BLIND (a piano-roll script edits whichever
-  score is open), so routing notes through it stamped target-claiming
-  receipts on writes that all landed in one roll (dogfood, docs/21 A12).
-- **BridgeLane ("bridge")**: live targeted notes via the native Bridge plugin
-  over the transport. Eligible per call from evidence only - its ``can_serve``
-  is the one-liner over ``core.router.bridge_provides``.
+The Bridge plugin is the only writer. "merge" adds notes (``add_notes``, FHD_AddNotesToPR);
+"replace" gives FL the whole roll as a score file (``load_in_channel``, FHD_LoadInChannel), the
+one route that carries every setting FL keeps for a note, so the notes a change did not touch
+keep their slides, portamento, mute, fine pitch, release, filter and repeats. Both land in FL's
+current pattern and selected channel, which ``run_edit`` sets and checks in the same turn. A write whose Bridge is not live, or does not answer the breaker's check, is refused
+before anything reaches FL; the song's file is never edited and FL is never closed.
 
-Note state (docs/27 "Note state"): FL has no live note getter, so a lane
-returns the target's notes as FL now has them - the file lane re-reads the
-bytes it wrote; the bridge lane takes FL's acknowledgement of the command as
-the confirmation and, when FL can save, re-reads the saved project instead.
-That state is recorded in the store, and ``read_notes``/``all_notes`` overlay
-it on the project FL loaded, so a read always returns what FL has now.
+Note state (docs/27 "Note state"): FL has no live note getter, so a write takes FL's
+acknowledgement of the command as the confirmation and, when FL can save, reads the
+saved project instead. That state is recorded in the store, and
+``read_notes``/``all_notes`` overlay it on the project FL loaded, so a read always
+returns what FL has now.
 
-Routing itself is ``core.router.route`` via ``fl_mcp.ops.notes`` - no note
-branch lives here. A lane failure RAISES; it never silently falls through - a
-bridge timeout is ambiguous (the command may still apply on a later tick), so
-retrying the same notes on the file lane inside the same call could
-double-apply. The breaker records the failure and the NEXT call routes around
-the bridge.
+A read never has FL save: the song may hold work the user has not chosen to save (design-decisions.md
+ENGINE-SAVES). An overwrite deletes what is on the roll, so it is made only from notes read from the song's
+file, while that is known to be the file FL has open and FL has nothing it lacks (``saved_roll``). FL checks
+the second again in the turn that overwrites. A licensed FL saves its changes first, which also shows which
+file is open. A trial cannot save, so there a roll with notes can be overwritten only in a song that had the
+Bridge when FL opened it, until its first change.
+
+A write FL did not confirm RAISES and is never sent twice. The breaker records the failure, and
+the next write is checked first.
 """
 
 from __future__ import annotations
 
 import logging
+import secrets
 from collections import Counter
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from fl_mcp import errors, flp
 from fl_mcp.contract import FLLicense
-from fl_mcp.core.router import (
-    FILE_PROVIDES,
-    Capabilities,
-    Operation,
-    bridge_provides,
-    satisfied,
-)
+from fl_mcp.core.carriers.spool import text_hash
 from fl_mcp.errors import NotePlaneUnavailable, WriteRejected
-from fl_mcp.fl.process import bridge_pid, fl_process_running, pid_alive
-from fl_mcp.schemas import Note, Target
-from fl_mcp.store import ProjectRevision, file_revision, roll_revision
+from fl_mcp.fl.paths import app_data_root
+from fl_mcp.fl.process import pid_alive
+from fl_mcp.schemas import EditedNote, Note, NoteWriteMode, SavedSong, SpoolOp, Target
+from fl_mcp.store import ProjectRevision, roll_revision
 
 from . import controls
 from .detect import (
-    BRIDGE_HEARTBEAT_FILE,
     BRIDGE_HEARTBEAT_FRESH_SECONDS,
-    _selected_channel,
-    read_heartbeat,
 )
+from .edits import Edit, SavedAs, run_edit
 from .link import LIVE_ANSWER_SECONDS
+from .live import CLEAN_SAVE_DELAYS, SAVE_READBACK_DELAYS, SLOW_SAVE_DELAYS
+from .songfile import NEVER_SAVED, UNREPORTED, SongFile
 
 if TYPE_CHECKING:
     from .facade import FLSession
@@ -61,34 +59,18 @@ log = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-# ActionEntry.id for writes that never went through the spool.
-NO_COMMAND_ID = 0
-
-# The bridge applies on its next tick; its spool poll answers well within this.
-BRIDGE_RESPONSE_TIMEOUT_SECONDS = 10.0
-
-# On FL 2026 for Mac, the new file appeared 25-35 ms after ctl.save replied.
-# Check immediately, then back off through slower saves without resending the edit.
-SAVE_READBACK_DELAYS = (0.0, 0.01, 0.01, 0.02, 0.04, 0.08)
-# An undo has no other confirmation of the file, so it waits for a large song's save.
-UNDO_SAVE_DELAYS = (*SAVE_READBACK_DELAYS, *[0.25] * 20)
-
-# The op kinds these lanes execute (fl_mcp/ops/notes.py declares them).
-NOTE_KINDS = ("write_notes", "clear_notes")
+NOTE_TIMEOUT_SECONDS = 10.0
 
 
 def refuse_if_bridge_stalled(session: FLSession) -> None:
     """A note write found no live Bridge: say so when the reason is a loaded
-    session Bridge whose GUI-thread tick has stopped (a locked Mac, a modal
-    dialog). The producer must hear that diagnosis, not "open the prepared song".
+    Bridge whose GUI-thread tick has stopped (a locked Mac, a modal
+    dialog). The producer must hear that diagnosis, not "FL is still loading".
     """
-    root = session.session_spool_root
-    if root is None:
-        return
-    heartbeat = read_heartbeat(root / BRIDGE_HEARTBEAT_FILE)
+    heartbeat = session._report()
     if heartbeat.at is None or heartbeat.age <= BRIDGE_HEARTBEAT_FRESH_SECONDS:
         return
-    if not pid_alive(bridge_pid(root)):
+    if not pid_alive(heartbeat.pid):
         return  # FL itself is gone; the liveness path owns that story
     age = int(heartbeat.age)
     log.warning("the Bridge is loaded but has not ticked for %d s; FL's GUI thread is not pumping", age)
@@ -100,56 +82,228 @@ def refuse_if_bridge_stalled(session: FLSession) -> None:
     )
 
 
-def project_revision(session: FLSession) -> ProjectRevision | None:
-    """Compare file revisions directly. FL and Python clocks can disagree,
-    and replacing a file can preserve its timestamp."""
-    if session.project is None:
+def newer_save(session: FLSession) -> ProjectRevision | None:
+    """The saved state that outdates what this session wrote before it. A file the trial scrambled says
+    nothing newer. One that could not be read may, so it counts."""
+    read = session.read_song()
+    if isinstance(read, SongFile) and read.action == "save":
         return None
-    try:
-        return file_revision(session.project)
-    except OSError:
-        return None
+    return session.live.file.revision()
+
+
+def current_song(session: FLSession, what: str) -> flp.FlpProject:
+    """The song's file, when with fl's writes it says what FL has now. Never has FL save the song."""
+    project = session.song(what)
+    if not session.live.whole:
+        raise NotePlaneUnavailable(
+            f"FL Studio has changes since the song was opened or saved that fl cannot read, so {what} are unknown.",
+            fix="fl.tempo, fl.channels and fl.mixer still read what FL has now, and notes can still be added. " + (
+                "To read or change the rest, the song has to be saved in a licensed FL Studio."
+                if session.fl_license is FLLicense.TRIAL
+                else "To read the rest, save the song: fl.save() does, with every change the user has not saved, or "
+                "the user does in FL Studio. Then read again."
+            ),
+            retryable=False,
+        )
+    return project
 
 
 def known_notes(session: FLSession, target: Target) -> list[Note] | None:
-    """The target's notes as FL has them now: this session's confirmed write,
-    else the project (FL loaded it, or saved it since, so it holds the rest).
-    None when neither exists: the session never saw that track's notes."""
-    written = session.store.notes_at(target, project_revision(session))
-    if written is not None:
-        return written
-    if session.project is None or not session.project.is_file():
-        return None
+    """The target's notes as FL has them now, or None when that cannot be known."""
     try:
-        return _project_notes(session, target)[1]
-    except (flp.FlpError, OSError):
-        # A project caught mid-save by FL reads torn; that is "unknown", not a crash.
-        log.exception("could not read pattern %d channel %d from %s", target.pattern, target.channel, session.project)
+        return read_notes(session, target)
+    except NotePlaneUnavailable as exc:
+        log.info("pattern %d channel %d is unknown: %s", target.pattern, target.channel, exc.message)
         return None
 
 
-def _before_write(session: FLSession, op: Operation) -> list[Note] | None:
-    """Use the lane's existing baseline read, after any required project save."""
-    before = known_notes(session, op.target)
-    if op.expected_revision is not None and (before is None or roll_revision(before) != op.expected_revision):
-        raise WriteRejected(
-            f"The original note roll changed or is unreadable in pattern {op.target.pattern}, "
-            f"channel {op.target.channel}. No replacement was sent.",
-            fix="Read the current notes and apply the change to that version.",
-            retryable=False,
-        )
-    return before
+def _empty_but_for_writes(session: FLSession, pattern: int) -> bool:
+    """Whether every track of the pattern that fl has not written is empty: FL reports a pattern
+    nothing was ever put in, and fl's writes, none outdated by a later save, are all that happened to it
+    since."""
+    outdated = session.store.written().keys() - session.store.written(newer_save(session)).keys()
+    if any(written == pattern for written, _ in outdated):
+        return False
+    if pattern in session.live.empty:
+        return True
+    try:
+        fresh = session.link.call("patterns.isPatternDefault", [pattern])
+    except errors.ToolError as exc:
+        log.info("FL did not say whether pattern %d is empty: %s", pattern, exc.message)
+        return False
+    if fresh:
+        session.live.empty.add(pattern)
+    return bool(fresh)
+
+
+class Roll(NamedTuple):
+    """A roll as the song's file has it, and what shows that FL still has that file open unchanged."""
+
+    notes: list[Note]
+    saved: SavedAs
+
+
+def saved_roll(session: FLSession, target: Target) -> Roll:
+    """The target's notes, known well enough to delete: read from the song's file while FL has nothing the
+    file lacks. Raises, before FL is asked for any edit, when they cannot be."""
+    what = f"the notes on pattern {target.pattern}, channel {target.channel}"
+    session.learn_song_file()  # Save As gives the song another file
+    clean = session.live.clean()
+    session.live.may_edit(f"So {what} were not replaced.")
+    if session.fl_license is FLLicense.TRIAL:
+        if not clean:
+            raise errors.unsaved_in_trial(f"{what} were not replaced")
+    elif not (clean and _is_known(session)):
+        _save(session, SLOW_SAVE_DELAYS, f"So {what} were not replaced")
+    so = f"So {what} were not replaced"
+    saved, project = _known_file(session, what, so), session.song(what)
+    # In this order: an edit made since the file was read sets FL's flag, and a save changes the file.
+    clean = session.live.clean()
+    session.live.may_edit(f"So {what} were not replaced.")
+    if not clean:
+        raise _not_in_file(f"{so}.")
+    _known_file(session, what, so)
+    notes = [flp.tool_note(n.record) for n in project.notes_in(target.pattern, target.channel)]
+    return Roll(notes, saved)
+
+
+def _not_in_file(so: str) -> WriteRejected:
+    return WriteRejected(
+        f"FL Studio has changes that are not in the song's file yet. {so}",
+        fix="The user saves the song in FL Studio. Then read the notes again before replacing them.",
+        retryable=False,
+    )
+
+
+def _is_known(session: FLSession) -> bool:
+    """Whether the song's file is the one FL has open, and the one an app that keeps copies of it means."""
+    return session.live.file.is_open() and (session.host_file is None or session.is_host_file())
+
+
+def _other_file(session: FLSession, so: str) -> errors.ToolError:
+    return errors.other_file_open(
+        so, trial=session.fl_license is FLLicense.TRIAL, by_app=session.host_file is not None)
+
+
+def _saved_as(session: FLSession) -> SavedAs | None:
+    """The song's file as it is now, for FL to compare with what it has open. None: FL is not seen to have it open."""
+    revision = session.live.file.revision()
+    saves = session.live.file.saves
+    if session.project is None or revision is None or saves is None or not _is_known(session):
+        return None
+    _, _, size, modified = revision
+    return session.live.outside, saves, str(session.project.absolute()), size, modified
+
+
+def _known_file(session: FLSession, what: str, so: str) -> SavedAs:
+    """``_saved_as``, or why ``what`` is unknown. ``so``: what was therefore not done."""
+    if (saved := _saved_as(session)) is not None:
+        return saved
+    if session.song_file in (NEVER_SAVED, UNREPORTED):
+        session.song(what)  # raises that reason
+    raise _other_file(session, so)
+
+
+def require_saved(session: FLSession) -> SavedSong:
+    """The file FL has open, once it is known to be and FL says, in one turn of its main thread, that the file
+    holds everything. Raises otherwise. Only reads: FL is never asked to save."""
+    session.learn_song_file()
+    clean = session.live.look()
+    saved = _known_file(session, "its unsaved changes", "So its unsaved changes are unknown")
+    session.song("its unsaved changes")
+    _, _, path, size, modified = saved
+    if not clean:  # fl can know of a change that the controller script no longer does (Live.renames)
+        raise _may_be_unsaved("the song may have changes that its file does not")
+    song = {"saved": True, "path": path, "size": size, "modified_ns": modified}
+    answer = session.link.call("state.saved", list(saved))
+    if answer != song or [type(answer[k]) for k in song] != [bool, str, int, int]:  # 1 is not true here
+        raise _may_be_unsaved(answer.get("why") if isinstance(answer, dict) else f"FL Studio answered {answer!r}")
+    return SavedSong(saved=True, path=path, size=size, modified_ns=modified)
+
+
+def _may_be_unsaved(why: str) -> errors.ToolError:
+    return errors.ToolError(
+        "operation_unsafe",
+        f"The open song may have unsaved work: {why}. Nothing was changed.",
+        "The user saves the song in FL Studio, then check again.",
+    )
+
+
+def save_song(session: FLSession) -> None:
+    """Save the song, and see that FL wrote it to a file. FL may write none for a song nothing has changed,
+    which is as saved as it was."""
+    session.learn_song_file()
+    clean = session.live.clean()
+    if _save(session, CLEAN_SAVE_DELAYS if clean else SLOW_SAVE_DELAYS):
+        return
+    if not (clean and session.live.clean()):
+        raise _other_file(session, "It was asked to save, and wrote no file that fl could see")
+
+
+def _save(session: FLSession, delays: Sequence[float], so: str = "So it was not saved") -> bool:
+    """Have FL save the song. Whether FL was seen to write it, ``delays`` after it at the latest. An app keeps
+    copies of one file, so with one that file has to be the open one. With none, the save shows which file is."""
+    controls.require_can_save(session)
+    if session.host_file is not None and not _is_known(session):
+        raise _other_file(session, so)
+    controls.save_project(session)
+    if not session.live.file.rewritten(delays):
+        return False
+    session.live.saved()
+    return True
+
+
+def require_saves(session: FLSession, undone: str) -> None:
+    """Refuse, before its first edit, a call that overwrites notes more than once: the first overwrite is a
+    change of the song, so the next needs FL to save it. ``undone`` says what was therefore not done."""
+    if session.fl_license is FLLicense.TRIAL:
+        raise errors.unsaved_in_trial(undone)
+    session.learn_song_file()
+    session.song("its notes")
+
+
+def _before_write(
+    session: FLSession, target: Target, mode: NoteWriteMode, seen: list[Note] | None,
+    expected_revision: str | None, ppq: int,
+) -> tuple[list[Note] | None, SavedAs | None]:
+    """The notes the write starts from, and for one that overwrites them, what FL must still have open.
+    ``seen``: the notes the caller takes the roll to have. Where FL cannot save, or its file cannot be read, a
+    roll known to be empty is added to instead, which deletes nothing if it is not."""
+    before, saved = known_notes(session, target), None
+    if mode == "replace":
+        can_save = session.fl_license is not FLLicense.TRIAL and not isinstance(session.read_song(), SongFile)
+        if can_save or before != []:
+            before, saved = saved_roll(session, target)
+        if seen is not None and not same_notes(seen, before, ppq):
+            raise roll_changed(target)
+    if expected_revision is not None and (before is None or roll_revision(before) != expected_revision):
+        raise roll_changed(target)
+    return before, saved
+
+
+# The notes are not the ones the model read, and someone else may have changed them.
+NOTES_CHANGED = "Stop editing and tell the user. For the next edit the user asks for, read the notes again first."
+
+
+def roll_changed(target: Target) -> WriteRejected:
+    return WriteRejected(
+        f"The original note roll changed or is unreadable in pattern {target.pattern}, "
+        f"channel {target.channel}. No replacement was sent.",
+        fix=NOTES_CHANGED,
+        retryable=False,
+    )
 
 
 def read_notes(session: FLSession, target: Target) -> list[Note]:
-    notes = known_notes(session, target)
-    if notes is None:
-        raise NotePlaneUnavailable(
-            f"The notes on pattern {target.pattern}, channel {target.channel} cannot be read.",
-            fix="Check that the session has the saved project. Read this track again before changing it.",
-            retryable=False,
-        )
-    return notes
+    written = session.store.notes_at(target, newer_save(session))
+    if written is not None:
+        return written
+    try:
+        return _project_notes(session, target, f"the notes on pattern {target.pattern}, channel {target.channel}")[1]
+    except NotePlaneUnavailable:
+        if _empty_but_for_writes(session, target.pattern):
+            return []
+        raise
 
 
 def all_notes(
@@ -162,23 +316,37 @@ def all_notes(
         return (patterns is None or p in patterns) and (channel is None or c == channel)
 
     by_target: dict[tuple[int, int], list[Note]] = {}
-    if session.project is not None and session.project.is_file():
-        project = project or flp.read(session.project)
-        for note in project.notes:
-            if selected(note.pattern, note.channel):
-                by_target.setdefault((note.pattern, note.channel), []).append(_tool_note(note, project.ppq))
-    for target, notes in session.store.written(project_revision(session)).items():
+    try:
+        project = project or current_song(session, "its notes")
+    except NotePlaneUnavailable:
+        if patterns is None or not all(_empty_but_for_writes(session, p) for p in patterns):
+            raise
+    for note in project.notes if project else ():
+        if selected(note.pattern, note.channel):
+            by_target.setdefault((note.pattern, note.channel), []).append(flp.tool_note(note.record))
+    for target, notes in session.store.written(newer_save(session)).items():
         if selected(*target):
             by_target[target] = notes
     return by_target
 
 
+def readable_notes(session: FLSession, pattern: int) -> dict[tuple[int, int], list[Note]]:
+    """The pattern's rolls that can be read: all of them, or, when the song cannot be read,
+    only those this session wrote. For a use where a missing roll claims nothing."""
+    try:
+        return all_notes(session, patterns={pattern})
+    except NotePlaneUnavailable as exc:
+        log.info("pattern %d is only partly known: %s", pattern, exc.message)
+        written = session.store.written(newer_save(session))
+        return {target: notes for target, notes in written.items() if target[0] == pattern}
+
+
 def _commit(
     session: FLSession,
-    op: Operation,
+    target: Target,
     before: list[Note],
     after: list[Note],
-    backend: str,
+    mode: NoteWriteMode,
     command_id: int,
 ) -> list[Note]:
     """Make ``after`` - the state FL confirmed - this session's state of the target.
@@ -189,100 +357,11 @@ def _commit(
     live: a store-path bug made every applied write report a traceback)."""
     try:
         session.store.record_write(
-            op.target, before, after, op.mode, backend, command_id, revision=project_revision(session)
+            target, before, after, mode, "bridge", command_id, revision=session.live.file.revision()
         )
     except Exception:
-        log.exception("action-log append failed after the %s backend applied", backend)
-    # The agent-echo suppressant (docs/27 §5): report the confirmed state so
-    # the observer's next diff never attributes this write to the user.
-    session.observer.record_agent_write(op.target, after)
+        log.exception("action-log append failed after the Bridge applied command %d", command_id)
     return after
-
-
-def select_only(session: FLSession, channel: int, *, unchanged: str) -> None:
-    """Select exactly ``channel`` in FL and confirm it before a Bridge command.
-
-    The Bridge's host calls act on FL's selection: notes land in the first
-    selected channel, and a loaded file in every selected one. The controller's
-    ``select_channels`` selects that one channel and deselects the rest
-    (``channels.selectOneChannel``); the readback is mandatory, so a Bridge
-    command is never sent unless FL reports the requested channel.
-    ``unchanged`` tells the caller's user what did not happen on a refusal.
-    """
-    response = session.link.request("select_channels", args=[[channel]], timeout=LIVE_ANSWER_SECONDS)
-    if not response.ok:
-        detail = response.err or "no detail"
-        if errors.is_operation_unsafe(detail):
-            raise errors.operation_unsafe("select_channels")
-        raise errors.ToolError(
-            "fl_api_error",
-            f"FL Studio would not select channel {channel}: {detail}. {unchanged}",
-            "Retry after FL finishes its current operation.",
-            retryable=True,
-        )
-    selected = _selected_channel(session.link)
-    if selected != channel:
-        actual = "an unknown channel" if selected is None else f"channel {selected}"
-        raise errors.ToolError(
-            "fl_api_error",
-            f"FL Studio stayed on {actual} instead of channel {channel}. {unchanged}",
-            "Retry after FL settles.",
-            retryable=True,
-        )
-    # selectedChannel(canBeNone=1, offset=1) is the second selected channel, or
-    # the last one when fewer are selected (live, API 45), so it equals the first
-    # only when exactly one channel is selected.
-    also = session.link.call("channels.selectedChannel", [1, 1])
-    if also != channel:
-        raise errors.ToolError(
-            "fl_api_error",
-            f"FL Studio kept channel {also} selected beside channel {channel}. {unchanged}",
-            "Retry after FL settles.",
-            retryable=True,
-        )
-
-
-class FileLane:
-    """Project-write: the file on disk is the source of truth; FL reloads to
-    show it. write_notes verifies by re-reading the bytes it wrote."""
-
-    name: Literal["project-write"] = "project-write"
-
-    def __init__(self, session: FLSession) -> None:
-        self._session = session
-
-    def can_serve(self, op: Operation, caps: Capabilities) -> bool:
-        return op.kind in NOTE_KINDS and satisfied(op.requires, FILE_PROVIDES)
-
-    def apply(self, op: Operation, data: Sequence[Note]) -> list[Note]:
-        # clear_notes IS a replace-with-empty write (ops/notes.py sends
-        # data=[] and mode="replace"); one path serves both kinds.
-        session = self._session
-        target = op.target
-        if session.project is None:
-            # A live Bridge that could not verify the target channel, and no file to edit.
-            log.warning("note write refused: the Bridge cannot target channel %s and no project file is configured",
-                        target.channel)
-            raise NotePlaneUnavailable(
-                "FL Studio could not confirm which track to write to, so these notes were not written.",
-                fix="FL may be busy. Retry the write in a moment.",
-            )
-        session._prepare_file_write()
-        before = _before_write(session, op) or []
-        try:
-            flp.write_notes(session.project, list(data), pattern=target.pattern, channel=target.channel, mode=op.mode)
-        except flp.FlpError as exc:
-            log.warning("project-file %s did not verify: %s", op.kind, exc)
-            raise WriteRejected(
-                f"The notes could not be written: {exc}",
-                fix="The song was left unchanged. Retry the write.",
-            ) from exc
-        ppq, after = _project_notes(session, target)
-        if op.mode == "replace" and not data:
-            _verify_roll(op, before, data, after, ppq)
-        _commit(session, op, before, after, self.name, NO_COMMAND_ID)
-        session._reload_fl()
-        return after
 
 
 # FL's piano roll window (midi.widPianoRoll, the ui module's window ids).
@@ -290,7 +369,7 @@ PIANO_ROLL_WINDOW = 3
 
 
 def close_piano_roll(session: FLSession) -> None:
-    """Close FL's piano roll before the Bridge adds or clears notes (FHD_AddNotesToPR).
+    """Close FL's piano roll before the Bridge changes notes.
 
     Issue #290, reproduced on a dev box 2026-11-02 (FL 2026 trial, a 4,000-note song):
     with the piano roll open while the Bridge wrote, FL froze during the next checks'
@@ -307,50 +386,46 @@ def close_piano_roll(session: FLSession) -> None:
         log.warning("could not close FL's piano roll before a Bridge note edit: %s", exc.message)
 
 
-class BridgeLane:
-    """Live targeted notes via the native Bridge plugin, which consumes the
-    same v2 spool as the pyscript but is not target-blind: as an effect it can
-    set PatNum on FHD_AddNotesToPR (licensed SDK declaration; PROBE_VERDICT Q2)."""
-
-    name: Literal["bridge"] = "bridge"
+class NoteWriter:
+    """Live notes via the native Bridge plugin."""
 
     def __init__(self, session: FLSession) -> None:
         self._session = session
 
-    def can_serve(self, op: Operation, caps: Capabilities) -> bool:
-        return op.kind in NOTE_KINDS and satisfied(op.requires, bridge_provides(op, caps))
+    def changed(self, target: Target) -> bool:
+        """Whether FL has other notes on the target than the caller last read or wrote there."""
+        seen = self._session.seen.notes(target)
+        now = None if seen is None else known_notes(self._session, target)
+        return seen is not None and now is not None and not same_notes(seen, now, self.ppq())
 
-    def apply(self, op: Operation, data: Sequence[Note]) -> list[Note] | None:
+    def write(
+        self, target: Target, data: Sequence[Note], mode: NoteWriteMode, *,
+        seen: list[Note] | None = None, expected_revision: str | None = None,
+    ) -> list[Note] | None:
+        """The target's notes afterwards, or None when a merge left its total unknown. A replacement is
+        refused when the roll does not have the notes ``seen``."""
         session = self._session
-        target, notes, mode = op.target, list(data), op.mode
-        before = _before_write(session, op)
-        if not notes and mode == "merge":
+        session._require_note_path()
+        notes = list(data)
+        ppq, fl_version = self.ppq(), session.link.fl_version
+        if fl_version is None:
+            raise errors.control_plane_unavailable("ctl.hello", LIVE_ANSWER_SECONDS)
+        before, saved = _before_write(session, target, mode, seen, expected_revision, ppq)
+        if not notes and saved is None:
             return before  # nothing to add: FL is not touched
+        notes = [_with_settings(before or [], n) for n in notes]
         close_piano_roll(session)
-        ppq = self._ppq() if notes else None
-        # The Bridge writes to whichever channel is selected when the command arrives, so
-        # nothing may run between this confirmed selection and the send. It stays selected.
-        if target.channel is not None:
-            select_only(session, target.channel, unchanged="No notes were written.")
-        # The wire writes notes with add_notes and empties a track with clear_notes, so a
-        # replace with no notes is a clear, as it is on the file lane.
-        if notes:
-            command_id = self._send("add_notes", target=target, notes=notes, mode=mode, ppq=ppq)
-        else:
-            command_id = self._send("clear_notes", target=target)
-        # FHD_AddNotesToPR has no getter. A fresh FL save outranks the acknowledgement.
-        saved = self._saved_state(target, command_id)
         if saved is not None:
-            ppq, after = saved
-            _verify_roll(op, before or [], notes, after, ppq)
-        elif target.channel is not None and (now := _selected_channel(session.link)) not in (None, target.channel):
-            raise WriteRejected(
-                f"Channel {now} was selected in FL Studio during this edit to channel {target.channel}, "
-                "so the edit may have changed either one.",
-                fix="Ask the user to check both channels, and to undo in FL Studio if the wrong one changed. "
-                    "Do not repeat the edit before that.",
-                retryable=False,
-            )
+            edit = self._replace(target, flp.score(flp.note_records(notes, ppq), ppq, fl_version), saved)
+        else:
+            edit = self._run("add_notes", target, target=target, notes=notes, ppq=ppq)
+        if edit.outcome != "applied":
+            raise _not_written(session, target, edit, saved)
+        # Neither host call has a getter. A fresh FL save outranks the acknowledgement.
+        readback = self._saved_state(target, edit.id)
+        if readback is not None:
+            ppq, after = readback
+            _verify_roll(target, mode, before or [], notes, after, ppq)
         elif mode == "replace":
             after = notes
         elif before is not None:
@@ -358,71 +433,48 @@ class BridgeLane:
         else:
             # A merge onto a track this session never saw: FL has the notes,
             # but what else is on the track is unknown, so nothing is recorded.
-            log.info("bridge command %d merged onto an unknown baseline; state not recorded", command_id)
+            log.info("bridge command %d merged onto an unknown baseline; state not recorded", edit.id)
             return None
-        return _commit(session, op, before or [], after, self.name, command_id)
+        return _commit(session, target, before or [], after, mode, edit.id)
 
-    def _send(self, op: str, **args: Any) -> int:
-        """Spool one command and block for the bridge's response; returns the
-        command id. A refusal or timeout raises - never a maybe - and the
-        breaker learns the outcome either way (docs/27 §3)."""
-        session = self._session
-        with session._transport_use():
-            cmd = session.transport.send(op, **args)
-            try:
-                resp = session.transport.await_response(cmd, timeout=BRIDGE_RESPONSE_TIMEOUT_SECONDS)
-            except errors.ToolError:
-                # An unacked command with FL gone is the hard-failure signature
-                # (the command may have been the trigger); a live FL that missed
-                # the window is soft - re-ping before the next bridge use.
-                if fl_process_running():
-                    session.breaker.record_soft_failure()
-                else:
-                    session.breaker.record_hard_failure(f"{op} command {cmd.id} unacked; FL not running")
-                raise
-        if not resp.ok:
-            session.breaker.record_soft_failure()
-            log.warning("the Bridge refused spool command %d (%s): %s", cmd.id, op, resp.err)
-            raise WriteRejected(
-                "FL Studio refused the note edit, so nothing was written.",
-                fix="Retry the write.",
-            )
-        session.breaker.record_success()
-        return cmd.id
+    def _replace(self, target: Target, score: bytes, saved: SavedAs) -> Edit:
+        """Replace the roll with the score's notes. FL reads the file while the edit runs; when it is not
+        known whether it did, the file stays."""
+        path = app_data_root() / "scores" / f"{secrets.token_hex(8)}.fsc"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(score)
+        edit = self._run("load_in_channel", target, saved=saved, path=str(path), hash=text_hash(score))
+        if edit.outcome != "unknown":
+            _remove(path)
+        return edit
 
-    def _ppq(self) -> int | None:
-        """The PPQ stamp for spooled note commands: FL's live one (the hello's
-        getRecPPQ), as every other read is live; the song FL opened only when the
-        controller does not answer (the Bridge, which takes the notes, may still).
-        None lets the consumer fall back (the bridge assumes 96 and flags it in its
-        response summary)."""
-        session = self._session
-        hello = session._ensure_hello()
-        if hello is not None:
-            return hello.ppq
-        if session.project is not None and session.project.is_file():
-            try:
-                return flp.read(session.project).ppq
-            except flp.FlpError:
-                log.exception("could not read ppq from %s", session.project)
-        return None
+    def _run(self, op: SpoolOp, on: Target, *, saved: SavedAs | None = None, **args: Any) -> Edit:
+        return run_edit(
+            self._session, op, args, pattern=on.pattern, channel=on.channel, timeout=NOTE_TIMEOUT_SECONDS,
+            saved=saved,
+        )
+
+    def ppq(self) -> int:
+        """FL's live ticks per beat (the hello's getRecPPQ), which place every note."""
+        hello = self._session._ensure_hello()
+        if hello is None:
+            raise errors.control_plane_unavailable("ctl.hello", LIVE_ANSWER_SECONDS)
+        return hello.ppq
 
     def _saved_state(self, target: Target, command_id: int) -> tuple[int, list[Note]] | None:
-        """FL's saved post-write state of the target, when FL can save.
+        """FL's saved post-write state of the target, when FL can save. That save holds every other
+        change in the song too, also one the user makes meanwhile (design-decisions.md ENGINE-SAVES).
 
         Saving through FL closes the live-to-file boundary without a reload,
-        so the parsed file is a readback of the live session, but only if the
-        save rewrote that file. ctl.save is acknowledged whether or not it did
-        (FL may have another song open, or not have written the file yet);
-        reading the project then returned the notes from before the write
-        (none on an empty channel), so a real write read "(0)" in its action
-        sentence and was recorded with no notes.
+        so the parsed file is a readback of the live session, but only once
+        FL was seen to write it: ctl.save is acknowledged before that, and
+        whether or not it does.
         A trial FL cannot save, and a session without a readable project has
         nothing to save to; these, a save that left the file as it was, and a
         failed save leave FL's acknowledgement as the confirmation (None here).
         """
         session = self._session
-        if session.fl_license is FLLicense.TRIAL or session.project is None or not session.project.is_file():
+        if session.fl_license is FLLicense.TRIAL or session.project is None:
             return None
         try:
             saved = read_next_save(session, lambda: _project_notes(session, target), SAVE_READBACK_DELAYS)
@@ -440,74 +492,96 @@ class BridgeLane:
 def read_next_save(session: FLSession, read: Callable[[], T], delays: Sequence[float]) -> T | None:
     """Save the song through FL and ``read`` its file once FL has replaced it; None when
     no new readable file appeared within ``delays``."""
-    before = project_revision(session)
-    if before is None:
-        return None  # nothing to tell a new file from
-    controls.save_project(session)
+    if not _save(session, delays):
+        return None
     for delay in delays:
         if delay:
             session._sleep(delay)
         try:
-            if project_revision(session) not in (None, before):
-                return read()
-        except (OSError, flp.FlpError):
+            return read()
+        except NotePlaneUnavailable:
             # FL can remove or lock the file before its replacement is readable.
             continue
     return None
 
 
-def save_undone(session: FLSession) -> None:
-    """Make the song file hold what FL went back to. Each edit on a licensed FL saves the
-    song, so after an undo the file, and every read that falls back to it, has the undone edit."""
-    cause: errors.ToolError | None = None
-    try:
-        saved = read_next_save(session, lambda: flp.read(session.project), UNDO_SAVE_DELAYS)
-    except errors.ToolError as exc:
-        saved, cause = None, exc
-    if saved is None:
-        raise errors.ToolError(
-            "fl_api_error",
-            "The change was undone in FL Studio, but FL did not save the song afterwards, so its file still has the change.",
-            "Do not undo again. Save the song with fl.save(), then read the notes before editing.",
-        ) from cause
-    session.observer.reseed()
-
-
-def _tool_note(note: flp.FlpNote, ppq: int) -> Note:
-    """One decoded project note in tool units."""
-    return Note(
-        key=note.key,
-        start=note.position / ppq,
-        length=note.length / ppq,
-        velocity=min(note.velocity / 127, 1.0),
-        pan=note.pan / 128,
-        color=int(getattr(note, "color", 0)),
+def _not_written(session: FLSession, target: Target, edit: Edit, saved: SavedAs | None) -> errors.ToolError:
+    where = f"pattern {target.pattern}, channel {target.channel}"
+    if edit.outcome == "none":
+        clean = session.live.clean()
+        if session.live.changed:
+            return errors.song_changed(f"No notes were written to {where}. {edit.why}")
+        if saved is not None and not clean:
+            return _not_in_file(f"No notes were written to {where}. {edit.why}")
+        if saved is not None and _saved_as(session) != saved:
+            return WriteRejected(
+                f"No notes were written to {where}. {edit.why}",
+                fix=NOTES_CHANGED, retryable=False,
+            )
+        return WriteRejected(f"No notes were written to {where}. {edit.why}", fix=edit.fix)
+    return WriteRejected(
+        f"The notes may have been written to {where}. {edit.why}",
+        fix="Ask the user to look at the notes there in FL Studio. Do not repeat the edit before that.",
+        retryable=False,
     )
 
 
-def _project_notes(session: FLSession, target: Target) -> tuple[int, list[Note]]:
+def _remove(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError as exc:  # FL already answered, so this cannot fail the edit
+        log.warning("could not delete the score %s: %s", path, exc)
+
+
+def _with_settings(before: Sequence[Note], note: Note) -> Note:
+    """The note to write: an edited one with the settings FL has for the note it was read as, any
+    other one with FL's defaults."""
+    plain = Note(**{name: getattr(note, name) for name in Note.model_fields})
+    if isinstance(note, EditedNote):
+        if note.index >= len(before) or before[note.index] != note.original:
+            raise WriteRejected("The original note changed.", fix=NOTES_CHANGED, retryable=False)
+        plain._record = before[note.index]._record
+    return plain
+
+
+def _project_notes(session: FLSession, target: Target, what: str = "these notes") -> tuple[int, list[Note]]:
     """Decode one target from the project file."""
-    project = flp.read(session.project)
-    return project.ppq, [_tool_note(n, project.ppq) for n in project.notes_in(target.pattern, target.channel)]
+    project = current_song(session, what)
+    return project.ppq, [flp.tool_note(n.record) for n in project.notes_in(target.pattern, target.channel)]
 
 
-def _verify_roll(op: Operation, before: list[Note], added: Sequence[Note], after: list[Note], ppq: int) -> None:
-    """Compare note multiplicities at FL tick precision. FL can requantize expression."""
-    def events(roll: Sequence[Note], minimum: int = 0) -> Counter[tuple[int, int, int]]:
-        return Counter(
-            (n.key, int(n.start * ppq + 0.5), max(minimum, int(n.length * ppq + 0.5))) for n in roll
-        )
+SLIDE = 0x0008  # of a record's flags
 
-    # The Bridge writes at least one tick. Existing FL step notes can have zero length.
-    expected = events(added, 1)
-    actual = events(after)
-    if op.mode == "merge":
-        expected.update(events(before))
-        if expected <= actual:
+
+def _settings(notes: Sequence[Note], ppq: int) -> Counter[flp.NoteRecord]:
+    """The notes with every setting a score carries. FL puts in the channel itself and renumbers the groups."""
+    return Counter(
+        replace(r, channel=0, group=0, flags=r.flags & SLIDE) for r in flp.note_records(notes, ppq)
+    )
+
+
+def same_notes(a: Sequence[Note], b: Sequence[Note], ppq: int) -> bool:
+    """Compared as FL stores them, so FL's rounding is no difference."""
+    return _settings(a, ppq) == _settings(b, ppq)
+
+
+def _verify_roll(
+    target: Target, mode: NoteWriteMode, before: list[Note], added: Sequence[Note], after: list[Note], ppq: int
+) -> None:
+    """Check FL's save against what was sent: a replaced roll in every setting, a merged one by the
+    key and ticks of its notes, as FL can requantize the expression the Bridge gives it."""
+    if mode == "replace":
+        if same_notes(added, after, ppq):
             return
-    elif expected == actual:
-        return
-    target = op.target
+    else:
+        def events(roll: Sequence[Note], minimum: int = 0) -> Counter[tuple[int, int, int]]:
+            return Counter(
+                (n.key, int(n.start * ppq + 0.5), max(minimum, int(n.length * ppq + 0.5))) for n in roll
+            )
+
+        # The Bridge writes at least one tick. Existing FL step notes can have zero length.
+        if events(before) + events(added, 1) <= events(after):
+            return
     wanted = "the requested notes" if added else "an empty roll"
     raise WriteRejected(
         f"FL's save did not confirm {wanted} in pattern {target.pattern}, channel {target.channel}.",

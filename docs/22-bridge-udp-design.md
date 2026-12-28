@@ -7,7 +7,7 @@ This document designs a localhost UDP transport inside the plugin, then the impl
 
 Doctrine check (issue #54): this adds a transport, it does not add a second implementation of command execution.
 There is ONE executor, ONE ledger, ONE result shape; UDP and the file spool are two entry points into them.
-The file spool survives deliberately - it is the only path FL's sandboxed pyscript consumer can use, and the fallback for oversized payloads and for a dead socket.
+The file spool survives deliberately - it is the fallback for oversized payloads and for a dead socket.
 
 ## 1. Threading: what is legal off the host's callback threads
 
@@ -62,7 +62,7 @@ Threat model: the socket thread wedges, the server floods us, the server dies mi
 **Fixed port rejected.** A fixed port collides with a second FL instance, a second user on the machine, or an unrelated service; "pick another port on EADDRINUSE" reinvents discovery anyway.
 
 **Chosen: bind `127.0.0.1:0` (ephemeral), publish a port file.**
-After bind, the plugin writes `bridge_udp.json` atomically (tmp + rename) into the spool roots the server already reads (`Settings/Piano roll scripts/FLMCP`, then the fallback root - `flpaths.SPOOL_SUBDIRS`):
+After bind, the plugin writes `bridge_udp.json` atomically (tmp + rename) into this FL's mailbox (`Settings/Piano roll scripts/FLMCP/<FL process id>`):
 
 ```json
 {"proto": 2, "transport": 1, "port": 49731, "token": "9f2c...32 hex...", "pid": 81233}
@@ -118,7 +118,7 @@ A command larger than the limit is not fragmented at our layer - the CLIENT rout
 A 5,000-note `add_notes` (schema max) serializes around 600 KB worst case, so bulk writes use the spool; typical musical commands (tens of notes) are a few KB and fit with two orders of magnitude to spare.
 
 **Timeout semantics, stated honestly.** The file spool can cancel a timed-out command (tombstone + queue removal) because the consumer has not read it yet; a UDP datagram already received cannot be uncancelled, so a command that times out client-side may still apply up to one queue-drain later.
-The client therefore reports timeouts as retryable failures (same `ToolError` as the spool), and the session layer's existing readback verification - not the transport - remains the authority on what actually landed.
+The client therefore reports a timeout as an unknown outcome that is not retryable (same `ToolError` as the spool), and the session layer's existing readback verification - not the transport - remains the authority on what actually landed.
 The window is bounded: queue capacity (64) times drain rate (4/tick at FL's ~20 ms tick) is under a second.
 
 ## 5. Both transports, one executor
@@ -134,7 +134,7 @@ idle tick:      queue.Drain(4) -> ExecuteCommand(...) --------+--> ack via sendt
 
 - `bridge_core::ExecuteCommand` is the refactored body of today's `PollOnce`: parse -> ledger check -> claim-before-execute -> dispatch -> result JSON.
   `PollOnce`'s file-reading front half becomes `PollSpoolOnce`, which feeds the SAME `ExecuteCommand` - the monolith is replaced, not duplicated (net structure, not net copies).
-- One ledger (`consumed.json`) spans the pyscript, the file spool path, and UDP - exactly-once across all three consumers/carriers, unchanged.
+- One ledger (`consumed.json`) spans the file spool path and UDP - exactly-once across both carriers, unchanged.
 - `responses/<id>.json` is still written for every claimed command regardless of carrier, so `fl_doctor`, humans, and the file-spool server read one place.
 - When UDP is down (no port file, no pong, oversized command), the client uses the file spool; nothing about the spool changes.
 
@@ -153,6 +153,6 @@ Mock-host (ASan/UBSan, no FL):
 - Shutdown: `Stop()` joins within its deadline with the socket idle and mid-traffic; port file removed.
 - Real-socket round trip: a test client sends `ping` and `add_notes` through a live `UdpTransport` and receives authenticated acks.
 
-Python (`bridge_wire.py`): discovery from the port file, token validation on acks, retransmit-until-ack, timeout raising the spool's own retryable error, oversize routing to the caller's fallback, and a fake bridge responder that speaks the ack shape byte-for-byte.
+Python (`bridge_wire.py`): discovery from the port file, token validation on acks, retransmit-until-ack, timeout raising the spool's own error, oversize routing to the caller's fallback, and a fake bridge responder that speaks the ack shape byte-for-byte.
 
 Live verification is the orchestrator's: `native/bridge/RUNBOOK_BRIDGE_UDP.md` carries the exact procedure (latency vs the file spool, 1000-command soak, SIGSTOP wedge test with FL responsiveness checks).

@@ -7,7 +7,7 @@ Two distinct trees, easy to conflate:
   (``os.path.exists`` works) but can only *read* files inside FL's own data
   tree - anything else fails with ``<class '_io.FileIO'> returned NULL
   without setting an exception``. So the v0 script spool lives under
-  'Image-Line/FL Studio/Settings' (verified on macOS FL 2025, docs/10).
+  'Image-Line/FL Studio/Settings' (verified on macOS FL 2025).
 
 * Our per-user app-data root (``app_data_root``, docs/11 "Storage layout"):
 
@@ -29,28 +29,66 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 from xml.sax.saxutils import unescape
 
+SYSTEM_APPLICATIONS = Path("/Applications")
+
+
+class InvalidPreferences(OSError):
+    """The user's settings do not identify one safe target."""
+
+
+class LinkedPath(OSError):
+    """A setup target redirects a write outside its installation."""
+
+
+def check_unlinked(path: Path) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) or (
+        stat.S_ISREG(info.st_mode) and info.st_nlink != 1
+    ):
+        raise LinkedPath(f"Cannot install through a linked path at {path}")
+
+
+def fl_apps() -> list[Path]:
+    """Candidate launch paths. FL_APP explicitly limits setup and launch to one host."""
+    if override := os.environ.get("FL_APP"):
+        return [Path(override)]
+    return standard_fl_apps()
+
+
+def standard_fl_apps() -> list[Path]:
+    """All standard installations, including those outside an explicit FL_APP selection."""
+    if sys.platform == "win32":
+        root = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Image-Line"
+        apps = root.glob("FL Studio*/FL64.exe")
+        return sorted(apps, key=lambda p: (_fl_version(p.parent), p))
+    apps = (app for root in (Path.home() / "Applications", SYSTEM_APPLICATIONS)
+            for app in root.glob("FL Studio*.app"))
+    return sorted(apps, key=lambda p: (_fl_version(p), p))
+
+
+def matches_fl_app(app: Path) -> bool:
+    """A running process may serve an explicit selection only at that exact application."""
+    if not (pin := os.environ.get("FL_APP")):
+        return True
+    selected = Path(pin)
+    return selected.is_absolute() and ".." not in selected.parts and selected.resolve() == app.resolve()
+
 
 def fl_app() -> Path:
-    """The FL Studio application bundle to drive.
-
-    ``$FL_APP`` wins if set (the operator knows where it is); otherwise the
-    newest installed ``/Applications/FL Studio*.app`` - so a machine with FL
-    2026 is never targeted with a hardcoded 2025 path. One resolver, so the
-    server and the e2e harness never disagree on which app to launch.
-    """
-    override = os.environ.get("FL_APP")
-    if override:
-        return Path(override)
+    """Launch one app by default. Setup verifies each candidate independently."""
+    if installed := fl_apps():
+        return installed[-1]
     if sys.platform == "win32":
-        program_files = os.environ.get("PROGRAMFILES", r"C:\\Program Files")
-        installed = sorted(Path(program_files).glob("Image-Line/FL Studio*/FL64.exe"), key=lambda p: _fl_version(p.parent))
-        return installed[-1] if installed else Path(program_files) / "Image-Line" / "FL Studio" / "FL64.exe"
-    installed = sorted(Path("/Applications").glob("FL Studio*.app"), key=_fl_version)
-    return installed[-1] if installed else Path("/Applications/FL Studio.app")
+        return Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Image-Line/FL Studio/FL64.exe"
+    return Path("/Applications/FL Studio.app")
 
 
 def _fl_version(install: Path) -> int:
@@ -71,16 +109,17 @@ def fl_patches_dir() -> Path:
 BRIDGE_NAME = "FL MCP Bridge"
 
 
-def bridge_plugin_dir() -> Path:
-    """Where FL loads the native Bridge effect from: inside FL's own install,
-    the only place FL looks for native ("Fruity") plugins.
+def bridge_plugin_dir(app: Path | None = None) -> Path:
+    """Where FL (``app``, or the one fl_app() finds) loads the native Bridge effect from:
+    inside its own install, the only place FL looks for native ("Fruity") plugins.
 
     macOS: <FL Studio.app>/Contents/Resources/FL/Plugins/Fruity/Effects/FL MCP Bridge
-    Windows: <FL install>\\Plugins\\Fruity\\Effects\\FL MCP Bridge (fl_app() is FL64.exe)
+    Windows: <FL install>\\Plugins\\Fruity\\Effects\\FL MCP Bridge (``app`` is FL64.exe)
     """
+    app = app or fl_app()
     if sys.platform == "win32":
-        return fl_app().parent / "Plugins" / "Fruity" / "Effects" / BRIDGE_NAME
-    return fl_app() / "Contents" / "Resources" / "FL" / "Plugins" / "Fruity" / "Effects" / BRIDGE_NAME
+        return app.parent / "Plugins" / "Fruity" / "Effects" / BRIDGE_NAME
+    return app / "Contents" / "Resources" / "FL" / "Plugins" / "Fruity" / "Effects" / BRIDGE_NAME
 
 
 def bridge_binary_name() -> str:
@@ -88,20 +127,8 @@ def bridge_binary_name() -> str:
     return f"{BRIDGE_NAME}_x64.dll" if sys.platform == "win32" else f"{BRIDGE_NAME}_x64.dylib"
 
 
-# Subdirectories of FL's Settings folder that hold the spool.
-#
-# FL's permissions are asymmetric and narrower for writes than reads. Measured
-# on FL Studio 2025 (from the script's own report of which roots accepted a
-# write):
-#
-#   Settings/Piano roll scripts/         read + write
-#   Settings/Piano roll scripts/FLMCP/   read + write   <- preferred
-#   Settings/FLMCP/                      read only      <- unusable, dropped
-#
-# So write access follows 'Piano roll scripts' recursively, not all of
-# 'Settings'. The dedicated subfolder is preferred to keep spool files out of
-# the folder FL scans for scripts; the bare folder is the fallback.
-SPOOL_SUBDIRS = ("Piano roll scripts/FLMCP", "Piano roll scripts")
+# Under 'Settings'. Each FL process has its mailbox in a folder named by its process id here.
+SPOOL_SUBDIRS = ("Piano roll scripts/FLMCP",)
 
 
 def reg_xml_path() -> Path:
@@ -130,7 +157,7 @@ def _windows_registry_user_data_dir() -> Path | None:
     except FileNotFoundError:
         return None
     if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) or not isinstance(raw, str):
-        raise OSError("Invalid FL Shared data registry value")
+        raise InvalidPreferences("Invalid FL Shared data registry value")
     cleaned = raw.strip().rstrip("/\\") if raw else ""
     return Path(cleaned) if cleaned else None
 
@@ -145,9 +172,13 @@ def _registered_user_data_dir() -> Path | None:
         text = reg_xml_path().read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    match = _SHARED_DATA.search(text)
-    value = unescape(match.group(1), {"&quot;": '"', "&apos;": "'"}).strip().rstrip("/\\") if match else ""
-    return Path(value) if value else None
+    roots = {
+        Path(unescape(value, {"&quot;": '"', "&apos;": "'"}).strip())
+        for value in _SHARED_DATA.findall(text) if value.strip()
+    }
+    if len(roots) > 1:
+        raise InvalidPreferences("Conflicting FL Studio user data folders in reg.xml. Check File settings in FL Studio.")
+    return next(iter(roots), None)
 
 
 def _data_roots() -> tuple[Path, ...]:

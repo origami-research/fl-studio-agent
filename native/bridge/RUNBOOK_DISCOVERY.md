@@ -4,7 +4,7 @@
 Surface 4, r4 A3) into one resumable command:
 
 ```
-static scrape  ->  passes (map_align, plugins, getters, timing, target, sweep)  ->  emit profile + diff
+static scrape  ->  passes (map_align, plugins, getters, timing, sweep)  ->  emit profile + diff
 ```
 
 The passes are DATA (`fl_re/passes/`), run by ONE generic driver
@@ -39,7 +39,7 @@ every FL update as a merge-gate drift alarm.
 The live passes ride a running Bridge over the G2 Transport. The driver assumes
 FL + Bridge are already up; the orchestrator owns FL's lifecycle:
 
-1. **Provision** (once per machine): build + install the Bridge
+1. **Provision** (once per machine): build the Bridge with `-DFL_LAB_DISCOVERY=ON` (no other has the `wp_*` ops) and install it
    (`native/scripts/install_bridge.sh`), mint the plugin DB entry, and stamp a
    scratch project that has the Bridge on an insert. The checked-in scratch
    project is the goal so even this disappears (docs/24).
@@ -48,12 +48,7 @@ FL + Bridge are already up; the orchestrator owns FL's lifecycle:
    frontmost requirement (`profile.tick.frontmost_required`) is satisfied by the
    job, not a human.
 3. **Run**: `python -m fl_re.discover --live --out <profile.json> --resume`.
-   - plugins -> getters -> timing -> target -> sweep, folded into the profile in order.
-   - `target` PLANTS notes but does not judge; the verdict comes
-     from **Cmd+S + flpkit readback**, the non-negotiable live-acceptance gate
-     (#63): `osascript -e 'tell application "System Events" to keystroke "s" using command down'`,
-     then read the scratch `.flp` back and check each planted key landed under
-     the (PatNum, ChanNum) it was sent to.
+   - plugins -> getters -> timing -> sweep, folded into the profile in order.
 4. **Crash-resume supervisor** (the sightmesh job's loop): the sweep is EXPECTED
    to take FL down on a new build's unknown ids.
    - Watch FL's pid. On death, `open -a` the scratch project again and re-run the

@@ -13,12 +13,15 @@ import shutil
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from session_fakes import RENDER_SPAN
 
 if TYPE_CHECKING:
     from fl_mcp.kernel.host import KernelHost
+
+from session_fakes import HELLO, bars, unproved
 
 from fl_mcp import flp
 from fl_mcp.schemas import (
@@ -28,6 +31,7 @@ from fl_mcp.schemas import (
     ChannelRef,
     CheckResult,
     ControlResponse,
+    HelloEvent,
     MixerEffect,
     MixerSend,
     MixerTrack,
@@ -43,6 +47,7 @@ from fl_mcp.schemas import (
 )
 from fl_mcp.session import FLSession, state
 from fl_mcp.session.link import ControlLink
+from fl_mcp.session.songfile import NEVER_SAVED, UNTITLED
 from fl_mcp.store import Store
 
 
@@ -56,7 +61,14 @@ class FakeControl:
         self.ops: list[str] = []
         self.fail_with: str | None = None
 
+    def await_hello(self, timeout: float = 5.0) -> HelloEvent:
+        return HELLO
+
     def send_request(self, op, args=None, kwargs=None, timeout=2.0) -> ControlResponse:
+        if op == "ctl.hello":
+            return ControlResponse(id=0, ok=True, ret=HELLO.model_dump(mode="json"))
+        if op == "ctl.bound":
+            op, args = args[1:]
         self.ops.append(op)
         if self.fail_with is not None:
             return ControlResponse(id=len(self.ops), ok=False, err=self.fail_with)
@@ -65,6 +77,18 @@ class FakeControl:
         elif op == "transport.stop":
             self.playing = False
         return ControlResponse(id=len(self.ops), ok=True)
+
+
+class CommonTime(FakeControl):
+    """FL answering the bar questions of a 4/4 song (PPQ 96)."""
+
+    def send_request(self, op, args=None, kwargs=None, timeout=2.0) -> ControlResponse:
+        if op == "ctl.bound":
+            op, args = args[1:]
+        answer = {"general.getRecPPQ": lambda _: FAKE_PPQ, **bars(FAKE_PPQ)}.get(op)
+        if answer is None:
+            return super().send_request(op, args, kwargs, timeout)
+        return ControlResponse(id=1, ok=True, ret=answer(args))
 
 
 # A full mixer as mixer.trackCount reports it, the master included (test_session_routing_presets).
@@ -85,19 +109,43 @@ class FakeSession(FLSession):
     """
 
     def __init__(self, *, store: Store, channels=(), control=None, tempo: float | None = 120.0):
-        self.link = ControlLink(control, factory=lambda: control, sleep=lambda seconds: None)
+        self.link = ControlLink(lambda: control, unproved, sleep=lambda seconds: None)
+        self.link.control = control
         self.store = store
-        self.project = None
+        # nobody but the fake changes its song
+        self.live = SimpleNamespace(whole=True, empty=set(), file=SimpleNamespace(revision=lambda: None, is_open=lambda: True),
+                                    begin_run=lambda **_: None, was_read=lambda: None)
+        self.project = None  # as in a song nobody has saved
+        self.song_file, self._file_name = NEVER_SAVED, UNTITLED
         self._tempo = tempo
         self.fail_next_write: Exception | None = None
         self._channels = list(channels)
         self._next_id = 0
-        self.undone: list[int | None] = []
+        self.overwrites_checked = 0
         self.level_calls: list[tuple[int, float | None, float | None, int | None]] = []
         self.renders: list[dict] = []
         # One effect on the mixer: a limiter in slot 0 of track 17.
         self._effects: dict[int, list[MixerEffect]] = {17: [MixerEffect(mixer_track=17, slot=0, plugin="Fruity Limiter")]}
         self._patterns = [PatternInfo(number=1, name="Pattern 1", beats=16.0)]
+
+    def song_changed(self) -> bool:
+        return False
+
+    def ticking_song(self) -> None:
+        """No Bridge ticks behind this session."""
+
+    def follow_song(self, asked_in) -> None:
+        """There is only the fake's own song."""
+
+    def stay_in_song(self) -> bool:
+        """Its script is never loaded again."""
+        return False
+
+    def _ready_notes(self) -> None:
+        """No FL behind this session to look at."""
+
+    def learn_song_file(self) -> None:
+        """No FL behind this session reports a file."""
 
     def _pattern(self, ref):
         if isinstance(ref, PatternInfo):
@@ -135,7 +183,7 @@ class FakeSession(FLSession):
         self._next_id += 1
         before = self.store.notes_at(target) or []
         after = [*before, *notes] if mode == "merge" else list(notes)
-        self.store.record_write(target, before, after, mode, "project-write", self._next_id)
+        self.store.record_write(target, before, after, mode, "bridge", self._next_id)
         name = next((c.name for c in self._channels if c.index == target.channel), f"Channel {target.channel}")
         return WriteResult(wrote=len(notes), track=name, pattern=target.pattern, mode=mode, total=len(after))
 
@@ -233,12 +281,8 @@ class FakeSession(FLSession):
     def _write_guard(self, action: str, *, record: bool = True) -> Iterator[None]:
         yield  # one caller at a time in these tests; the real guard is tested on FLSession
 
-    def undo(self, to: int | None = None) -> int:
-        self.undone.append(to)
-        return 1
-
-    def undo_mark(self) -> int:
-        return 7
+    def check_overwrites(self) -> None:
+        self.overwrites_checked += 1
 
     def snapshot(self) -> SessionState:
         return SessionState(tempo_bpm=self._tempo, channels=list(self._channels))
@@ -341,7 +385,7 @@ class StudioFake(FakeSession):
         from fl_mcp.template import template_path
 
         channels = [Channel(index=i, name=name, mixer_track=track) for i, (name, track) in enumerate(STUDIO_CHANNELS)]
-        super().__init__(store=store, channels=channels)
+        super().__init__(store=store, channels=channels, control=CommonTime())
         self.library = library
         # copy2 keeps the template's old mtime, so every note written here postdates the save.
         library.parent.mkdir(parents=True, exist_ok=True)
@@ -362,6 +406,9 @@ class StudioFake(FakeSession):
         }
         self._clips = [PlaylistClip(track=1, start=0.0, length=16.0, pattern=1)]
         self._written: dict[tuple[int, int], Target] = {}  # Target is not hashable
+
+    def _ensure_hello(self):
+        return HELLO
 
     # -- reads
     def channel_names(self) -> list[Channel]:
@@ -467,7 +514,7 @@ class StudioFake(FakeSession):
         made = self._pattern(pattern) if pattern is not None else self.new_pattern(target)
         beats = max(points[-1].position, 1.0)
         self._clips.append(PlaylistClip(track=2, start=(bar - 1) * 4.0, length=beats, pattern=made.number))
-        return AutomationTake(target=target, pattern=made, bar=bar, beats=beats, points=points, max_error=0.01)
+        return AutomationTake(target=target, pattern=made, bar=bar, bars=math.ceil(beats / 4), beats=beats, points=points, max_error=0.01)
 
     # -- mix
     def route_channel(self, channel, mixer_track):
@@ -572,7 +619,7 @@ class StudioFake(FakeSession):
         seconds = beats * 60 / tempo
         self.renders.append({"output": output, "start_bar": start_bar, "bars": bars, "solo": solo, "mute": mute})
         studio_wav(Path(output), seconds, tempo)
-        span = RenderSpan(source="song", start_bar=start_bar, beats=beats, tempo_bpm=tempo, seconds=seconds)
+        span = RenderSpan(source="song", start_bar=start_bar, bars=bars or 8, beats=beats, tempo_bpm=tempo, seconds=seconds)
         return RenderReceipt(path=Path(output), span=span, solo=list(solo), mute=list(mute))
 
     # -- project

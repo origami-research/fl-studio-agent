@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import functools
 import json
+import logging
 import os
 import re
 import sys
@@ -25,8 +25,11 @@ import numpy as np
 
 from fl_mcp import sound_index, sound_model
 from fl_mcp.audio import read_wav
+from fl_mcp.core import shared_file
 from fl_mcp.fl.paths import app_data_root, sound_search_dir, user_sounds_dir
 from fl_mcp.schemas import Sound
+
+log = logging.getLogger(__name__)
 
 USER_DIR = "User"
 ROOTS_FILE = "roots.json"
@@ -200,52 +203,39 @@ def is_safe_sample_root(path: Path) -> bool:
 
 
 def load_roots(store_dir: Path | None = None) -> dict[str, Path]:
-    """Registered ``alias -> Path`` entries from ``roots.json``, re-read whenever the file changes."""
+    """Registered ``alias -> Path`` entries from ``roots.json``; no file means none are registered."""
     base = user_sounds_dir() if store_dir is None else store_dir
     roots_file = base / ROOTS_FILE
-    try:
-        stamp = roots_file.stat().st_mtime_ns
-    except OSError:
+    payload = shared_file.read_object(roots_file)
+    if payload is None:
         return {}
-    return dict(_load_roots_cached(roots_file, stamp))
-
-
-@functools.lru_cache(maxsize=8)
-def _load_roots_cached(roots_file: Path, _stamp: int) -> tuple[tuple[str, Path], ...]:
+    raw = payload.get("roots")
+    if not isinstance(raw, dict) or not all(isinstance(target, str) for target in raw.values()):
+        raise shared_file.Unreadable(roots_file, "it does not list sample folders")
     try:
-        payload = json.loads(roots_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return ()
-    raw = payload.get("roots") if isinstance(payload, dict) else None
-    if not isinstance(raw, dict):
-        return ()
-    items: list[tuple[str, Path]] = []
-    for alias, target in sorted(raw.items()):
-        if not isinstance(alias, str) or not isinstance(target, str):
-            continue
-        with contextlib.suppress(ValueError):
-            clean = validate_alias(alias)
-            items.append((clean, Path(target)))
-    return tuple(items)
+        return {validate_alias(alias): Path(target) for alias, target in sorted(raw.items())}
+    except ValueError as exc:
+        raise shared_file.Unreadable(roots_file, exc) from exc
 
 
 def save_roots(roots: Mapping[str, Path], store_dir: Path | None = None) -> Path:
     """Atomically write ``roots.json`` under ``store_dir``."""
     base = user_sounds_dir() if store_dir is None else store_dir
-    base.mkdir(parents=True, exist_ok=True)
     target = base / ROOTS_FILE
-    partial = base / f".{ROOTS_FILE}.{os.getpid()}.partial"
-    serialized = json.dumps({"roots": {alias: str(path) for alias, path in sorted(roots.items())}}, indent=2) + "\n"
-    partial.write_text(serialized, encoding="utf-8")
-    partial.replace(target)
-    _load_roots_cached.cache_clear()
+    shared_file.write_object(target, {"roots": {alias: str(path) for alias, path in sorted(roots.items())}})
     return target
 
 
 def user_sample_dirs(store_dir: Path | None = None) -> tuple[Path, ...]:
     """Resolved directories of every safe registered user sample root, for read-only sandbox grants."""
+    try:
+        folders = load_roots(store_dir).values()
+    except shared_file.Unreadable as exc:
+        # The sandbox then grants less; listing the sounds still says why.
+        log.warning("%s", exc.message)
+        return ()
     seen: list[Path] = []
-    for folder in load_roots(store_dir).values():
+    for folder in folders:
         if not is_safe_sample_root(folder):
             continue
         resolved = folder.resolve()

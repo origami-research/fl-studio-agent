@@ -1,7 +1,7 @@
 # FL Studio 2026 native surface: verified facts, backend swap, readiness
 
 Status: authoritative as of 2026-08-26, verified against FL Studio 2026 (26.1.5.5384, Apple Silicon) on this machine.
-This doc supersedes the note-plane design in docs/04 (native C++ plugin) and the plugin-provisioning half of docs/07 (template project).
+This doc supersedes the earlier native C++ plugin note-plane design and the plugin-provisioning half of docs/07 (template project).
 Method: strings on `FLEngine_x64.dylib`, full marshal-decode and disassembly of `MCPTools.pyc`, live process socket inspection, bundled piano-roll script reference and examples, and public press coverage.
 
 ## 1. Verified facts
@@ -45,7 +45,7 @@ Three swaps at the bottom of the stack:
 Survivorship: KEEP the MCP server, schemas, kernel, action log, theory helpers, fake-FL tests, installer.
 PROMOTE `control.py` and `device_FLMCP.py` (now the single path to every capability).
 DEMOTE records/shadow score and the template project.
-RETIRE (only after the gating probe passes) all of `native/`, the spool note plane, the dispatcher probe, and their tests; archive docs/04.
+RETIRE (only after the gating probe passes) all of `native/`, the spool note plane, the dispatcher probe, and their tests.
 Net tracked-tree delta: roughly -2,700 to -2,900 LOC.
 
 ## 3. Capability matrix (the product's final coverage)
@@ -110,7 +110,7 @@ a model-written beat (kick, hats, snare, clap on four channels of the 808 demo p
 Per-write sequence (packaged as `fl-scripts/controller/probe/apply_notes.py`, one command per write):
 1. `server.write_notes(...)` queues the command on the spool (unchanged v0 path).
 2. `open_piano_roll_for_channel(N)` over the control plane focuses the target channel (uses `flbridge.py`, the persistent host-side bridge).
-3. FL's own "run last script again" shortcut (Cmd+Opt+Y) triggers the `MCP Write Notes` pyscript - after a one-time-per-FL-session menu prime (`--prime` does the menu walk automatically).
+3. FL's own "run last script again" shortcut (Cmd+Opt+Y) triggers the hand-run note script - after a one-time-per-FL-session menu prime (`--prime` does the menu walk automatically).
 4. `result.json` is polled and matched by command id.
 
 Cost per write: one brief FL focus flash and about 2 seconds.
@@ -126,7 +126,7 @@ Already done (156 tests green, against fake FL): MCP server (~18 tools), noteboo
 - M0: consolidate docs (this doc), extend `host_probe.py` with the note-write step.
 - M1 (gating, needs one live FL session): run the probe, record the verdict.
 - M2: rewire note ops onto the control plane; replicate the public-API tool set as controller ops.
-- M3: readback via dump; shadow score demoted to cache; delete `native/` + spool note plane + their tests; archive docs/04.
+- M3: readback via dump; shadow score demoted to cache; delete `native/` + spool note plane + their tests.
 - M4: installer covers controller script + MIDI port + template only; render plane; Windows parity.
 
 "Fully ready" = M4 exit: a user runs `./install.sh`, opens the template, and a model can compose, sound-design, and mix in their live session with no manual FL configuration, on a machine we did not touch.

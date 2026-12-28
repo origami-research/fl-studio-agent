@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, StringConstraints, TypeAdapter
 from .midi_export import save_midi
 from .schemas import Note, PianoRoll, PlacedClip
 from .session.arrangement import PATTERN_NAME_MAX
-from .session.controls import BEATS_PER_BAR
+from .session.controls import bar_count, bar_start
 
 if TYPE_CHECKING:
     from .sdk import FL, Pattern
@@ -47,18 +47,19 @@ _BAR = TypeAdapter(_Positive)
 class Section(BaseModel):
     """One planned pattern. start_bar counts from 1 in the plan, source_bar from 1
     in the loop. tracks maps channel indices to notes in beats from this section's
-    start. starts counts notes per bar, including each voice of a chord.
+    start, beats_per_bar of them to a bar. starts counts notes per bar, including each voice of a chord.
     """
 
     name: str
     start_bar: int
     bars: int
     source_bar: int
+    beats_per_bar: float
     tracks: dict[int, list[Note]]
 
     @property
     def starts(self) -> list[int]:
-        counts = Counter(int(n.start // BEATS_PER_BAR) for part in self.tracks.values() for n in part)
+        counts = Counter(int(n.start // self.beats_per_bar) for part in self.tracks.values() for n in part)
         return [counts[i] for i in range(self.bars)]
 
     def __str__(self) -> str:
@@ -69,13 +70,13 @@ class Section(BaseModel):
         return f"{self}. Read .tracks for notes."
 
 
-# Period in beats and the source notes. Each channel may play in several patterns.
-_Part = tuple[int, int, list[Note]]
+# Channel, period in beats and the source notes. Each channel may play in several patterns.
+_Part = tuple[int, float, list[Note]]
 
 
-def _start(request: _Request, parts: list[_Part]) -> int:
+def _start(request: _Request, parts: list[_Part], beats_per_bar: float) -> int:
     """Find a contiguous passage in the longest part. Break ties at the first bar."""
-    bars = max(period for _, period, _ in parts) // BEATS_PER_BAR
+    bars = round(max(period for _, period, _ in parts) / beats_per_bar)
     choice = request.source_bar
     if isinstance(choice, int):
         if choice > bars:
@@ -85,7 +86,7 @@ def _start(request: _Request, parts: list[_Part]) -> int:
     counts = [0] * bars
     for _, period, notes in parts:
         for n in notes:
-            for i in range(int(n.start // BEATS_PER_BAR), bars, period // BEATS_PER_BAR):
+            for i in range(int(n.start // beats_per_bar), bars, round(period / beats_per_bar)):
                 counts[i] += 1
     score = sum(counts[:width])
     best, first = score, 1
@@ -96,10 +97,12 @@ def _start(request: _Request, parts: list[_Part]) -> int:
     return first
 
 
-def _slice(period: int, notes: list[Note], offset: int, end: float) -> list[Note]:
+def _slice(period: float, notes: list[Note], offset: float, end: float) -> list[Note]:
     """Intersect a repeating piano roll with the section, including held notes at the cut."""
     result = []
-    for shift in range(-(offset % period), math.ceil(end), period):
+    into = offset % period
+    for repeat in range(math.ceil((into + end) / period)):
+        shift = repeat * period - into
         for note in notes:
             at = shift + note.start
             stop = min(end, at + note.length)
@@ -110,15 +113,17 @@ def _slice(period: int, notes: list[Note], offset: int, end: float) -> list[Note
     return result
 
 
-def _section(request: _Request, parts: list[_Part], bar: int, fill_channel: int | None) -> Section:
-    first = _start(request, parts)
-    end = request.bars * BEATS_PER_BAR - request.gap_beats
+def _section(
+    request: _Request, parts: list[_Part], bar: int, fill_channel: int | None, beats_per_bar: float
+) -> Section:
+    first = _start(request, parts, beats_per_bar)
+    end = request.bars * beats_per_bar - request.gap_beats
     fill = request.fill
     if end <= 0 or (fill and fill.beats > end):
         raise ValueError(f"{request.name}: shorten the fill or gap so the section has room to play")
     by_channel = defaultdict(list)
     for channel, period, notes in parts:
-        by_channel[channel].extend(_slice(period, notes, (first - 1) * BEATS_PER_BAR, end))
+        by_channel[channel].extend(_slice(period, notes, (first - 1) * beats_per_bar, end))
     tracks = {}
     for channel, part in by_channel.items():
         if not part:
@@ -140,13 +145,15 @@ def _section(request: _Request, parts: list[_Part], bar: int, fill_channel: int 
         raise ValueError(f"{request.name}: choose a fill channel that plays in the selected passage")
     if not tracks:
         raise ValueError(f"{request.name}: no notes here, choose another passage or channels")
-    return Section(name=request.name, start_bar=bar, bars=request.bars, source_bar=first, tracks=tracks)
+    return Section(name=request.name, start_bar=bar, bars=request.bars, source_bar=first,
+                   beats_per_bar=beats_per_bar, tracks=tracks)
 
 
 def plan(
     patterns: Sequence[Pattern], sections: Sequence[dict],
     read_rolls: Callable[[list[int]], list[PianoRoll]],
     channel_index: Callable[[str | int], int],
+    beats_per_bar: float,
 ) -> tuple[Section, ...]:
     requests = _REQUESTS.validate_python(sections)
     sources = {p.number: p for p in patterns}
@@ -158,7 +165,7 @@ def plan(
     if missing := sources.keys() - {p for p, _, _ in rolls}:
         raise ValueError(f"Choose patterns with notes. No notes found in {sorted(missing)}.")
     for number, channel, notes in rolls:
-        period = math.ceil(sources[number].beats / BEATS_PER_BAR) * BEATS_PER_BAR
+        period = math.ceil(sources[number].beats / beats_per_bar - 1e-9) * beats_per_bar
         if not period or any(n.start >= period or n.start + n.length > period for n in notes):
             raise ValueError(f"Check pattern {number} in FL. Its notes and reported length disagree.")
         parts.append((resolve(channel), period, notes))
@@ -173,7 +180,7 @@ def plan(
                 raise ValueError(f"{request.name}: select channels that have notes in the source patterns")
             selected = [part for part in parts if part[0] in chosen]
         fill_channel = resolve(request.fill.channel) if request.fill else None
-        result.append(_section(request, selected, bar, fill_channel))
+        result.append(_section(request, selected, bar, fill_channel, beats_per_bar))
         bar += request.bars
     return tuple(result)
 
@@ -182,20 +189,29 @@ def midi(sections: tuple[Section, ...], names: dict[int, str], tempo: float, pat
     markers = []
     parts: dict[int, list[Note]] = defaultdict(list)
     for section in sections:
-        offset = (section.start_bar - 1) * BEATS_PER_BAR
+        offset = (section.start_bar - 1) * section.beats_per_bar
         markers.append((offset, section.name))
         for channel, notes in section.tracks.items():
             parts[channel].extend(n.model_copy(update={"start": n.start + offset}) for n in notes)
     tracks = [(names[ch], parts[ch]) for ch in sorted(parts)]
-    return save_midi(path, tempo, tracks, markers=markers, beats=sum(s.bars for s in sections) * BEATS_PER_BAR)
+    return save_midi(path, tempo, tracks, markers=markers, beats=sum(s.bars * s.beats_per_bar for s in sections))
 
 
 def place(fl: FL, sections: tuple[Section, ...], bar: int) -> list[PlacedClip]:
     start = _BAR.validate_python(bar)
     playlist = fl.playlist
+    session = fl._session
     last = max((clip.start + clip.length for clip in playlist), default=0)
-    if (start - 1) * BEATS_PER_BAR < last:
-        raise ValueError(f"Choose bar {math.ceil(last / BEATS_PER_BAR) + 1} or later, after the existing clips")
+    origin = bar_start(session, start)
+    if origin < last:
+        raise ValueError(f"Choose bar {bar_count(session, last) + 1} or later, after the existing clips")
+    # Each section's pattern is its bars long, so the song's bars there must be that long too.
+    end = 0.0
+    for section in sections:
+        end += section.bars * section.beats_per_bar
+        if bar_start(session, start + section.start_bar - 1 + section.bars) - origin != end:
+            raise ValueError(f"The time signature of the song changes, or has changed, in the bars of {section.name}. "
+                             "Plan the arrangement again, or choose bars that keep the project's time signature")
     used = {clip.pattern for clip in playlist}
     clips = []
     for section in sections:
@@ -210,7 +226,7 @@ def place(fl: FL, sections: tuple[Section, ...], bar: int) -> list[PlacedClip]:
             if written.total != len(notes):
                 raise ValueError(f"Check pattern {pattern.number} in FL. Expected {len(notes)} notes on channel "
                                  f"{channel}, got {written.total}. Stopped before placing {section.name}.")
-        if fl.pattern(pattern).beats > section.bars * BEATS_PER_BAR:
+        if fl.pattern(pattern).beats > section.bars * section.beats_per_bar:
             raise ValueError(f"Shorten pattern {pattern.number} in FL. It would overlap the next section.")
         clips.extend(pattern.place(start + section.start_bar - 1))
     return clips

@@ -1,4 +1,4 @@
-"""The tool error model (docs/06 "Error model").
+"""The tool error model.
 
 Every tool-facing failure is structured and names the fix, so the model can
 act on it instead of retrying blindly:
@@ -6,7 +6,10 @@ act on it instead of retrying blindly:
     { "error": "note_plane_unavailable",
       "message": "FL Studio did not confirm the edit within 10s.",
       "fix": "Check what changed before repeating an edit.",
-      "retryable": true }
+      "retryable": false }
+
+``retryable`` promises that FL changed nothing, or that asking again ends in the same state. A call
+whose outcome is unknown is never retryable.
 
 An error raised in a run cell reaches the model as the traceback's last lines,
 ``ToolError: <message>`` then ``Fix: <fix>`` (``ToolError.__str__``).
@@ -22,6 +25,7 @@ import logging
 from pathlib import Path
 from typing import Literal
 
+from fl_mcp import __version__
 from fl_mcp.fl_scripts.flmcp_codec import is_unsafe_guard
 
 log = logging.getLogger(__name__)
@@ -42,7 +46,6 @@ ErrorCategory = Literal[
     "stale_handle",
     "operation_unsafe",
     "fl_relaunch_required",
-    "file_lane_requires_reload",
     "fl_trial_unsupported",
     "unsupported_fl_build",
     "audio_stream_unavailable",
@@ -96,6 +99,64 @@ class WriteRejected(ToolError):
         super().__init__("fl_api_error", message, fix, retryable=retryable)
 
 
+def unsaved_in_trial(undone: str) -> ToolError:
+    """A trial FL cannot save, so once the song has a change nothing shows what an overwrite would delete."""
+    return ToolError(
+        "unsupported_in_live_session",
+        f"This song has changes that FL Studio's trial cannot save, and FL cannot report its notes, so fl cannot "
+        f"make sure it deletes none of the user's: {undone}. Nothing was changed.",
+        "Write the new version into a new pattern, or add notes with write(notes). "
+        "The user can delete notes in FL Studio.",
+    )
+
+
+def other_file_open(so: str, *, trial: bool, by_app: bool) -> ToolError:
+    """FL names the open song without its folder, so what shows its file is FL reading or writing it while the
+    Bridge is in the song. ``by_app``: an app keeps copies of one file, and fl saves and replaces only in that."""
+    return ToolError(
+        "operation_unsafe",
+        "FL Studio does not say which folder the open song is in, and nothing shows that the file fl read is the one "
+        f"it has open: Save As into another folder keeps the name. {so}.",
+        "Write the new version into a new pattern, or add notes with write(notes)."
+        if trial
+        else "The user changes something and saves the song in FL Studio, then run this again. If it repeats, they "
+        "open the song from the app again."
+        if by_app
+        else "Write the new version into a new pattern, or make any other edit. fl.save() then shows which file it is, "
+        "so run this again after it. If it repeats, the user saves the song in FL Studio under a new name.",
+    )
+
+
+def partly_done(exc: ToolError, at: str, done: list[str]) -> ToolError:
+    """The failure of a call that changes several things in turn, naming what it changed before."""
+    return ToolError(
+        exc.category, f"Stopped at {at}. Already changed, and kept: {', '.join(done)}. {exc.message}", exc.fix,
+        retryable=False, candidates=exc.candidates,
+    )
+
+
+def cannot_take_back(call: str) -> ToolError:
+    """fl.undo and fl.draft: FL does not say who made its newest undo step, so taking it back could
+    take back the user's."""
+    return ToolError(
+        "unsupported_in_live_session",
+        f"{call} is not available: FL does not say whether its last change was fl's or the user's. "
+        "Nothing was changed.",
+        "Leave the song as it is. To take a change back, the user presses Undo in FL Studio.",
+    )
+
+
+def song_changed(so: str) -> ToolError:
+    """FL's undo history has a change that fl has no record of making: the user's, most likely, but nothing says so."""
+    return ToolError(
+        "operation_unsafe",
+        f"{so} The song changed in FL Studio since fl last looked, and fl has no record of making that change. fl "
+        "cannot tell what changed. Changes fl made earlier may still be in the song.",
+        "Stop editing and tell the user. Do not repeat this edit or reverse earlier ones: to take a change back, the "
+        "user presses Undo in FL Studio. For the next edit the user asks for, read the song again first, in a new run.",
+    )
+
+
 class ConcurrentWrite(ToolError):
     """A write would race another write already in progress."""
 
@@ -108,8 +169,14 @@ def note_plane_unavailable(command_id: int, timeout: float) -> ToolError:
         "note_plane_unavailable",
         f"FL Studio did not confirm command {command_id} within {timeout:g}s. It may still take effect.",
         "Wait for FL to respond. Check what changed before repeating an edit.",
-        retryable=True,
     )
+
+
+# FL shows the box only on some starts. Without it, only its device list opens restarted ports again (issue #502).
+WAKE_CONTROLLER = (
+    'Close any dialog in FL, such as its welcome screen or "Error from MIDI driver", then retry. If none is open, '
+    'open Options > MIDI settings (F10) in FL, click "Refresh device list" and retry.'
+)
 
 
 def control_plane_unavailable(op: str, timeout: float) -> ToolError:
@@ -117,8 +184,9 @@ def control_plane_unavailable(op: str, timeout: float) -> ToolError:
     return ToolError(
         "control_plane_unavailable",
         "FL Studio did not answer in time.",
-        "Wait for FL to finish starting or close any dialog in FL. Retry reads. Check what changed before repeating an edit.",
-        retryable=True,
+        # FL sometimes starts without ever running the controller script; only another start cures that.
+        f"If FL is still starting, wait and retry. {WAKE_CONTROLLER} If FL still does not answer, save the song in FL "
+        "and restart FL. Check what changed before repeating an edit.",
     )
 
 
@@ -131,14 +199,34 @@ def control_outcome_unknown() -> ToolError:
     )
 
 
+def another_song() -> ToolError:
+    """FL loaded a song, or restarted, after this run first reached it. Controller calls and
+    Bridge edits carry the identity of the song they were meant for, so none reached the new one."""
+    return ToolError(
+        "operation_unsafe",
+        "FL Studio opened another song, or loaded this one again, during this run. Nothing was "
+        "changed in the song that is open now.",
+        "Check that the open song is the right one, then run again. The next run works on the open song.",
+    )
+
+
+def lost_song() -> ToolError:
+    """The Bridge of the song this session works on is silent, so nothing proves that song is still open."""
+    return ToolError(
+        "note_plane_unavailable",
+        "I lost the connection to the open song.",
+        "Check which song is open and reconnect before editing.",
+    )
+
+
 def fl_stopped_answering(unchanged: str) -> ToolError:
     """FL answered this session, is still running, and no longer answers (issue #290)."""
     return ToolError(
         "control_plane_unavailable",
         f"FL Studio answered earlier and has stopped answering, so {unchanged}; a dialog may be open, "
         "or FL may be frozen.",
-        "Close any dialog in FL, then retry. If FL does not respond on screen, restart it (unsaved changes "
-        "in FL are lost) and reopen the song.",
+        f"{WAKE_CONTROLLER} Only if FL does not respond on screen, restart it (unsaved changes in FL are lost) "
+        "and reopen the song.",
         retryable=False,
     )
 
@@ -154,17 +242,6 @@ def control_plane_busy(op: str, timeout: float) -> ToolError:
         "control_plane_busy",
         "FL Studio stayed busy and did not take this action, so nothing changed.",
         "Retry it in a few seconds.",
-        retryable=True,
-    )
-
-
-def concurrency_guard_unavailable(project: Path, detail: str) -> ToolError:
-    log.warning("cannot check %s for concurrent user edits: %s", project, detail)
-    return ToolError(
-        "operation_unsafe",
-        "Could not check whether someone is editing this track in FL right now, so the "
-        "write was not made (it could overwrite their edit).",
-        "Retry the write in a moment.",
         retryable=True,
     )
 
@@ -206,10 +283,16 @@ def fl_api_error(op: str, detail: str) -> ToolError:
     )
 
 
-_REINSTALL_CONTROLLER = (
-    "Close FL Studio, run `uvx --python 3.12 --from fl-studio-agent fl-mcp-install` again "
-    "(on Windows from a terminal opened as administrator), then reopen FL Studio."
+BRIDGE_MISMATCH = "The FL MCP Bridge in FL Studio and this server are from different releases"
+# FL's files must match the engine that runs. Without a version, uvx runs the release `uv tool install`
+# left (#497), and the latest one can be newer than an engine that Desktop carries.
+INSTALL = (
+    f"`uvx --python 3.12 --from fl-studio-agent=={__version__} fl-mcp-install` "
+    "(on Windows from a terminal opened as administrator)"
 )
+REINSTALL = f"Close FL Studio, run {INSTALL}, then reopen FL Studio."
+# FL keeps the Bridge and the controller script it started with: new ones on disk run once FL restarts.
+RESTART_FL = f"Save the song and restart FL Studio. If this repeats: {REINSTALL}"
 
 
 def controller_outdated(op: str) -> ToolError:
@@ -218,19 +301,22 @@ def controller_outdated(op: str) -> ToolError:
     return ToolError(
         "fl_api_error",
         f"FL Studio's installed controller script has no '{op}': it is older than this server.",
-        _REINSTALL_CONTROLLER,
+        REINSTALL,
     )
 
 
-def controller_mismatch(installed: str, expected: str) -> ToolError:
+STALE_CONTROLLER = "FL Studio is still running a controller script from another release"
+
+
+def controller_mismatch() -> ToolError:
     """The controller FL runs is not the one this server installs, so nothing is sent to it:
     one before 0.2.9 answers on FL's MIDI thread and can freeze FL (issues #320, #328)."""
-    return ToolError(
-        "fl_api_error",
-        f"FL Studio's installed controller script is version {installed}, but this server needs "
-        f"{expected}, so nothing was sent to FL.",
-        _REINSTALL_CONTROLLER,
-    )
+    return ToolError("fl_api_error", f"{STALE_CONTROLLER}, so nothing was sent to it.", RESTART_FL)
+
+
+def bridge_from_another_release(action: str) -> ToolError:
+    """Only one half was updated, so the running Bridge and this server speak different protocols."""
+    return ToolError("note_plane_unavailable", f"{BRIDGE_MISMATCH}, so '{action}' was not run.", RESTART_FL)
 
 
 def invalid_argument(call: str, detail: str) -> ToolError:
@@ -304,26 +390,61 @@ def fl_trial_unsupported(action: str) -> ToolError:
 
 
 def fl_not_prepared(category: ErrorCategory, consequence: str) -> ToolError:
-    """No Bridge is running in FL: notes and render need it, and only the agent
-    project carries it. A model hears that as "the prepared song is not open";
-    fl-mcp-doctor names the exact cause (not installed, another song open, FL
-    still loading) for the user."""
+    """The Bridge is in the open song but is not answering: FL is still loading it, or a
+    window in FL holds it up. session/attach.py adds a missing one before this can be raised."""
     return ToolError(
         category,
-        f"FL Studio is not ready for you, so {consequence}: the song prepared for you "
-        "is not open in FL, or FL is still opening it.",
-        "If FL was just opened, retry in a moment. If it keeps failing, ask the user to open "
-        "the FLMCP Agent song in FL Studio (File > Open, in FL's Projects folder); if it is "
-        "already open, the user runs fl-mcp-doctor, which names what is missing.",
+        f"FL Studio is not ready yet, so {consequence}.",
+        "Retry in a moment. If it keeps failing, ask the user to close any window FL Studio is showing.",
         retryable=True,
     )
 
 
-def file_lane_requires_reload() -> ToolError:
-    """Session mode has no safe in-place project reload primitive."""
+def bridge_not_installed() -> ToolError:
     return ToolError(
-        "file_lane_requires_reload",
-        "This edit rewrites the saved song, which FL would have to reopen; FL is never reopened during a match.",
-        "Notes, tempo, parameters, levels and loading sounds work live.",
-        retryable=False,
+        "note_plane_unavailable",
+        "FL Studio Agent is not installed in the FL Studio that is open, so nothing was changed.",
+        "Ask the user to run fl-mcp-install, then retry.",
+    )
+
+
+def master_full() -> ToolError:
+    return ToolError(
+        "note_plane_unavailable",
+        "All 10 effect slots on this song's Master are in use, and FL Studio Agent needs one. Nothing was changed.",
+        "Free one effect slot on Master. The next try connects by itself.",
+    )
+
+
+def several_fl_studios() -> ToolError:
+    return ToolError(
+        "note_plane_unavailable",
+        "More than one FL Studio is open, so the change could reach the wrong song. Nothing was changed.",
+        "Ask the user to save and close the extra FL Studio, then run again.",
+    )
+
+
+def session_fl_closed() -> ToolError:
+    return ToolError(
+        "note_plane_unavailable",
+        "The FL Studio this session was working in has closed, and another one that was already open "
+        "is still there. Nothing was changed in it.",
+        "Ask the user which song to work on. Then close every FL Studio and open only that song.",
+    )
+
+
+def bridge_not_reporting() -> ToolError:
+    return ToolError(
+        "note_plane_unavailable",
+        "The FL MCP plugin in this song is not answering, so nothing was changed.",
+        RESTART_FL,
+    )
+
+
+def bridge_not_added() -> ToolError:
+    return ToolError(
+        "note_plane_unavailable",
+        "FL Studio did not connect to the open song, so nothing was changed.",
+        "Let FL Studio finish loading and answer any dialog it is showing. Leave the song open. The next try connects by itself.",
+        retryable=True,
     )

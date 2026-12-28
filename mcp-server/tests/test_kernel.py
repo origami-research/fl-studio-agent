@@ -277,6 +277,21 @@ def test_no_fl_call_is_served_once_the_budget_is_spent(tmp_path, workspace):
         kernel.close()
 
 
+@pytest.mark.parametrize("code", ["with fl.draft():\n    fl.set_tempo(100)", "fl.undo()\nfl.set_tempo(100)"])
+def test_a_run_that_counts_on_taking_changes_back_stops_before_it_makes_any(tmp_path, workspace, code):
+    session = _Session(store=Store("k", root=tmp_path / "s"), channels=DEFAULT_CHANNELS)
+    before = session.tempo()
+    kernel = _host(session, workspace)
+    try:
+        result = kernel.run(code)
+        assert result.outcome == "error" and "is not available" in result.traceback, result
+        assert "Nothing was changed." in result.traceback
+        assert result.actions == [] and session.tempo() == before
+        assert kernel.run("fl.set_tempo(100)").actions == ["Set tempo to 100 BPM"]
+    finally:
+        kernel.close()
+
+
 def test_an_interrupt_sent_before_its_cell_starts_stops_that_cell_and_no_other():
     """Once a run's budget is gone the server interrupts right after sending the cell, and
     the interrupt can reach the kernel before the cell starts. It used to be dropped, so
@@ -542,7 +557,7 @@ def test_an_uncaught_tool_error_shows_its_fix_in_the_traceback(host, session):
 
     A live run on Windows read the controller refusal's message but never its fix
     (rerun fl-mcp-install): the traceback printed only the message."""
-    refusal = errors.controller_mismatch("0.2.8", "0.2.10")
+    refusal = errors.controller_mismatch()
     session.fail_next_write = refusal
     result = host.run("fl.pattern().track('Kick').write([Note(key=36, start=0, length=1)])")
     assert result.outcome == "error"

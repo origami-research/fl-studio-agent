@@ -16,12 +16,13 @@ from fl_mcp import logs, profile, sounds, user_sounds
 from fl_mcp.core.carriers import spool
 from fl_mcp.fl import install, paths, sound_packs, sound_search
 from fl_mcp.fl.steps import InstallStep
+from fl_mcp.session import attach, notes, state
 from fl_mcp.session import link as link_mod
 from fl_mcp.store import Store
 
 
 @pytest.fixture
-def known_install(monkeypatch):
+def known_install(monkeypatch, tmp_path):
     """Fake-wire tests run against a real packaged identity even on a host with no FL."""
     meta = profile.packaged_profiles()["fl-26.1.5-5384-arm64.json"]["meta"]
     installed = profile.Installation(
@@ -30,7 +31,18 @@ def known_install(monkeypatch):
     )
     monkeypatch.delenv("FLMCP_PROFILE", raising=False)
     monkeypatch.setattr(profile, "_spool_profile_path", lambda: None)
-    monkeypatch.setattr(profile, "require_installation", lambda: installed)
+    monkeypatch.setattr(profile, "require_installation", lambda app=None: installed)
+    monkeypatch.setattr(paths, "SYSTEM_APPLICATIONS", tmp_path / "Applications")
+    monkeypatch.setattr(state, "running_fl_app", lambda pid: paths.fl_app())
+
+
+@pytest.fixture
+def setup_host(known_install, tmp_path, monkeypatch):
+    """Give setup step tests one identified host without inspecting the machine."""
+    from fl_mcp.fl import device_plan
+
+    monkeypatch.setattr(device_plan, "_host_row", lambda host: {"state": "ready"})
+    monkeypatch.setattr(profile, "installations", lambda: [profile.Host(tmp_path, profile.require_installation())])
 
 
 def pytest_addoption(parser):
@@ -75,8 +87,9 @@ def no_live_control_link(request, monkeypatch):
     Live tests use the host and hot-plug tests supply their own process states.
     """
     if request.node.get_closest_marker("e2e") is None:
-        monkeypatch.setattr(link_mod, "fl_pids", lambda: [])
-        monkeypatch.setattr(link_mod, "fl_process_running", lambda: False)
+        monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [])
+        monkeypatch.setattr(state, "known_fl_pids", lambda: [])
+        monkeypatch.setattr("fl_mcp.core.carriers.broker_client.fl_pids", lambda: [])
 
 
 REAL_FL_SETTINGS = frozenset(paths.fl_settings_dirs())
@@ -91,6 +104,20 @@ def no_live_bridge(request, monkeypatch):
         monkeypatch.setattr(
             spool, "fl_settings_dirs", lambda: [d for d in paths.fl_settings_dirs() if d not in REAL_FL_SETTINGS]
         )
+
+
+@pytest.fixture(autouse=True)
+def no_real_fl_opened(request, tmp_path_factory, monkeypatch):
+    """The fast suite never hands a file to the FL Studio open on this computer."""
+    if request.node.get_closest_marker("e2e") is not None:
+        return
+
+    def refuse(*_args):
+        raise AssertionError("a fast test tried to add the Bridge to a real FL Studio")
+
+    monkeypatch.setattr(attach, "open_in_fl", refuse)
+    monkeypatch.setattr(attach, "app_data_root", lambda: tmp_path_factory.getbasetemp() / "attach")
+    monkeypatch.setattr(notes, "app_data_root", lambda: tmp_path_factory.getbasetemp() / "notes")
 
 
 @pytest.fixture(autouse=True)

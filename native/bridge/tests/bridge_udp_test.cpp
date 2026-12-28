@@ -25,6 +25,7 @@
 #include "bridge_udp.h"
 #include FL_MCP_PLUGIN_API_HEADER
 #include "mock_host.h"
+#include "protocol_cases.h"
 
 namespace {
 
@@ -90,7 +91,7 @@ std::string AddNotesCommand(int id, int channel) {
   return bridge_mock::Mutation(id) +
          ",\"op\":\"add_notes\",\"args\":{"
          "\"target\":{\"pattern\":2,\"channel\":" + std::to_string(channel) +
-         "},\"mode\":\"merge\",\"ppq\":96,"
+         "},\"ppq\":96,"
          "\"notes\":[{\"key\":64,\"start\":1.0,\"length\":2.0,\"velocity\":0.8,"
          "\"pan\":0.5,\"color\":1}]}}";
 }
@@ -239,39 +240,24 @@ int main() {
     CHECK(host.chords.empty());
   }
 
-  // --- 5. One executor, two carriers: UDP apply == v2 file-spool apply --------
+  // --- 5. An edit runs only in the script's turn; one ledger covers every way in --------
   {
     MockHost udp_host;
     bridge_core::ResultCache cache;
     bridge_core::ExecResult via_udp = bridge_core::ExecuteCommand(
         udp_host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, AddNotesCommand(50, 5), &cache);
-    CHECK(via_udp.outcome.ok);
-    CHECK(bridge_core::AlreadyConsumed(roots, 50));
-    CHECK(Contains(ReadFile(preferred + "/responses/" + ZeroPadded(50)), "\"id\": 50"));
+    CHECK(!via_udp.outcome.ok && Contains(via_udp.ack_json, "runs only when FL's controller script asks for it"));
+    CHECK(udp_host.calls.empty());
+    CHECK(bridge_core::AlreadyConsumed(roots, 50));  // refused for good: the script cannot run it later
 
-    // The identical command with a fresh id through the v2 file carrier.
     WriteFile(preferred + "/commands/" + ZeroPadded(51), AddNotesCommand(51, 5));
-    WriteQueue(preferred, {51});
     MockHost file_host;
-    bridge_core::PollOutcome via_file =
-        bridge_core::PollOnce(file_host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, &cache);
-    CHECK(via_file.ok);
-    CHECK(via_file.id == 51);
+    bridge_core::PollOutcome in_turn = bridge_mock::InTurn(file_host.as_host(), roots, 51);
+    CHECK(in_turn.ok && in_turn.id == 51);
+    CHECK(file_host.chords.size() == 1 && file_host.set_dirty_calls == 1);
 
-    // Same dispatches: identical TNotesParams either way.
-    CHECK(udp_host.chords.size() == 1 && file_host.chords.size() == 1);
-    CHECK(udp_host.set_dirty_calls == 1 && file_host.set_dirty_calls == 1);
-    if (!udp_host.chords.empty() && !file_host.chords.empty()) {
-      const CapturedChord &a = udp_host.chords[0];
-      const CapturedChord &b = file_host.chords[0];
-      CHECK(a.target == b.target && a.flags == b.flags && a.chan_num == b.chan_num);
-      CHECK(a.pat_num == b.pat_num);
-      CHECK(a.count == b.count && a.notes.size() == 1 && b.notes.size() == 1);
-      CHECK(memcmp(&a.notes[0], &b.notes[0], sizeof(TNoteParams)) == 0);
-    }
-
-    // One ledger across carriers: id 50 (applied via UDP) queued on disk is
-    // skipped by the file carrier without a host call...
+    // Id 50 (refused over UDP) queued on disk is skipped by the file carrier
+    // without a host call...
     WriteFile(preferred + "/commands/" + ZeroPadded(50), AddNotesCommand(50, 5));
     WriteQueue(preferred, {50});
     MockHost replay_host;
@@ -280,25 +266,18 @@ int main() {
     CHECK(!replay.had_command);
     CHECK(replay_host.chords.empty());
 
-    // ...and id 51 (applied via the file spool) retransmitted over UDP re-acks
-    // the recorded response verbatim, without re-executing.
+    // ...and id 51 (applied in the turn) sent again over UDP neither runs nor says how it went: only
+    // the receipt on disk does.
+    const std::string receipt = ReadFile(preferred + "/responses/" + ZeroPadded(51));
+    CHECK(Contains(receipt, "\"ok\": true") && Contains(receipt, "\"notes_written\": 1"));
     MockHost dup_host;
     bridge_core::ExecResult dup = bridge_core::ExecuteCommand(
         dup_host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, AddNotesCommand(51, 5), &cache);
     CHECK(dup.duplicate);
-    CHECK(dup_host.chords.empty());
-    CHECK(Contains(dup.ack_json, "\"id\": 51"));
-    CHECK(Contains(dup.ack_json, "\"ok\": true"));
-    CHECK(Contains(dup.ack_json, "\"notes_written\": 1"));  // the cached original
-
-    // A duplicate whose response predates the cache still gets a consumed ack.
-    bridge_core::ResultCache empty_cache;
-    bridge_core::ExecResult cold_dup = bridge_core::ExecuteCommand(
-        dup_host.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, AddNotesCommand(51, 5), &empty_cache);
-    CHECK(cold_dup.duplicate);
-    CHECK(Contains(cold_dup.ack_json, "\"duplicate\": true"));
-    CHECK(Contains(cold_dup.ack_json, "\"ok\": false"));
-    CHECK(Contains(cold_dup.ack_json, "\"outcome_unknown\": true"));
+    CHECK(Contains(dup.ack_json, "\"duplicate\": true"));
+    CHECK(Contains(dup.ack_json, "\"ok\": false"));
+    CHECK(Contains(dup.ack_json, "\"outcome_unknown\": true"));
+    CHECK(ReadFile(preferred + "/responses/" + ZeroPadded(51)) == receipt);
 
     std::string collision = AddNotesCommand(51, 5);
     collision.replace(collision.find("00000000"), 1, "d");
@@ -314,7 +293,8 @@ int main() {
         dup_host.as_host(), 0, roots, different, bridge_core::kDefaultPPQ, AddNotesCommand(51, 5), &cache);
     CHECK(switched.duplicate && Contains(switched.ack_json, "\"ok\": false"));
     auto late = bridge_core::ExecuteCommand(
-        dup_host.as_host(), 0, roots, different, bridge_core::kDefaultPPQ, AddNotesCommand(52, 5), &cache);
+        dup_host.as_host(), 0, roots, different, bridge_core::kDefaultPPQ, AddNotesCommand(52, 5), &cache, nullptr,
+        /*in_turn=*/true);
     CHECK(!late.outcome.ok && Contains(late.ack_json, "Unverified FL project"));
     CHECK(dup_host.calls.empty());
   }
@@ -360,29 +340,36 @@ int main() {
       CHECK(Contains(ack, "\"ok\": true"));
       CHECK(Contains(ack, "\"proto\": 2"));
 
-      // A v2 add_notes datagram drives the host through the same executor.
+      // An add_notes datagram is refused: no edit runs on the Bridge's own tick.
       CHECK(client.Send(bridge_udp::BuildFrame(transport->token_hex(), AddNotesCommand(902, 3))));
       std::string note_ack = PumpUntilAck(transport.get(), host.as_host(), roots, &cache, &client);
       CHECK(Contains(note_ack, "\"id\": 902"));
-      CHECK(Contains(note_ack, "\"notes_written\": 1"));
-      CHECK(host.chords.size() == 1);
-      if (!host.chords.empty()) CHECK(host.chords[0].chan_num == 3);
+      CHECK(Contains(note_ack, "\"ok\": false"));
+      CHECK(host.calls.empty());
+
+      g_failures += protocol_cases::Run("udp", preferred + "/roll.fsc", [&](MockHost &fl, const std::string &payload) {
+        CHECK(client.Send(bridge_udp::BuildFrame(transport->token_hex(), payload)));
+        return PumpUntilAck(transport.get(), fl.as_host(), roots, &cache, &client);
+      }, [&](MockHost &fl, const std::string &payload) {
+        return bridge_core::ExecuteCommand(fl.as_host(), 0, roots, bridge_mock::kProject, bridge_core::kDefaultPPQ, payload,
+                                           &cache, nullptr, /*in_turn=*/true).ack_json;
+      });
 
       // Oversized payload: dropped at the socket, counted, never queued.
       std::string oversize(bridge_udp::kMaxDatagramBytes + 1000, 'x');
       CHECK(client.Send(bridge_udp::BuildFrame(transport->token_hex(), oversize)));
 
       // Give the receive thread a moment to account for everything, then check
-      // the counters: 2 rejected frames, 1 oversize, only the 2 good commands
+      // the counters: 2 rejected frames, 1 oversize, only the 7 authentic commands
       // accepted.
       bridge_udp::Stats stats;
       for (int i = 0; i < 200; ++i) {
         stats = transport->stats();
-        if (stats.received >= 5) break;
+        if (stats.received >= 10) break;
         usleep(10000);
       }
-      CHECK(stats.received == 5);
-      CHECK(stats.accepted == 2);
+      CHECK(stats.received == 10);
+      CHECK(stats.accepted == 7);
       CHECK(stats.rejected_frame == 2);
       CHECK(stats.rejected_oversize == 1);
       CHECK(transport->queue().Drain(10).empty());

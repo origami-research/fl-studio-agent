@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import soundfile
 
-from fl_mcp import sample_files, sdk, sounds, template
+from fl_mcp import flp, sample_files, sdk, sounds, template
 from fl_mcp.errors import ToolError
 from fl_mcp.schemas import Channel, ChannelSound, Note
 
@@ -211,15 +211,14 @@ def test_collect_saved_project_limits_lookups_and_reports_unavailable_references
     assert not Path("outside.wav").exists()
 
 
-def test_live_collection_exposes_only_logical_library_paths_and_unresolved_names(monkeypatch, tmp_path):
+def test_live_collection_exposes_only_logical_library_paths_and_unresolved_names(tmp_path):
     lib = sounds.Library(stock=tmp_path, packs=tmp_path, search=tmp_path / "index")
     refs = [tmp_path / "Packs/Drums/one.wav", "/private/unknown.wav"]
     project = SimpleNamespace(channels=[SimpleNamespace(index=i, sample_path=str(ref)) for i, ref in enumerate(refs)])
-    monkeypatch.setattr(sample_files.flp, "read", lambda _: project)
-    assert sample_files.project_refs(tmp_path / "song.flp", lib) == {0: "Packs/Drums/one.wav", 1: "unknown.wav"}
+    assert sample_files.project_refs(project, lib) == {0: "Packs/Drums/one.wav", 1: "unknown.wav"}
 
 
-def test_replacements_preflight_every_choice_and_use_draft_on_failure(fake_session, monkeypatch, tmp_path):
+def test_replacements_check_every_choice_first_and_a_refused_load_names_what_stays(fake_session, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     fl = sdk.connect(fake_session)
     loaded = []
@@ -228,7 +227,7 @@ def test_replacements_preflight_every_choice_and_use_draft_on_failure(fake_sessi
     def load(target, name, audio):
         channel = target.index
         if channel == 1:
-            raise RuntimeError("refused")
+            raise ToolError("fl_api_error", "refused", "Retry.")
         loaded.append(channel)
         return ChannelSound(channel=channel, name="loaded", kind="sample", sound=name)
 
@@ -238,14 +237,17 @@ def test_replacements_preflight_every_choice_and_use_draft_on_failure(fake_sessi
         fl.replace_samples({"a": hit, 1: "missing.wav"})
     with pytest.raises(ValueError, match="twice"):
         fl.replace_samples({"a": hit, 0: hit})
-    assert loaded == [] and fake_session.undone == []
-    with pytest.raises(RuntimeError, match="refused"):
+    assert loaded == []
+    with pytest.raises(ToolError, match=r"Stopped at channel 1. Already changed, and kept: channel 0\. refused") as stopped:
         fl.replace_samples({0: hit, 1: hit})
-    assert loaded == [0] and fake_session.undone == [7]
-    assert fl.replace_samples({0: hit})[0].channel == 0 and fake_session.undone == [7]
+    assert loaded == [0] and not stopped.value.retryable
+    with pytest.raises(ToolError) as refused:
+        fl.replace_samples({1: hit})
+    assert refused.value.message == "refused", "nothing was changed before it"
+    assert fl.replace_samples({0: hit})[0].channel == 0
 
 
 def test_shipped_song_resolves_factory_aliases_to_real_library_names():
-    refs = sample_files.project_refs(template.template_path())
+    refs = sample_files.project_refs(flp.read(template.template_path()))
     assert refs and all(sounds.is_library_path(path) for path in refs.values())
     assert all("%" not in path and "\\" not in path for path in refs.values())

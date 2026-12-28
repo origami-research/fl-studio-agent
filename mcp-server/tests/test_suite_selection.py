@@ -22,10 +22,10 @@ def collect(*args):
     "selection",
     [
         ("-m", "not e2e"),
-        ("-k", "router"),
+        ("-k", "transport"),
         ("--ignore=tests/e2e",),
         ("--deselect=tests/e2e",),
-        ("tests/test_router_ops.py",),
+        ("tests/test_transport.py",),
     ],
 )
 def test_a_shard_refuses_a_test_selection(selection):

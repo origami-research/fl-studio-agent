@@ -9,36 +9,31 @@ from __future__ import annotations
 import os
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 
+import flpkit
 import pytest
 from session_fakes import (
     HELLO,
+    NOW,
     RENDER_SPAN,
     FakeControl,
     FakeSpool,
     arrangement,
+    live_untargeted_bridge,
     make_session,
+    rewrites,
     snapshot_answer,
 )
 
-from fl_mcp import errors, flp, sdk
+from fl_mcp import errors, sdk
 from fl_mcp.kernel import wire
 from fl_mcp.kernel.host import KernelHost
 from fl_mcp.kernel.launch import PosixLauncher, Workspace
 from fl_mcp.schemas import ControlResponse, MixerEffect, PluginParamModel, PluginParamSpec, RenderReceipt
-from fl_mcp.session import FLSession, WriteRejected, controls
+from fl_mcp.session import WriteRejected, controls
 from fl_mcp.session import facade as facade_mod
 
 pytestmark = pytest.mark.usefixtures("known_install")
-
-
-@pytest.fixture()
-def no_reload(monkeypatch):
-    """Never let a unit test SIGKILL or launch FL; record the calls instead."""
-    calls: list[bool] = []
-    monkeypatch.setattr(FLSession, "_reload_fl", lambda self: calls.append(True))
-    return calls
 
 
 UNSAFE = ControlResponse(id=1, ok=False, err="Operation unsafe at current time (mid-cycle)")
@@ -61,21 +56,23 @@ def test_set_tempo_live_returns_the_readback_not_the_request():
     assert ("mixer.setCurrentTempo", [130.0, 1]) in control.calls
 
 
-def test_render_wav_refuses_when_the_live_bridge_is_unavailable(tmp_path, caplog):
+def test_render_wav_refuses_when_the_live_bridge_is_unavailable(monkeypatch, tmp_path, caplog):
+    live_untargeted_bridge(monkeypatch, tmp_path)
     control = FakeControl(hello=HELLO, handlers=arrangement())
-    session, _ = make_session(control=control)
+    session, _ = make_session(control=control, clock=lambda: NOW + 3600)  # it has not ticked for an hour
 
     with caplog.at_level("WARNING"), pytest.raises(errors.ToolError, match="nothing was recorded") as refused:
         session.render_wav(tmp_path / "mix.wav")
     assert refused.value.category == "render_failed"
     assert any("Bridge is not live" in r.message for r in caplog.records)
     # The common cause on a user's machine is FL showing another song (2026-10-26 box run).
-    assert "song prepared for you" in refused.value.message
-    assert "open the FLMCP Agent song" in refused.value.fix
+    assert "FL Studio is not ready yet" in refused.value.message
+    assert "close any window FL Studio is showing" in refused.value.fix
 
 
 def test_render_waits_for_an_in_flight_write_then_proceeds(monkeypatch, tmp_path):
     """A render serializes behind the write whose saved state it needs."""
+    live_untargeted_bridge(monkeypatch, tmp_path)
     session, _ = make_session(control=FakeControl(hello=HELLO), project=tmp_path / "agent.flp")
     started = threading.Event()
     release = threading.Event()
@@ -109,8 +106,9 @@ def test_render_waits_for_an_in_flight_write_then_proceeds(monkeypatch, tmp_path
     renderer.start()
     assert not entered_render.wait(timeout=0.05), "render ran before the active write finished"
     release.set()
-    worker.join(timeout=1)
-    renderer.join(timeout=1)
+    # The fake Bridge rewrites its heartbeat on every tick: a busy disk makes that slow.
+    worker.join(timeout=30)
+    renderer.join(timeout=30)
     assert finished.is_set()
     assert not renderer.is_alive()
     assert render_errors == []
@@ -145,6 +143,7 @@ def test_render_refusal_after_bounded_wait_names_the_remaining_write(monkeypatch
 
 def test_live_render_verification_failure_is_a_tool_error_not_a_type_error(monkeypatch, tmp_path):
     """A failed capture must preserve its render_failed category and recovery hint."""
+    live_untargeted_bridge(monkeypatch, tmp_path)
     captured = tmp_path / "capture.wav"
     captured.write_bytes(b"RIFF" + b"\0" * 44)
     transport = FakeSpool()
@@ -176,7 +175,7 @@ def test_live_render_verification_failure_is_a_tool_error_not_a_type_error(monke
         },
     )
     session, _ = make_session(control=control, transport=transport)
-    monkeypatch.setattr(FLSession, "caps", property(lambda self: SimpleNamespace(bridge_live=True)))
+    monkeypatch.setattr(controls, "heartbeat_live", lambda heartbeat: True)
     monkeypatch.setattr(controls.time, "sleep", lambda seconds: None)
 
     with pytest.raises(errors.ToolError) as excinfo:
@@ -205,7 +204,8 @@ def _verified_live_render(monkeypatch, tmp_path, stop):
         handlers={
             "transport.setSongPos": lambda args: None,
             "transport.start": lambda args: None,
-            "transport.stop": stop,
+            # ``stop`` answers the stops after playing; the one before it always lands.
+            "transport.stop": lambda args: stop(args) if ("transport.start", []) in control.calls else None,
         },
     )
     session, _ = make_session(control=control, transport=transport, project=tmp_path / "live.flp")
@@ -231,40 +231,39 @@ def test_live_render_resends_an_unacknowledged_stop_once_fl_answers(monkeypatch,
 
     assert controls._live_render(session, tmp_path / "mix.wav", 1.0) == (tmp_path / "mix.wav", False)
     ops = [op for op, _ in control.calls]
-    first = ops.index("transport.stop")
-    assert ops.count("transport.stop") == 2 and "ping" in ops[first:ops.index("transport.stop", first + 1)]
+    first = ops.index("transport.stop", ops.index("transport.start"))
+    assert ops.count("transport.stop") == 3 and "ping" in ops[first:ops.index("transport.stop", first + 1)]
     assert [op for op, _ in session.transport.sent] == ["capture_stop", "capture_start", "capture_stop"]
 
 
-def test_live_render_returns_verified_wav_when_stop_stays_unacknowledged(monkeypatch, tmp_path, caplog):
-    """A verified capture wins when FL does not answer either best-effort stop."""
-    session, control = _verified_live_render(
-        monkeypatch,
-        tmp_path,
-        lambda args: (_ for _ in ()).throw(errors.control_plane_unavailable("transport.stop", 8.0)),
-    )
-
-    assert controls._live_render(session, tmp_path / "mix.wav", 1.0) == (tmp_path / "mix.wav", False)
-    assert [op for op, _ in control.calls].count("transport.stop") == 2
-    assert "FL may still be playing; the next transport command re-seats it" in caplog.text
-
-
-def test_live_render_reports_unacknowledged_stop_when_capture_fails(monkeypatch, tmp_path, caplog):
-    """Capture failure remains render_failed; the cleanup hazard reaches the operator log."""
+def test_a_render_whose_stop_fl_never_confirms_says_fl_may_still_be_playing(monkeypatch, tmp_path):
     session, _ = _verified_live_render(
         monkeypatch,
         tmp_path,
         lambda args: (_ for _ in ()).throw(errors.control_plane_unavailable("transport.stop", 8.0)),
     )
-    session.transport.responses["capture_stop"] = SimpleNamespace(
-        ok=False, path=None, frames_written=None, err="Bridge wrote no audio frames"
-    )
 
-    with caplog.at_level("WARNING"), pytest.raises(errors.ToolError, match="recorded no audio") as excinfo:
+    with pytest.raises(errors.ToolError, match="may still be playing"):
         controls._live_render(session, tmp_path / "mix.wav", 1.0)
-    assert excinfo.value.category == "render_failed"
-    assert "Bridge" not in excinfo.value.message
-    assert any("transport.stop was unacknowledged" in r.message for r in caplog.records)
+    assert [op for op, _ in session.transport.sent] == ["capture_stop", "capture_start", "capture_stop"]
+    assert not (tmp_path / "mix.wav").exists()
+
+
+def test_a_render_stops_a_playing_song_before_the_bridge_is_armed(monkeypatch, tmp_path):
+    """#486: transport.start pauses a playing song, and the Bridge records from the next start."""
+    session, control = _verified_live_render(monkeypatch, tmp_path, lambda args: None)
+    armed_after: list[str] = []
+    send = session.transport.send
+
+    def noted(cmd, **kwargs):
+        if cmd == "capture_start":
+            armed_after.extend(op for op, _ in control.calls)
+        return send(cmd, **kwargs)
+
+    session.transport.send = noted
+    controls._live_render(session, tmp_path / "mix.wav", 1.0)
+
+    assert "transport.stop" in armed_after and "transport.start" not in armed_after
 
 
 def test_live_render_stops_any_leftover_capture_before_it_starts(monkeypatch, tmp_path):
@@ -309,8 +308,10 @@ def test_a_clearing_stop_that_fails_does_not_block_the_render(monkeypatch, tmp_p
     assert "could not clear the Bridge's capture" in caplog.text
 
 
-def test_save_project_uses_the_control_lane():
+def test_save_project_uses_the_control_lane(monkeypatch, tmp_path):
     """Regression: liveness work must not leave ctl.save an expired timeout."""
+    live_untargeted_bridge(monkeypatch, tmp_path)
+    (tmp_path / "song.flp").touch()
     seen_timeouts: list[float] = []
 
     class TimeoutRecordingControl(FakeControl):
@@ -318,15 +319,17 @@ def test_save_project_uses_the_control_lane():
             seen_timeouts.append(timeout)
             return super().send_request(op, args, kwargs, timeout)
 
-    control = TimeoutRecordingControl(hello=HELLO, handlers={"ctl.save": lambda args: 8})
-    session, _ = make_session(control=control)
+    control = TimeoutRecordingControl(hello=HELLO, handlers={"ctl.save": rewrites(tmp_path / "song.flp")})
+    session, _ = make_session(control=control, project=tmp_path / "song.flp")
 
     assert session.save_project() is None
-    assert ("ctl.save", []) in control.calls
+    assert ("ctl.save", [[1, 0]]) in control.calls
     assert seen_timeouts[-1] == controls.LIVE_ANSWER_SECONDS
 
 
-def test_save_project_retries_a_busy_control_wire():
+def test_save_project_retries_a_busy_control_wire(monkeypatch, tmp_path):
+    live_untargeted_bridge(monkeypatch, tmp_path)
+    (tmp_path / "song.flp").touch()
     attempts = 0
 
     def save(args):
@@ -334,10 +337,10 @@ def test_save_project_retries_a_busy_control_wire():
         attempts += 1
         if attempts == 1:
             raise errors.control_plane_busy("ctl.save", 8.0)
-        return 8
+        rewrites(tmp_path / "song.flp")(args)
 
     control = FakeControl(hello=HELLO, handlers={"ctl.save": save})
-    session, _ = make_session(control=control)
+    session, _ = make_session(control=control, project=tmp_path / "song.flp")
 
     assert session.save_project() is None
     assert attempts == 2
@@ -353,12 +356,11 @@ def test_save_project_requires_control_plane():
 
 
 def test_set_tempo_live_unconfirmed_raises():
-    reads = iter([120000])  # the value the write replaces; the readback after it is refused
     control = FakeControl(
         hello=HELLO,
         handlers={
             "mixer.setCurrentTempo": lambda args: True,
-            "mixer.getCurrentTempo": lambda args: next(reads, ControlResponse(id=1, ok=False, err="no")),
+            "mixer.getCurrentTempo": lambda args: ControlResponse(id=1, ok=False, err="no"),
         },
     )
     session, _ = make_session(control=control)
@@ -368,23 +370,22 @@ def test_set_tempo_live_unconfirmed_raises():
 
 
 @pytest.mark.parametrize("control", [None, FakeControl(hello=None)])
-def test_set_tempo_never_rewrites_the_song_when_fl_does_not_answer(monkeypatch, tmp_path, no_reload, control):
+def test_set_tempo_never_rewrites_the_song_when_fl_does_not_answer(monkeypatch, tmp_path, control):
     """Until 0.1.15 a tempo FL did not answer was written into the saved song and FL was
     killed and reopened on it, losing FL's unsaved work (a dialog open was enough). Now it
     is FL's answer or an error, like every other control."""
-    monkeypatch.setattr(flp, "set_tempo", lambda *a: pytest.fail("must not rewrite the saved song"))
+    monkeypatch.setattr(flpkit, "set_tempo", lambda *a: pytest.fail("must not rewrite the saved song"))
     session, _ = make_session(control=control, project=tmp_path / "agent.flp")
 
     with pytest.raises(errors.ToolError) as raised:
         session.set_tempo(137.0)
     assert raised.value.category == "control_plane_unavailable"
-    assert no_reload == []
 
 
-def test_set_tempo_unsafe_refusal_never_falls_through(monkeypatch, tmp_path, no_reload):
-    """The warm-up window after _reload_fl (A6): degrade to the file backend
-    here and you have rebuilt the v1 cascade bug."""
-    monkeypatch.setattr(flp, "set_tempo", lambda *a: pytest.fail("must not fall through to the file backend"))
+def test_set_tempo_unsafe_refusal_never_falls_through(monkeypatch, tmp_path):
+    """FL refuses writes while it warms up (A6). Editing the song's file instead
+    here would rebuild the v1 cascade bug."""
+    monkeypatch.setattr(flpkit, "set_tempo", lambda *a: pytest.fail("must not fall through to the file backend"))
     control = FakeControl(
         hello=HELLO,
         handlers={"mixer.getCurrentTempo": lambda args: 120000, "mixer.setCurrentTempo": lambda args: UNSAFE},
@@ -395,7 +396,6 @@ def test_set_tempo_unsafe_refusal_never_falls_through(monkeypatch, tmp_path, no_
         session.set_tempo(130.0)
     assert excinfo.value.category == "operation_unsafe"
     assert excinfo.value.retryable is True
-    assert no_reload == []
 
 
 # --- set_channel_levels ------------------------------------------------------
@@ -422,12 +422,12 @@ def test_levels_live_all_fields_with_readback():
     assert ("channels.setChannelPitch", [2, 12, 1, 0, 1]) in control.calls
 
 
-def test_levels_live_partial_failure_raises_and_never_falls_through(monkeypatch, tmp_path, no_reload):
+def test_levels_live_partial_failure_raises_and_never_falls_through(monkeypatch, tmp_path):
     """The v1 bug this lane exists to fix: volume lands live, pan fails, and the
     fallback reloads FL from the file - silently discarding the volume. v2
     raises instead, naming what was kept."""
     monkeypatch.setattr(
-        flp,
+        flpkit,
         "set_channel_levels",
         lambda *a, **k: pytest.fail("must not fall through to the file backend"),
     )
@@ -443,66 +443,22 @@ def test_levels_live_partial_failure_raises_and_never_falls_through(monkeypatch,
 
     with pytest.raises(WriteRejected, match="KEPT: volume"):
         session.set_channel_levels(2, volume=0.6, pan=-0.3)
-    assert no_reload == []
 
 
-def test_levels_never_rewrite_the_song_when_fl_does_not_answer(monkeypatch, tmp_path, no_reload):
+def test_levels_never_rewrite_the_song_when_fl_does_not_answer(monkeypatch, tmp_path):
     """As for the tempo: FL's answer or an error, never the saved song rewritten and FL reopened."""
-    monkeypatch.setattr(flp, "set_channel_levels", lambda *a, **k: pytest.fail("must not rewrite the saved song"))
+    monkeypatch.setattr(flpkit, "set_channel_levels", lambda *a, **k: pytest.fail("must not rewrite the saved song"))
     session, _ = make_session(project=tmp_path / "agent.flp")
 
     with pytest.raises(errors.ToolError) as raised:
         session.set_channel_levels(2, volume=0.6, pan=-0.3)
     assert raised.value.category == "control_plane_unavailable"
-    assert no_reload == []
 
 
 def test_levels_require_at_least_one_field():
     session, _ = make_session(control=FakeControl(hello=HELLO))
     with pytest.raises(ValueError, match="nothing to change"):
         session.set_channel_levels(2)
-
-
-# --- undo: the retry and error policy of the one controller call it makes ---------------------
-
-
-def _history(**handlers):
-    """A session that has made one undo step through a note write."""
-    probe = {"history_pos": 0, "history_count": 0, "history_last": 0, "history_hint": ""}
-    control = FakeControl(hello=HELLO, handlers={"state.undo_probe": lambda args: probe, **handlers})
-    session, _ = make_session(control=control)
-    with session._write_guard("write_notes"):
-        probe.update(history_pos=1, history_count=1)
-    return session, control
-
-
-def test_undo_raises_without_a_control_plane():
-    session, _ = make_session()
-    with pytest.raises(errors.ToolError) as excinfo:
-        session.undo()
-    assert excinfo.value.category == "control_plane_unavailable"
-
-
-def test_a_persistent_unsafe_refusal_is_retryable_operation_unsafe():
-    """Addendum A6: unsafe-at-current-time means busy, not broken. The link
-    retried it to exhaustion; what surfaces is one plain, retryable sentence."""
-    session, _ = _history(**{"general.undoUp": lambda args: UNSAFE})
-
-    with pytest.raises(errors.ToolError) as excinfo:
-        session.undo()
-    assert excinfo.value.category == "operation_unsafe"
-    assert excinfo.value.retryable is True
-    assert "general.undoUp" not in excinfo.value.message
-
-
-def test_transport_other_refusals_surface_fl_detail():
-    boom = ControlResponse(id=1, ok=False, err="no such op")
-    session, _ = _history(**{"general.undoUp": lambda args: boom})
-
-    with pytest.raises(errors.ToolError) as excinfo:
-        session.undo()
-    assert excinfo.value.category == "fl_api_error"
-    assert "no such op" in excinfo.value.message
 
 
 # --- plugin parameters (live-only; E2-verified ops) --------------------------
@@ -904,36 +860,11 @@ def test_plugin_params_without_a_wire_is_an_honest_error():
     assert excinfo.value.category == "control_plane_unavailable"
 
 
-def test_a_file_rewrite_saves_fls_live_work_first(monkeypatch):
-    from fl_mcp.session import lifecycle
-
-    session, _ = make_session(control=FakeControl(hello=HELLO))
-    events = []
-    monkeypatch.setattr(controls, "save_project", lambda session: events.append("save"))
-    monkeypatch.setattr(lifecycle, "reload_fl", lambda project, link: events.append("reload"))
-
-    session._prepare_file_write()
-    session._reload_fl()
-
-    assert events == ["save", "reload"]
-
-
-def test_each_reload_is_immediate(monkeypatch):
-    from fl_mcp.session import lifecycle
-
-    session, _ = make_session(control=FakeControl(hello=HELLO))
-    reloads = []
-    monkeypatch.setattr(lifecycle, "reload_fl", lambda project, link: reloads.append(1))
-    session._reload_fl()
-    session._reload_fl()
-    assert reloads == [1, 1], "each reload is immediate when not batching"
-
-
-def test_session_file_fallback_refuses_before_mutating_project(monkeypatch, tmp_path):
-    """A failed live lane cannot turn into a hidden session file write/reboot."""
+def test_a_session_tempo_fl_does_not_answer_leaves_the_song_file_alone(monkeypatch, tmp_path):
+    """A live write that fails cannot turn into a hidden write to the song's file."""
     project = tmp_path / "agent.flp"
     writes: list[bool] = []
-    monkeypatch.setattr(flp, "set_tempo", lambda *args: writes.append(True))
+    monkeypatch.setattr(flpkit, "set_tempo", lambda *args: writes.append(True))
     session, _ = make_session(project=project, session_spool_root=tmp_path)
 
     with pytest.raises(errors.ToolError) as excinfo:
@@ -941,59 +872,6 @@ def test_session_file_fallback_refuses_before_mutating_project(monkeypatch, tmp_
 
     assert excinfo.value.category == "control_plane_unavailable"
     assert writes == []
-
-
-def test_session_reload_refuses_without_touching_lifecycle(monkeypatch, tmp_path):
-    """The session invariant applies even if a caller reaches _reload_fl directly."""
-    from fl_mcp.session import lifecycle
-
-    session, _ = make_session(project=tmp_path / "agent.flp", session_spool_root=tmp_path)
-    reloads: list[bool] = []
-    monkeypatch.setattr(lifecycle, "reload_fl", lambda *args, **kwargs: reloads.append(True))
-
-    with pytest.raises(errors.ToolError) as excinfo:
-        session._reload_fl()
-
-    assert excinfo.value.category == "file_lane_requires_reload"
-    assert reloads == []
-
-
-def test_undo_writes_back_the_tempo_and_levels_a_write_replaced():
-    """Each value write reads what it replaces and undo writes it back (FL's undo leaves values)."""
-    state = {"history_pos": 0, "history_count": 0, "history_last": 0, "history_hint": ""}
-    values = {"tempo": 120000, "volume": 0.8, "pan": 0.1}
-
-    def put(key, step=1):
-        def handler(args):
-            values[key] = args[0] if key == "tempo" else args[1]
-            state["history_pos"] += step
-            return True
-
-        return handler
-
-    control = FakeControl(
-        hello=HELLO,
-        handlers={
-            "state.undo_probe": lambda args: state,
-            "mixer.getCurrentTempo": lambda args: values["tempo"],
-            "mixer.setCurrentTempo": lambda args: put("tempo")([int(args[0] * 1000)]),
-            "channels.getChannelVolume": lambda args: values["volume"],
-            "channels.setChannelVolume": put("volume"),
-            "channels.getChannelPan": lambda args: values["pan"],
-            "channels.setChannelPan": put("pan"),
-            "channels.getChannelPitch": lambda args: 0,
-            "general.undoUp": lambda args: state.update(history_last=state["history_last"] + 1),
-        },
-    )
-    session, _ = make_session(control=control)
-    mark = session.undo_mark()
-
-    session.set_tempo(90.0)
-    session.set_channel_levels(2, volume=0.3, pan=-0.5)
-    assert values == {"tempo": 90000, "volume": 0.3, "pan": -0.5}
-
-    assert session.undo(to=mark) == 2
-    assert values == {"tempo": 120000, "volume": 0.8, "pan": 0.1}
 
 
 def test_a_params_list_that_stopped_at_its_limit_says_how_many_exist():

@@ -73,7 +73,7 @@ def test_report_locations_silence_clips_and_low_end_cancellation(fl):
 def test_render_excludes_capture_tail_and_rejects_misaligned_bars(fl):
     def render(bar):
         path = wav(str(bar), np.concatenate((tone(), np.ones(RATE // 2))))
-        span = RenderSpan(source="song", start_bar=bar, beats=4, tempo_bpm=240, seconds=1)
+        span = RenderSpan(source="song", start_bar=bar, bars=1, beats=4, tempo_bpm=240, seconds=1)
         return sdk.Render.of(RenderReceipt(path=path, span=span))
 
     report = fl.listen(render(2))

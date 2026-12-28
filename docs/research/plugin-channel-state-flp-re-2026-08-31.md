@@ -48,8 +48,7 @@ unbounded project changes and would invent an add/load rule.  No pair records
 one user-visible action, so flpkit cannot safely add `PluginFormat`,
 `add_channel`, `add_insert_effect`, or `apply_preset`.
 
-`mcp-server/tests/e2e/test_plugin_state_minimal_pair.py` is the strict,
-executable blocker.  Before any codec mutation, collect three FL-authored,
+Before any codec mutation, collect three FL-authored,
 same-baseline pairs:
 
 1. Empty project -> add `FL Keys` channel -> save.

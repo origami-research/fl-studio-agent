@@ -36,6 +36,8 @@ from session_fakes import (
     HELLO,
     FakeControl,
     FakeSpool,
+    bars,
+    bridge_ticks,
     live_untargeted_bridge,
     make_session,
 )
@@ -58,19 +60,20 @@ TEMPLATE_CHANNELS = ["808 Kick", "808 Clap", "808 HiHat", "808 Snare", "FLEX Bas
 ACK = {
     "ping": SpoolResponse(id=0, ok=True, op="ping"),
     "add_notes": SpoolResponse(id=0, ok=True, op="add_notes", notes_written=999),  # an echo, never trusted
-    "clear_notes": SpoolResponse(id=0, ok=True, op="clear_notes"),
+    "load_in_channel": SpoolResponse(id=0, ok=True, op="load_in_channel"),
 }
 
 
 def trial_fl() -> FakeControl:
     """FL's controller as a trial box answers it: live tempo, channel selection,
-    transport, and meters where the kick's mixer track sounds while playing."""
-    state = {"tempo": 130_000, "selected": 0, "playing": False}
+    and meters where the kick's mixer track sounds."""
+    state = {"tempo": 130_000, "selected": 0, "pattern": 1}
+
     snapshot = lambda args: {  # noqa: E731 - one expression, read in place
         "tempo": state["tempo"],
         "ppq": 96,
-        "playing": state["playing"],
-        "current_pattern": 1,
+        "playing": False,
+        "current_pattern": state["pattern"],
         "mixer": [
             {"idx": i, "name": name, "vol": 0.8, "pan": 0.0, "muted": False, "solo": False}
             for i, name in enumerate(["Master", *TEMPLATE_CHANNELS])
@@ -85,16 +88,19 @@ def trial_fl() -> FakeControl:
         handlers={
             "mixer.setCurrentTempo": lambda args: state.update(tempo=round(args[0] * 1000)),
             "mixer.getCurrentTempo": lambda args: state["tempo"],
+            "general.getRecPPQ": lambda args: 96,
+            **bars(96),
             "channels.getChannelName": lambda args: TEMPLATE_CHANNELS[args[0]],
             "channels.selectedChannel": lambda args: state["selected"],
-            "select_channels": lambda args: state.update(selected=args[0][0]),
+            "channels.selectOneChannel": lambda args: state.update(selected=args[0]),
             "state.snapshot": snapshot,
             "transport.getLoopMode": lambda args: 0,
             "patterns.getPatternLength": lambda args: 64,
             # fl.scene reads the patterns and the mixer as fl.patterns and fl.mixer do.
             "patterns.patternCount": lambda args: 1,
             "patterns.patternMax": lambda args: 999,
-            "patterns.patternNumber": lambda args: 1,
+            "patterns.jumpToPattern": lambda args: state.update(pattern=args[0]),
+            "patterns.patternNumber": lambda args: state["pattern"],
             "patterns.isPatternDefault": lambda args: args[0] != 1,
             "patterns.getPatternName": lambda args: f"Pattern {args[0]}",
             "state.mixer": lambda args: [
@@ -102,10 +108,11 @@ def trial_fl() -> FakeControl:
                  "effects": [], "sends": [[0, 0.8]] if i else []}
                 for i, name in enumerate(["Master", *TEMPLATE_CHANNELS])
             ],
-            "transport.setSongPos": lambda args: None,
-            "transport.start": lambda args: state.update(playing=True),
-            "transport.stop": lambda args: state.update(playing=False),
-            "state.peaks": lambda args: [[t, 0.5 if state["playing"] and t in (0, 1) else 0.0] for t in args[0]],
+            "transport.stop": lambda args: None,
+            "ctl.record": lambda args: state.update(meters=args[0]["meters"]) or {"job": 1},
+            "ctl.job": lambda args: {
+                "id": 1, "phase": "done", "peaks": [[t, 0.5 if t in (0, 1) else 0.0] for t in state["meters"]],
+            },
         },
     )
 
@@ -130,12 +137,17 @@ def box(tmp_path, monkeypatch):
     stamp = live_untargeted_bridge(monkeypatch, tmp_path)
     project = tmp_path / "FLMCP Agent.flp"
     shutil.copyfile(FIVE_CHANNEL_PROJECT, project)
-    control = trial_fl()
     clock = TrialClock()
+    control = trial_fl()
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        bridge_ticks(lambda: stamp)
+
     session, _ = make_session(
         clock=lambda: stamp,
         monotonic=clock,
-        sleep=clock.sleep,
+        sleep=sleep,
         control=control,
         transport=FakeSpool(responses=dict(ACK)),
         store=Store("trial", root=tmp_path / "store"),
@@ -220,7 +232,7 @@ def test_write_then_read_on_a_trial_fl_is_definitive_and_plain(box):
     assert bad.traceback.count("File ") == 1 and "ValidationError" not in bad.traceback.split("\n")[0]
     assert "During handling" not in bad.traceback and "direct cause" not in bad.traceback
 
-    assert ("ctl.save", []) not in box.control.calls, "a trial FL is never asked to save"
+    assert "ctl.save" not in [op for op, _ in box.control.calls], "a trial FL is never asked to save"
     for payload in box.payloads:
         assert not INTERNAL_WORDS.search(payload), payload
 
@@ -251,7 +263,7 @@ def test_meters_prove_what_sounds_in_plain_words(box):
     assert first == "True -6.0 it has no notes in bars 1-2"
     assert summary.startswith("1 of 5 channels sounded in bars 1-2; the master peaked at -6 dBFS.")
     assert checked.actions == ["Checked bars 1-2: 1 of 5 tracks sound, master -6.0 dBFS"]
-    assert box.control.calls[-1] == ("transport.stop", []), "FL is left stopped"
+    assert box.control.calls[-1] == ("ctl.job", []), "the controller stopped FL before it answered"
     for payload in box.payloads:
         assert not INTERNAL_WORDS.search(payload), payload
 
@@ -263,7 +275,7 @@ def test_a_refused_write_is_a_plain_error_and_reads_stay_true(box):
     )
     refused = call(box, server.run, code='fl.pattern().track("808 Kick").write([Note(key=36, start=0, length=1)])')
     assert refused.outcome == "error" and refused.actions == []
-    assert "FL Studio refused the note edit, so nothing was written." in refused.traceback
+    assert "No notes were written to pattern 1, channel 0. FL Studio refused it." in refused.traceback
     assert run(box, 'print(fl.scene("notes", channel=0).notes)').stdout == "[]\n"
     for payload in box.payloads:
         assert not INTERNAL_WORDS.search(payload), payload

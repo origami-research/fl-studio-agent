@@ -125,7 +125,7 @@ def test_every_public_sdk_member_is_in_the_index_once():
     calls = [manual.signature(entry, full=False) for entry in listed]
     assert len(calls) == len(set(calls))
     for entry, call in zip(listed, calls, strict=True):
-        assert call in DESCRIPTION, call
+        assert (call in DESCRIPTION) is (entry not in manual.UNAVAILABLE), call
         if entry.startswith(("fl.", "theory.")):
             assert call.partition("(")[0] == entry
 

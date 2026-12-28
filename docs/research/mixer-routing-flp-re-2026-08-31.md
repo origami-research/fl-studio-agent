@@ -47,16 +47,6 @@ One narrow writer may proceed after its own pair and live acceptance ladder pass
 
 ## Reproducible experiment
 
-`experiments/e9_mixer_minimal_pair.py` is intentionally an annotated, non-writer live-test scaffold. It writes two copies only after each control API call has read back successfully, restores the original control value in a `finally`, and exits nonzero when a pair cannot be captured. Its output files are the evidence to attach before implementing a codec format.
+For each step: read the control's value, save and copy the project, set the value, read it back and require the value you set, save and copy again, then restore the original value even if the capture failed. Attach both copies before implementing a codec format.
 
-`mcp-server/tests/e2e/test_mixer_minimal_pair.py` is the deliberately xfailed
-promotion gate. It owns the required `evidence/mixer-volume/baseline.flp` and
-`changed.flp` artifacts, and refuses byte-identical saves. Remove the xfail
-only when that pair is checked in, decoded, and pinned as reproducible
-evidence; an XPASS means the codec and live-FL acceptance test must replace
-this placeholder in the same change. The provenance suite also rejects a
-public `MixerFormat` or `write_mixer_routing` seam while `mixer.route` remains
-planned, so a codec cannot silently imply coverage. The artifact gate uses
-flpkit's event walker to require exactly one changed 225 record, id 192, with
-the first eight identity bytes preserved and only its mapped i32 value changed;
-it rejects any other byte difference in the pair.
+A volume pair passes only when it is not byte-identical and flpkit's event walker finds exactly one changed 225 record, id 192, with its first eight identity bytes preserved, only its mapped i32 value changed and no other byte different. The provenance suite rejects a public `MixerFormat` or `write_mixer_routing` seam while `mixer.route` remains planned, so a codec cannot silently imply coverage.

@@ -28,7 +28,9 @@ from session_fakes import (
     HELLO,
     FakeControl,
     FakeSpool,
+    bars,
     live_untargeted_bridge,
+    mailbox,
     make_session,
     snapshot_answer,
 )
@@ -36,10 +38,13 @@ from session_fakes import (
 from fl_mcp import errors, scene, sdk
 from fl_mcp import sounds as sounds_mod
 from fl_mcp.actions import ActionLog
+from fl_mcp.core.carriers import CarrierUnavailable
+from fl_mcp.core.transport import _wrong_project
 from fl_mcp.fl.install import warm
 from fl_mcp.fl.paths import fl_patches_dir
 from fl_mcp.kernel import wire
 from fl_mcp.schemas import (
+    BRIDGE_PROTO,
     ChannelRoute,
     ChannelSound,
     ControlResponse,
@@ -52,6 +57,7 @@ from fl_mcp.schemas import (
 )
 from fl_mcp.session import WriteRejected
 from fl_mcp.session import loading as loading_mod
+from fl_mcp.session.detect import BRIDGE_HEARTBEAT_FILE
 from fl_mcp.template import template_path
 
 pytestmark = pytest.mark.usefixtures("known_install")
@@ -138,7 +144,7 @@ class FakeFL:
 
     def handlers(self) -> dict[str, Any]:
         def select(args):
-            channel = args[0][0]
+            channel = args[0]
             self.selected = [channel] if self.deselects else sorted({*self.selected, channel})
 
         def selected(args):
@@ -152,7 +158,7 @@ class FakeFL:
             return name if name is not None else refused("RuntimeError: Plugin not valid")
 
         return {
-            "select_channels": select,
+            "channels.selectOneChannel": select,
             "channels.selectedChannel": selected,
             "channels.getChannelName": lambda args: self.channels[args[0]]["name"],
             "channels.getChannelType": lambda args: self.channels[args[0]]["type"],
@@ -209,7 +215,7 @@ def loads(spool: LoadingSpool) -> list[dict[str, Any]]:
 
 
 def touched_fl(control: FakeControl, spool: LoadingSpool) -> bool:
-    return any(op == "select_channels" for op, _ in control.calls) or any(op != "ping" for op, _ in spool.sent)
+    return any(op == "channels.selectOneChannel" for op, _ in control.calls) or any(op != "ping" for op, _ in spool.sent)
 
 
 # -- samples ---------------------------------------------------------------------------
@@ -221,7 +227,7 @@ def test_a_sample_loads_into_the_one_selected_sampler_and_reads_back_its_new_nam
     loaded = session.load_sound(1, COWBELL, "sample")
 
     assert loaded == ChannelSound(channel=1, kind="sample", sound=COWBELL, name="808 Cowbell", plugin=None)
-    assert ("select_channels", [[1]]) in control.calls
+    assert ("channels.selectOneChannel", [1, 1]) in control.calls
     assert loads(spool) == [{"path": str(patches / COWBELL)}], "the Bridge gets the file's full path"
     assert [c["name"] for c in fl.channels] == ["808 Kick", "808 Cowbell", "808 HiHat", "808 Snare", "FLEX Bass"]
 
@@ -240,13 +246,12 @@ def test_channel_verifies_selection_and_keeps_only_its_own_confirmed_renames(box
     channel = sdk.FL(session).channel(1)
     assert channel.load(COWBELL).name == "808 Cowbell"
     assert channel.load(KICK).name == "808 Kick #2"
-    select = control.handlers["select_channels"]
 
-    def swap(args):
+    def swap(args):  # the user renames it after fl checked the name, just before FL runs the load
         fl.channels[1]["name"] = "Vocals"
-        return select(args)
+        return control._script("ctl.edit", args)
 
-    control.handlers["select_channels"] = swap
+    control.handlers["ctl.edit"] = swap
     with pytest.raises(errors.ToolError, match="Vocals"):
         channel.load(COWBELL)
     assert len(loads(spool)) == 2 and fl.channels[1]["name"] == "Vocals"
@@ -356,7 +361,7 @@ def test_audio_the_model_made_loads_from_a_wav_the_engine_wrote(box, data_root):
     loaded = session.load_audio(1, "My Chop.wav", wav_bytes())
 
     assert loaded == ChannelSound(channel=1, kind="sample", sound="My Chop.wav", name="My Chop", plugin=None)
-    assert ("select_channels", [[1]]) in control.calls
+    assert ("channels.selectOneChannel", [1, 1]) in control.calls
     [sent] = loads(box[3])
     path = Path(sent["path"])
     assert path.is_relative_to(data_root / "samples") and path.name == "My Chop.wav"
@@ -438,7 +443,7 @@ def test_without_a_live_bridge_nothing_is_selected_or_sent(tmp_path, monkeypatch
 
     with pytest.raises(errors.ToolError) as raised:
         session.load_sound(1, COWBELL, "sample")
-    assert raised.value.category == "note_plane_unavailable" and raised.value.retryable
+    assert raised.value.category == "note_plane_unavailable" and "restart FL Studio" in raised.value.fix
     assert not touched_fl(control, spool)
 
 
@@ -448,7 +453,7 @@ def test_a_second_selected_channel_stops_the_load_before_the_file_is_sent(box):
     fl.selected = [3]
     fl.deselects = False  # FL keeps channel 3 selected beside the target
 
-    with pytest.raises(errors.ToolError, match="kept channel 3 selected beside channel 0") as raised:
+    with pytest.raises(errors.ToolError, match=r"selected channels \[0, 3\]. Nothing was loaded") as raised:
         session.load_sound(0, COWBELL, "sample")
     assert raised.value.retryable
     assert loads(spool) == []
@@ -462,18 +467,22 @@ def test_a_bridge_refusal_raises_in_plain_words(box):
 
     with pytest.raises(WriteRejected) as raised:
         session.load_sound(1, COWBELL, "sample")
-    assert raised.value.message == "FL Studio refused to load 808 Cowbell.wav into channel 1. Nothing was loaded."
+    assert raised.value.message == (
+        "FL Studio did not load 808 Cowbell.wav into channel 1. FL Studio refused it. Nothing was loaded."
+    )
     assert raised.value.retryable
 
 
-def test_an_fl_plugin_older_than_the_tool_says_to_update_it_not_to_retry(box):
-    """A Bridge built before load_in_channel answers "unknown op"; a retry can never help."""
-    session, _, _, spool = box
-    spool.refuse = "unknown op: load_in_channel"
+def test_an_fl_plugin_older_than_the_tool_says_to_update_it_not_to_retry(box, tmp_path):
+    """A Bridge of an earlier protocol cannot run this server's edits; a retry can never help."""
+    session, _, control, spool = box
+    heartbeat = mailbox(tmp_path) / BRIDGE_HEARTBEAT_FILE
+    heartbeat.write_text(heartbeat.read_text().replace(f"proto={BRIDGE_PROTO}", f"proto={BRIDGE_PROTO - 1}"))
 
-    with pytest.raises(WriteRejected, match="older than this tool") as raised:
+    with pytest.raises(errors.ToolError, match="different releases") as raised:
         session.load_sound(1, COWBELL, "sample")
-    assert not raised.value.retryable
+    assert not raised.value.retryable and "fl-mcp-install" in raised.value.fix
+    assert not touched_fl(control, spool)
 
 
 def test_an_instrument_preset_fl_ignores_on_a_channel_already_playing_that_plugin_raises(box):
@@ -494,6 +503,57 @@ def test_a_load_fl_does_not_show_raises(box, sound):
 
     with pytest.raises(WriteRejected):
         session.load_sound(1, sound, "preset" if sound.endswith(".fst") else "sample")
+
+
+@pytest.mark.parametrize("sound", [COWBELL, SYTRUS, REEVERB])
+def test_a_readback_that_fails_after_the_load_is_never_safe_to_repeat(box, sound):
+    """Issue #475: the readback's own "retry" answer said nothing about the load before it, so a second
+    effect went in."""
+    session, _, control, spool = box
+    read = control.handlers["channels.getChannelName"]
+
+    def silent_once_loaded(args):
+        if loads(spool):
+            raise errors.control_plane_unavailable("channels.getChannelName", 8)
+        return read(args)
+
+    control.handlers["channels.getChannelName"] = silent_once_loaded
+    with pytest.raises(WriteRejected, match="may have loaded") as raised:
+        session.load_sound(1, sound, "preset" if sound.endswith(".fst") else "sample")
+    assert not raised.value.retryable and "before loading" in raised.value.fix
+
+
+@pytest.mark.parametrize("cause, says, again", [
+    (CarrierUnavailable("no settings folder"), "Nothing was loaded", True),
+    (_wrong_project(), "No edit was sent.*reconnect before editing", False),  # the same retry would meet the same song
+])
+def test_a_load_that_was_never_sent_says_nothing_loaded_and_may_be_retried(box, cause, says, again):
+    session, _, control, spool = box
+
+    def unsendable(command):
+        raise cause
+
+    spool.offer = unsendable
+    with pytest.raises(errors.ToolError, match=f"(?s){says}") as raised:
+        session.load_sound(1, COWBELL, "sample")
+    assert raised.value.retryable is again and "may have" not in raised.value.message
+    assert not touched_fl(control, spool)
+
+
+def test_a_sent_load_with_no_reply_is_unknown_and_not_safe_to_repeat(box):
+    session, _, _, spool = box
+    answer = spool.await_response
+
+    def silent(command, timeout):
+        if command.op == "load_in_channel":
+            raise errors.note_plane_unavailable(command.id, timeout)
+        return answer(command, timeout)
+
+    spool.await_response = silent
+
+    with pytest.raises(WriteRejected, match="may have loaded") as raised:
+        session.load_sound(1, COWBELL, "sample")
+    assert not raised.value.retryable and "before loading" in raised.value.fix
 
 
 # -- the SDK surface and the run kernel -------------------------------------------------
@@ -677,6 +737,7 @@ def _clip_placer(box):
 
     fl.handlers_extra = {
         "general.getRecPPQ": lambda args: 48,
+        **bars(48),
         "mixer.getCurrentTempo": lambda args: 120000,
         "transport.getLoopMode": lambda args: state["mode"],
         "transport.setLoopMode": lambda args: state.update(mode=1),
@@ -719,9 +780,9 @@ def test_saved_audio_replaces_only_its_session_entry(box, patches, monkeypatch):
     (other,) = session.place_sound(COWBELL, [3])
     later = first.model_copy(update={"start": 12})
     session.record_audio_clip(later)
-    session.record_clip(PlacedClip(pattern=5, name="Verse", bar=3, beats=4))
+    session.record_clip(PlacedClip(pattern=5, name="Verse", bar=3, beats=4), 8)
     rows = [scene.ClipRow(track=2, start_beat=8, length_beats=2, channel=5, arrangement=i) for i in (0, 1)]
-    monkeypatch.setattr(scene, "read_clips", lambda _: rows)
+    monkeypatch.setattr(scene, "clips_from_project", lambda _: rows)
 
     expected = [
         PlaylistClip(track=2, start=8, length=2, channel=5, arrangement=0),
@@ -737,9 +798,9 @@ def test_saved_audio_replaces_only_its_session_entry(box, patches, monkeypatch):
 def test_each_saved_clip_matches_at_most_one_placement(box, monkeypatch, other_track):
     session, *_ = box
     for track in (other_track, 3):
-        session.record_clip(PlacedClip(pattern=1, name="Verse", bar=1, beats=4, track=track))
+        session.record_clip(PlacedClip(pattern=1, name="Verse", bar=1, beats=4, track=track), 0)
     row = scene.ClipRow(track=3, start_beat=0, length_beats=4, pattern=1)
-    monkeypatch.setattr(scene, "read_clips", lambda _: [row])
+    monkeypatch.setattr(scene, "clips_from_project", lambda _: [row])
     assert [clip.track for clip in session.playlist()] == [3, other_track]
 
 

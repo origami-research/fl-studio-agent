@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from session_fakes import linked
+
 from fl_mcp import errors
 from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION
 from fl_mcp.schemas import ControlResponse, HelloEvent
-from fl_mcp.session.link import ControlLink
 
 
 class _BusyBeforeHello:
@@ -33,7 +34,7 @@ class _BusyBeforeHello:
 
 def test_busy_wire_before_any_hello_is_not_connected_and_never_recycles() -> None:
     factory_calls: list[int] = []
-    link = ControlLink(_BusyBeforeHello(), factory=lambda: factory_calls.append(1) or _BusyBeforeHello())
+    link = linked(_BusyBeforeHello(), factory=lambda: factory_calls.append(1) or _BusyBeforeHello())
     assert link.hello() is None
     assert factory_calls == [], "a busy wire is live; it must never be recycled"
 
@@ -48,4 +49,4 @@ def test_busy_ping_after_a_hello_trusts_that_hello() -> None:
         def send_request(self, op: str, args: Any = None, kwargs: Any = None, timeout: float = 2.0) -> ControlResponse:
             raise errors.control_plane_busy(op, timeout)
 
-    assert ControlLink(_BusyPing(), factory=_BusyPing).hello() is hello
+    assert linked(_BusyPing(), factory=_BusyPing).hello() is hello

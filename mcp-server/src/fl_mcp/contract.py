@@ -35,8 +35,8 @@ class FLLicense(StrEnum):
     """What the FL this engine drives can open.
 
     A trial FL cannot reopen a project it saved, so under ``trial`` every path
-    that makes FL open a saved .flp (the file-lane reload, CLI export) is
-    refused before it changes anything. Unset means ``licensed``.
+    that makes FL open a saved .flp (CLI export) is refused before it changes
+    anything. Unset means ``licensed``.
     """
 
     LICENSED = "licensed"
@@ -119,6 +119,7 @@ class RunResult(BaseModel):
     # The images themselves: they reach the model as MCP image content, never as text here.
     _shown: list[ShownImage] = PrivateAttr(default_factory=list)
     _dropped: int = PrivateAttr(default=0)
+    _song_changed: bool | None = PrivateAttr(default=None)
 
     @property
     def shown(self) -> list[ShownImage]:
@@ -131,6 +132,17 @@ class RunResult(BaseModel):
     @property
     def clips(self) -> list[AudioClip]:
         return self._clips
+
+    @property
+    def song_changed(self) -> bool | None:
+        """For the app that hosts the engine, never the model: whether the song has a change fl did not make since
+        the app's checkpoint. None: there was none, or FL did not say."""
+        return self._song_changed
+
+    def with_song_changed(self, changed: bool | None) -> RunResult:
+        result = self.model_copy()
+        result._song_changed = changed
+        return result
 
     def with_media(self, shown: list[ShownImage], dropped: int, clips: list[AudioClip]) -> RunResult:
         """Derive labels from the validated media, ignoring any labels sent by the kernel."""

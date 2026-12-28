@@ -11,11 +11,11 @@ Hand edits to those parts drift; edit the facts here and rerun.
     python3 scripts/install_links.py          # rewrite the generated files
     python3 scripts/install_links.py --check  # exit 1 if any is stale (CI)
 
-Why the launch command pins Python 3.12: python-rtmidi 1.5.8, the MIDI
+Why the launch command pins Python 3.12: python-rtmidi 1.5.8, the Mac's MIDI
 dependency, publishes wheels only up to CPython 3.12. uvx otherwise picks the
 newest Python it finds (it ignores the package's requires-python), and on
-3.13+ it compiles rtmidi from source, which fails on a machine without a C++
-toolchain (most Windows machines).
+3.13+ it compiles rtmidi from source, which fails on a Mac without a C++
+toolchain.
 """
 
 from __future__ import annotations
@@ -151,8 +151,8 @@ def bundle_manifest(ver: str) -> dict:
             "Gives Claude one tool, run: Python bound to the live FL Studio session. Search ~10,500 FL Studio stock "
             "presets, samples, demo stems and CC0 instruments by sound or name (fl.sounds), write piano-roll notes "
             "and patterns, place audio clips and tempo-stretched loops (fl.playlist.place), add channels, mix, route, "
-            "add effects and automate parameters, split audio into 4 stems (fl.separate), render mixes or stems, and "
-            "undo or draft safely (fl.undo, fl.draft). Before first use, close FL Studio and run "
+            "add effects and automate parameters, split audio into 4 stems (fl.separate) and render mixes or "
+            "stems. Before first use, close FL Studio and run "
             f"`{MACOS_INSTALL_COMMAND}` on macOS or `{WINDOWS_INSTALL_COMMAND}` in PowerShell on Windows: "
             "it installs the FL-side scripts, models, and checksum-verified Bridge plugin. "
             f"Setup guide: {REPO_URL}#quick-start"
@@ -255,8 +255,8 @@ It prompts for Administrator privileges if needed (approve under your own Window
 
 ### Start producing
 
-1. **Open `FLMCP Agent.flp` in FL Studio**: File > Open in `Documents/Image-Line/FL Studio/Projects` (macOS: `open "$HOME/Documents/Image-Line/FL Studio/Projects/FLMCP Agent.flp"`).
-   It carries the Bridge on its Master insert; in any other song there is no Bridge running, so notes and `render` are refused.
+1. **Open FL Studio** with any song, before or after your MCP client.
+   The Bridge is added to a free Master effect slot the first time your assistant edits the song. Your song is not saved or reopened.
 2. **Start (or restart) your MCP client** — **Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Cursor**, **VS Code**, and **Windsurf** are configured automatically by `fl-mcp-install` (`--no-clients` skips that step), and **Conductor** automatically inherits your Claude Code (`~/.claude.json`) and Codex (`~/.codex/config.toml`) setup — or configure a client manually below, and ask for "a 4-bar chord loop in A minor".
 
 <details>
@@ -377,9 +377,9 @@ Run the doctor while FL Studio is open:
 {DOCTOR_COMMAND}
 ```
 
-It prints one JSON report of the control plane (controller script and MIDI ports), the note plane (the Bridge), and the agent project.
-Its `status` is `ok` only when all of them are connected, and `not_ready` otherwise, with a `fix` for each one that is not.
-The usual fixes: open `FLMCP Agent.flp` in FL Studio before your client starts the server (the doctor reports no running Bridge when another song is open, and rerunning `fl-mcp-install` when none is installed); after an upgrade rerun `{SETUP_COMMAND}` and restart FL and your client (until then the server refuses a stale controller and says so); on Windows, keep loopMIDI running with both ports.
+It prints one JSON report of the control plane (controller script and MIDI ports), the note plane (the Bridge), and the open song's file.
+Its `status` is `ok` only when the first two are connected, and `not_ready` otherwise, with a `fix` for each one that is not. A song that was never saved has no file: it can be edited and heard, and notes the assistant did not write become readable once you save it in a licensed FL Studio (the trial scrambles the songs it saves).
+The usual fixes: run `fl-mcp-doctor --connect`, which also adds the Bridge to the open song; free one effect slot if Master is full; after an upgrade rerun `{SETUP_COMMAND}` and restart FL and your client (until then the server refuses a stale controller and says so); on Windows, keep loopMIDI running with both ports.
 Using the FL Studio trial? Set `FLMCP_FL_LICENSE=trial` in the server's `env`, and answer **No** when FL asks to save `FLMCP Agent.flp`: the trial cannot reopen a song it saved. If it was saved, delete it and rerun `fl-mcp-install`, which creates it again.
 If something failed earlier, the report's `logs` names the folder of the engine's logs, each named by its start time and kept on your computer for 14 days. Reporting a bug? Attach the newest `server` log after checking it: it can name your files, channels and presets.
 `uvx --python {PYTHON} {PACKAGE} --version` prints the installed version.

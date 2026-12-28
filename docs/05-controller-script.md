@@ -21,13 +21,12 @@ encode the result. All intelligence lives in the MCP server.
   A request is answered within one idle tick, and not while FL shows a modal dialog (FL does
   not call `OnIdle` then).
   Each request says how long the engine waits for it (`wait`, seconds); one still queued after
-  that is dropped, so a change the engine already reported as failed cannot land late, or
-  twice when the engine retries.
+  that is dropped, so a change the engine already gave up on cannot land late.
   Slow handlers delay the whole app. Budget: <1 ms typical, hard-decompose anything larger.
 - **No note read/write** - by design this plane never touches note data (see 01).
 - The script survives project switches. Starting with controller 0.2.13, each
   `OnProjectLoad` invalidates the current controller ID, pending frames, deferred
-  calls and recording jobs. Only `PL_LoadOk` assigns a fresh ID and announces
+  calls and jobs. Only `PL_LoadOk` assigns a fresh ID and announces
   `hello`. An old session cannot address the next song through `ctl.bound`,
   even when FL keeps its PID. Saving requires a bound request.
 
@@ -38,16 +37,40 @@ same PID, doctor can supply an opaque local `project_session` before a file is
 chosen. A detected or configured Trial, failed load or uncertain match yields
 `null`. The value identifies one loaded song in one controller lifetime. It
 cannot prove a path, distinguish Save As without a load event or authenticate
-the Bridge receiving a separate native request.
+the Bridge receiving a separate native request. No value changes only when FL
+loads a song: loading the script again, or adding the Bridge again, changes this one too. The open file comes from the
+Bridge's heartbeat (`song_file=`), and a checkpoint is refused while that is not
+the file the host opened (`FLMCP_AGENT_PROJECT`).
 
 Desktop sends `fl.save()` with the 64 lowercase hex value in
 `params._meta["origamiresearch.co/project_session"]` on `tools/call`. The host
 checks it before and after the bound save. Only success returns the value in
 `result._meta` under the same key. Never supply a missing key, expose the key
 to a model or log it. Calls without that metadata keep ordinary kernel semantics.
-FL acknowledging a save does not prove that a particular file reached disk.
-Desktop must verify a new stable revision of the selected file before recording
-a local association.
+
+`fl.require_saved()`, sent the same way, succeeds only when FL has nothing its file lacks and that file is known to
+be the one FL has open (`state.saved`); any other answer is an error. It never saves or edits. It holds for the
+moment it was asked, so Desktop compares its copy with the file before it puts another version in place. Only a
+host sends it: the SDK reference does not list it.
+
+Both calls then name that file in `result._meta`, next to the key:
+`"origamiresearch.co/saved_song": {"saved": true, "path": …, "size": …, "modified_ns": …}`, with the size and time FL's
+own side compared in that turn. `modified_ns` is larger than the integers JavaScript holds exactly. An error carries
+neither the key nor this.
+
+Every other `run` after the first such save answers in `result._meta["origamiresearch.co/song_changed"]` whether the
+song has a change since the save that `fl` has no record of making. It is `true` or `false`, and absent when FL did not
+answer or its count began again since the save. Desktop goes on with its message only on `false`.
+
+FL and the Bridge name the open song without its folder, and Save As into another folder keeps the name. So a name, a
+time or the file the host opened never shows which file is open. The Bridge does: it sees the `.flp` that FL reads the
+song from or writes it to, and reports its path, size and time with its own number and the count of saves it has seen
+(`saves=`). No other Bridge has that number while FL runs, also not after FL has unloaded this one with its song. The controller asks the Bridge of the open song for the same number and count, so equal answers are about
+the open song as it is now. While they differ, or the Bridge saw no file, or the file is no longer as FL left it, both
+calls, every overwrite and every read of notes from the file are refused. In a song the host opened FL is not asked to
+save then either. In any other song a save the model asked for shows the file, and fl follows FL to it.
+`ctl.save(saves)` saves only while FL has made no other save since the engine looked, in that same turn, and returns
+whether it did. See ENGINE-OPEN-FILE and ENGINE-SAVES in [design-decisions.md](design-decisions.md).
 
 ## Structure
 
@@ -90,7 +113,7 @@ def OnIdle():                             # FL's main thread: run and answer
 
 ### The dispatch table
 
-The wire `op` is `<module>.<function>` (03). Dispatch is a **whitelist**, not
+The wire `op` is `<module>.<function>`. Dispatch is a **whitelist**, not
 `getattr` on arbitrary strings:
 
 ```python
@@ -138,9 +161,24 @@ composites executed script-side:
 - `ctl.set_mutes([[channel, 0|1], ...])` → `[[channel, muted], ...]`: sets many channel
   mutes explicitly in one round trip and reads each back; a solo or mute render uses it
   once each way (issue #309).
-- `state.peaks([track, ...])` → `[[track, peak], ...]`: every requested mixer track's
-  current meter peak (`mixer.getTrackPeaks`, louder of left and right, 1.0 = 0 dBFS) in
-  one round trip; each `fl.meters` sweep is one call (issue #317).
+- `ctl.record(spec)` → `{job}`, `ctl.job()` → its phase and, once it is "done" or "failed",
+  what it measured, `ctl.cancel()`: one job at a time, run on `OnIdle`, that plays FL over a
+  window of ticks and leaves it stopped. It records a control's moves, plays the song back
+  sampling a control, or listens: the loudest `mixer.getTrackPeaks` of each track asked for,
+  read only while the playhead is inside the window (`fl.meters`, issue #501).
+- `ctl.edit(command, hash, target)` → `{ran, why}`: selects the target and has the Bridge run the command there,
+  in one turn of FL's main thread, where edits by hand are made too. A target with `saved`, which every
+  overwrite of notes has, is first held to `state.saved`.
+- `state.saved(outside, saves, path, size, mtime_ns)` → `{"saved": true, "path", "size", "modified_ns"}`, or
+  `{"saved": false, "why"}` when the open song may not be that file as it was read: it must be `clean`
+  (below), no change may have come from outside this script since `outside` was counted, FL must have saved nothing
+  since `saves` was, and the file must still have that size and time.
+- `state.undo_probe()` → FL's undo position, `edits` (how often it changed), `outside` (how
+  many of those changes came between this script's turns: the Bridge's or the user's), `clean` (whether
+  FL's changed flag is the integer 0 and FL has saved since this script last named a pattern, which that flag does not
+  show) and `saves` (`[number, count]`: the number of the Bridge in the open song and the saves it has seen; null
+  with no Bridge). The Bridge's heartbeat repeats the two (`saves=`) beside the file FL has open (`song_file=`,
+  `song_size=`, `song_modified_ns=`), so an equal answer shows that the file is the open song's.
 - `state.plugin_params([index, slot, query or None, limit])` → `[[param, name, value,
   shown], ...]`: a plugin's parameters, filtered by a case-insensitive part of the name
   and capped at `limit`, read with `plugins.getParamCount/getParamName/getParamValue/
@@ -159,7 +197,7 @@ subset we commit to wiring and testing, chosen against the API Stubs docs:
 | `channels` | `channelCount`, `selectOneChannel`, `getChannelName`, `setChannelName`, `getChannelVolume/Pan` + setters, `muteChannel`, `getGridBit`, `setGridBit`, `getTargetFxTrack` |
 | `mixer` | `trackCount`, `getTrackName/setTrackName`, `getTrackVolume/setTrackVolume`, `getTrackPan/setTrackPan`, `muteTrack`, `soloTrack`, `getRouteSendActive/setRouteTo`, `getCurrentTempo` |
 | `plugins` | `isValid`, `getPluginName`, `getParamCount`, `getParamName`, `getParamValue`, `setParamValue`, `getPresetCount`, `nextPreset`, `prevPreset` |
-| `general` | `getRecPPQ`, `undo`, `undoUp`, `saveUndo`, `getVersion`, `processRECEvent` (tempo set - see below) |
+| `general` | `getRecPPQ`, `getChangedFlag`, `saveUndo`, `getVersion`, `processRECEvent` (tempo set - see below) |
 | `ui` | `setHintMsg`, `crDisplayRect`*, window show/hide for piano roll & mixer, `showWindow`, keyboard emulation for Ctrl+S (used only by `sync_from_project`) |
 | `arrangement` | `jumpToMarker`, `getMarkerName`, `currentTime`, `selectionStart/End` |
 
@@ -185,4 +223,6 @@ FL requires the user to (once): enable the script under MIDI settings - set `FLM
 input to controller type "FLMCP Bridge Script" with a port number, and add `FLMCP Res`
 as output with the matching port. The installer documents this with screenshots; the
 `hello` event doubles as the "it worked" signal, which the MCP server surfaces as a
-green check in its startup diagnostics (`doctor` tool, 06).
+green check in its startup diagnostics (`doctor` tool).
+
+FL's "Update MIDI scripts" button does not reload a modified script; disabling and re-enabling the input does (seen on FL 2026.1.5, macOS).

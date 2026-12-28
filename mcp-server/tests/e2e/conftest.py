@@ -11,10 +11,10 @@ don't want hijacked) collects them as skips. Run them deliberately with:
 
 (See RUNBOOK_E2E.md at the repo root for the orchestrator's full live window.)
 
-Lifecycle (docs/14 ordering): FLHost opens the control-plane ports FIRST,
+Lifecycle: FLHost opens the control-plane ports FIRST,
 then launches FL so it binds them at startup, waits for the controller's
-hello (dismissing any trial/welcome modal), and stops FL + closes ports on
-teardown. Module scope so a module that must run with FL closed (the render
+hello (dismissing any trial/welcome modal), and on teardown stops the FL it
+started (owned_fl.py) and closes ports. Module scope so a module that must run with FL closed (the render
 gate) is not held hostage by a session-long FL.
 """
 
@@ -49,9 +49,11 @@ def fl_host():
         pytest.skip("FL Studio not installed")
 
     host = FLHost()
-    host.launch()
-    yield host
-    host.close()
+    try:
+        host.launch()
+        yield host
+    finally:
+        host.close()
 
 
 @pytest.fixture(scope="module")

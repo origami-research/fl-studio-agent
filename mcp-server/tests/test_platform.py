@@ -13,7 +13,6 @@ from fl_mcp.kernel.launch import Launcher, PosixLauncher
 from fl_mcp.kernel.seatbelt import SeatbeltLauncher
 from fl_mcp.kernel.windows import AppContainerLauncher
 from fl_mcp.platform import (
-    BrokerEndpoint,
     MacPlatform,
     Platform,
     PlatformUnsupportedError,
@@ -76,11 +75,11 @@ def test_a_mac_developer_can_opt_out_of_the_sandbox_and_nothing_else_does(monkey
 
 
 class _FakePlatform:
-    def control_factory(self) -> Callable[[], ControlCarrier]:
+    def control_factory(self, root: Path | None = None) -> Callable[[], ControlCarrier]:
         raise AssertionError("The fake is a type-checking proof, not a live carrier.")
 
-    def broker_endpoint(self) -> BrokerEndpoint:
-        return BrokerEndpoint("127.0.0.1", 1234, "a" * 32, Path("broker.json"))
+    def wire_factory(self) -> Callable[[], ControlCarrier]:
+        raise AssertionError("Only the broker opens a shared wire.")
 
     def kernel_launcher(self) -> Launcher:
         return PosixLauncher()

@@ -199,7 +199,6 @@
     }
   },
   "spool_roots": [
-    "Piano roll scripts/FLMCP",
-    "Piano roll scripts"
+    "Piano roll scripts/FLMCP"
   ]
 }

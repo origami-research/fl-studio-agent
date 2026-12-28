@@ -28,6 +28,7 @@ import logging
 import socket
 import threading
 import time
+from collections.abc import Callable
 from hmac import compare_digest
 from pathlib import Path
 
@@ -35,10 +36,10 @@ from pydantic import BaseModel, Field, ValidationError
 
 from fl_mcp import errors
 from fl_mcp.contract import BRIDGE_PORT_FILE
+from fl_mcp.core import shared_file
 from fl_mcp.schemas import SCHEMA_VERSION, SpoolCommand, SpoolResponse
 
 from . import CarrierUnavailable
-from .spool import read_json, spool_roots
 
 log = logging.getLogger(__name__)
 
@@ -69,26 +70,26 @@ class BridgeEndpoint(BaseModel):
     pid: int | None = None
 
 
-def discover(roots: list[Path] | None = None) -> BridgeEndpoint | None:
-    """The published endpoint from the first root that has a valid port file,
-    or None (bridge not loaded, or it shut down cleanly and unpublished)."""
-    for root in roots if roots is not None else spool_roots():
-        payload = read_json(root / PORT_FILE)
+def discover(roots: list[Path]) -> BridgeEndpoint | None:
+    """The published endpoint from the first root that has a port file, or None
+    (bridge not loaded, or it shut down cleanly and unpublished)."""
+    for root in roots:
+        path = root / PORT_FILE
+        payload = shared_file.read_object(path)
         if payload is None:
             continue
         try:
             return BridgeEndpoint.model_validate(payload)
-        except ValidationError:
-            log.warning("malformed %s under %s; ignoring it", PORT_FILE, root)
+        except ValidationError as exc:
+            raise shared_file.Unreadable(path, "it does not describe the Bridge's port") from exc
     return None
 
 
 class UdpCarrier:
     """The Carrier contract over the bridge's UDP endpoint."""
 
-    def __init__(self, roots: list[Path] | None = None, *, ping_timeout: float = PING_TIMEOUT_SECONDS) -> None:
-        """``roots`` is the discovery seam (tmp_path in tests); defaults to the
-        real spool roots the plugin publishes into."""
+    def __init__(self, roots: Callable[[], list[Path]], *, ping_timeout: float = PING_TIMEOUT_SECONDS) -> None:
+        """``roots`` names the mailbox of the FL being controlled, where its plugin publishes."""
         self._roots = roots
         self._ping_timeout = ping_timeout
         self._lock = threading.Lock()  # the pending/ack maps
@@ -107,7 +108,7 @@ class UdpCarrier:
         thread cannot ack - both correctly fall back. A verified socket is
         then trusted until a send fails; freshness BETWEEN calls is the
         session breaker's job (heartbeat + ping gate, docs/27 §3)."""
-        endpoint = discover(self._roots)
+        endpoint = discover(self._roots())
         if endpoint is None:
             self.close()
             return False

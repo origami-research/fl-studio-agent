@@ -11,8 +11,8 @@ The demo picks are programmatic (by decoded playlist stride), so the matrix foll
 ## Preconditions
 
 - FL Studio 2026 installed and licensed, welcome screen disabled (it blocks controller init - docs/21 addendum 10).
-- macOS Accessibility/Automation consent granted to the terminal (`harness/enable_autonomy.py`), so modal dismissal works.
-- FL Studio CLOSED before starting (the fixtures stop a harness-started FL themselves, but refuse to kill a session they did not start).
+- macOS Accessibility and Automation consent granted to the terminal (System Settings > Privacy & Security), so modal dismissal works.
+- FL Studio CLOSED before starting. A test that finds FL running fails without touching it; the tests close only the FL they started.
 - The venv exists: `cd mcp-server && uv sync && uv pip install --python .venv/bin/python -e ..`.
 - Nothing else is using the FLMCP virtual MIDI ports.
 

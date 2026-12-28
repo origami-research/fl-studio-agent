@@ -1,25 +1,27 @@
 #!/usr/bin/env bash
 # Build the fl-studio-agent wheel from the committed tree and prove it is self-contained.
-# Usage: scripts/build-wheel.sh [--release] [--out DIR]
+# Usage: scripts/build-wheel.sh [--release|--nightly] [--out DIR]
 #
 # The version is stamped <pyproject version>+g<short commit> (--release: unstamped, for
-# PyPI), so pip never calls different code "already satisfied". Beside the wheel it writes
+# PyPI; --nightly: <next patch>.dev<date>, newer than this release and older than the next),
+# so pip never calls different code "already satisfied". Beside the wheel it writes
 # <wheel>.requirements.txt (hash-locked from uv.lock) and prints the sha256 pins
 # scripts/windows/provision.ps1 verifies; --release also copies the sdist. Nothing is uploaded.
 set -euo pipefail
 
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 release=0
+nightly=0
 out_dir="$repo_dir/dist"
 while (($#)); do
   case "$1" in
     --release) release=1; shift ;;
+    --nightly) nightly=1; shift ;;
     --out) out_dir="$2"; shift 2 ;;
-    *) echo "usage: $0 [--release] [--out DIR]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--release|--nightly] [--out DIR]" >&2; exit 2 ;;
   esac
 done
-# The Windows box venv runs this Python: python-rtmidi 1.5.8 ships no cp313
-# Windows wheel, and the box has no compiler to build one.
+# The Windows box venv runs the Python the install commands pin (scripts/install_links.py).
 box_python=3.12
 
 if [ -n "$(git -C "$repo_dir" status --porcelain --untracked-files=no)" ]; then
@@ -35,6 +37,8 @@ fi
 version="$base+g$sha"
 if [ "$release" -eq 1 ]; then
   version="$base"
+elif [ "$nightly" -eq 1 ]; then
+  version="${base%.*}.$((${base##*.} + 1)).dev$(date -u +%Y%m%d)"
 fi
 
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/fl-mcp-wheel.XXXXXX")
@@ -75,7 +79,7 @@ venv_python="$work_dir/venv/bin/python"
 "$venv_python" -m pip install --quiet --no-deps --no-index "$wheel"
 "$venv_python" -m pip check
 (cd "$work_dir" && "$work_dir/venv/bin/fl-mcp-contract" >"$work_dir/contract.json")
-(cd "$work_dir" && "$venv_python" - "$version" <<'PY'
+(cd "$work_dir" && "$venv_python" - "$version" "$base" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -84,7 +88,7 @@ from importlib.resources import files
 
 import fl_mcp
 from fl_mcp.contract import build_version
-from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION
+from fl_mcp.controller_version import CONTROLLER_BUILD, computed_build
 from fl_mcp.core.carriers import wire
 from fl_mcp.template import template_path
 
@@ -92,16 +96,16 @@ expected = sys.argv[1]
 assert version("fl-studio-agent") == fl_mcp.__version__ == build_version() == expected, fl_mcp.__version__
 assert "site-packages" in fl_mcp.__file__, f"imported from {fl_mcp.__file__}, not the installed wheel"
 # Check the installed wheel against the same committed tree we packaged.
-# Only a development wheel's local +g<commit> stamp differs by design.
+# Only the version stamped above differs by design.
 contract = json.loads(Path("contract.json").read_bytes())
 assert contract["version"] == expected
-contract["version"] = expected.partition("+")[0]
+contract["version"] = sys.argv[2]
 if contract != json.loads(Path("src/contracts/fl-mcp.json").read_bytes()):
     sys.exit("Installed wheel contract mismatch. From mcp-server, run uv run fl-mcp-contract > ../contracts/fl-mcp.json and review the diff.")
-assert CONTROLLER_PROTOCOL_VERSION
+assert computed_build() == CONTROLLER_BUILD, "From mcp-server, run uv run python -m fl_mcp.controller_version."
 assert wire.encode_message
 # Every runtime file comes from the wheel: the box has no repository checkout.
-for script in ("device_FLMCP.py", "flmcp_codec.py", "MCP Write Notes.pyscript"):
+for script in ("device_FLMCP.py", "flmcp_codec.py"):
     assert files("fl_mcp.fl_scripts").joinpath(script).is_file(), script
 assert any(p.name.endswith(".json") for p in files("fl_mcp.profiles").iterdir())
 assert distribution("fl-studio-agent").read_text("licenses/LICENSE")

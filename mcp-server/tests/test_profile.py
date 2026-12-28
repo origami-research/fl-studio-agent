@@ -89,7 +89,7 @@ def test_packaged_profile_parses(packaged_doc):
     assert profile.flp.playlist_stride == 88
     assert profile.fst.version_string == "11.5.5"
     assert "FPD_SetPlaying" in profile.push_events
-    assert profile.spool_roots == ("Piano roll scripts/FLMCP", "Piano roll scripts")
+    assert profile.spool_roots == ("Piano roll scripts/FLMCP",)
 
 
 def test_round_trip_exact():

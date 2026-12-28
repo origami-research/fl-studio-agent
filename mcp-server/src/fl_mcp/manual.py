@@ -62,6 +62,8 @@ AREAS: dict[str, tuple[str, ...]] = {
 # Members only a licensed FL can use: a trial FL cannot save. The run description lists
 # them only for a session on a licensed FL; the reference page and help() keep them.
 LICENSED_ONLY = frozenset({"fl.save"})
+# Members that always refuse and say why. No run description offers them.
+UNAVAILABLE = frozenset({"fl.undo", "fl.draft"})
 
 # What each prefix in AREAS names, and how the model writes it in a cell.
 _OWNERS: dict[str, tuple[Any, str]] = {
@@ -138,7 +140,7 @@ def _returns(entry: str) -> str:
 
 def sdk_index(fl_license: FLLicense) -> str:
     """One line per area: the call of every member in it that this FL can use."""
-    omit = () if fl_license is FLLicense.LICENSED else LICENSED_ONLY
+    omit = UNAVAILABLE if fl_license is FLLicense.LICENSED else UNAVAILABLE | LICENSED_ONLY
     lines = []
     for area, entries in AREAS.items():
         calls = [signature(e, full=False) for e in entries if e not in omit]

@@ -4,13 +4,12 @@ This is the target architecture, now reduced to its durable form. The routing do
 
 A new capability should be data dropped onto an existing pipeline, not a hand-rolled subsystem.
 
-## The five pipelines
+## The four pipelines
 
 | Pipeline | Shape | Capability adds |
 |---|---|---|
 | Codec | locate -> decode/encode -> splice -> verify-by-readback | a format schema and verifier |
 | Transport | frame -> send -> await/drain over a live carrier | a carrier only when the medium is new |
-| Router | operation + target + evidence -> first serving lane | an operation spec and capability requirement |
 | Discovery | pass spec -> issue commands -> fold evidence into profile | a pass spec |
 | Reverse | minimal pair / corpus diff / live acceptance ladder | a bounded experiment and checked-in evidence |
 
@@ -29,15 +28,12 @@ fl_mcp/
   core/
     discovery.py
     provenance.py
-    router.py
     transport.py
-  ops/
+  session/
     notes.py
-    playlist.py
-    automation.py
-    levels.py
-    mixer.py
-    params.py
+    controls.py
+    arrangement.py
+    loading.py
   fl/
     paths.py
     process.py
@@ -48,7 +44,7 @@ native/
   bridge/
 ```
 
-`flpkit` is pure file codec plus format data. `fl_mcp/core` holds feature-free pipelines. `fl_mcp/ops` says what each capability is. `fl_mcp/fl` quarantines OS/FL coupling.
+`flpkit` is pure file codec plus format data. `fl_mcp/core` holds feature-free pipelines. `fl_mcp/session` holds what the engine does in the open song. `fl_mcp/fl` quarantines OS/FL coupling.
 
 ## Bar
 

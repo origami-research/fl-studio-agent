@@ -67,6 +67,5 @@ V1's recorded plugin identity to survive its own output; a failure is the
 third-party no-go verdict, not a fallback to a guessed wrapper format.
 
 Related evidence: the existing E1 files in
-`mcp-server/tests/evidence/plugin-effect/`, the executable blocker
-`mcp-server/tests/e2e/test_plugin_state_minimal_pair.py`, and the corpus
+`mcp-server/tests/evidence/plugin-effect/`, and the corpus
 findings in [plugin-channel-state-flp-re-2026-08-31.md](plugin-channel-state-flp-re-2026-08-31.md).

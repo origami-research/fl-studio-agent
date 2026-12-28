@@ -28,7 +28,7 @@ From a PowerShell prompt on Windows, run:
 ```powershell
 bash native/scripts/fetch_sdk.sh
 cmake -S native -B native/build-windows -G "Visual Studio 17 2022" -A x64
-cmake --build native/build-windows --config Release --target bridge bridge_core_test bridge_abi_test bridge_events_test bridge_gui_test
+cmake --build native/build-windows --config Release --target bridge bridge_core_test bridge_files_test bridge_song_file_test bridge_abi_test bridge_events_test bridge_gui_test
 ctest --test-dir native/build-windows -C Release --output-on-failure
 Get-Item 'native/build-windows/Release/FL MCP Bridge_x64.dll'
 ```
@@ -36,11 +36,9 @@ Get-Item 'native/build-windows/Release/FL MCP Bridge_x64.dll'
 `bridge_abi_check` uses the FPC-shaped mock on Windows. The Mach-O vtable
 reader remains a macOS check because it reads Mach-O symbol layout.
 
-Windows builds `bridge_discover_windows.cpp`, a documented discovery stub.
-`wp_getters`, `wp_timing`, `wp_target`, and `wp_sweep` are unavailable and
-make no dispatcher calls. The stub provides an empty getter table and the
-portable target-key helper so the shared mock-host test links; the mmap-backed
-capture and the measured Free Pascal/Mach-O discovery path remain macOS-only.
+No Bridge that ships has the `wp_*` discovery passes. `FL_LAB_DISCOVERY` builds
+them into one for a throwaway FL, on macOS only: the mmap-backed capture and the
+Free Pascal/Mach-O path were measured there.
 
 No feature code may select an OS, construct a platform socket, invoke an FL executable, or enumerate processes after this boundary exists.
 
@@ -79,9 +77,8 @@ Lockfile wheel names are packaging metadata rather than platform behavior, and a
 | `mcp-server/src/fl_mcp/fl/paths.py:70-80` | Adds a Windows OneDrive Image-Line settings candidate. | FL discovery. |
 | `mcp-server/src/fl_mcp/fl/paths.py:92-103` | Selects app-data roots for macOS, Windows, and other POSIX systems. | FL discovery. |
 | `mcp-server/src/fl_mcp/fl/process.py:1-155` | Reads a macOS `Info.plist`, falls back to `OsxFL`, uses `pgrep` plus signals, and has Windows `tasklist`, `taskkill`, and `Popen` branches. | Process sweep and FL discovery. |
-| `mcp-server/src/fl_mcp/session/lifecycle.py:9,28-35` | Calls global running and kill helpers during controlled reload. | Process sweep consumer that must remain carrier-blind. |
 | `mcp-server/src/fl_mcp/session/link.py:14,118` | Uses the running-process predicate for control recovery. | Process sweep consumer. |
-| `mcp-server/src/fl_mcp/session/notes.py:36,198` | Uses the running-process predicate before a file-lane reload. | Process sweep consumer. |
+| `mcp-server/src/fl_mcp/session/notes.py:36,198` | Uses the running-process predicate to tell a missed Bridge reply from a closed FL. | Process sweep consumer. |
 | `mcp-server/src/fl_mcp/session/state.py:11,131` | Uses the running-process predicate to classify session state. | Process sweep consumer. |
 | `mcp-server/src/fl_mcp/dev_session.py:24,107,155` | Launches a marked FL process and kills that confirmed PID. | Process sweep and FL discovery consumer. |
 | `mcp-server/src/fl_mcp/session/controls.py:20-21,75-83` | Constructs `<app>/Contents/MacOS/<executable> -R <project>` for a blocking renderer. | Render command. |
@@ -97,14 +94,6 @@ Lockfile wheel names are packaging metadata rather than platform behavior, and a
 | `mcp-server/src/fl_mcp/make_agent_project.py:22-47` | Locates templates at `Contents/Resources/FL/Data/Templates`. | FL discovery. |
 | `mcp-server/src/fl_mcp/core/provenance.py:72` | Records `OsxFL -R` as the evidence source for full-mix render. | Render provenance that must become platform-specific evidence. |
 | `mcp-server/src/fl_mcp/fl_scripts/device_FLMCP.py:278` | Carries a hardcoded macOS MCP tool path for an in-FL diagnostic. | FL discovery and controller diagnostics. |
-| `harness/flctl.py:39-77` | Detects `/Applications` and uses broad `pgrep -f` process handling. | Historical macOS harness process sweep and discovery. |
-| `harness/trigger.py:47-82` | Uses Apple events and `pgrep -f` to trigger FL. | macOS-only harness outside the engine. |
-| `harness/enable_autonomy.py:29-49` | Opens Apple privacy preference URLs and requests Apple-event permission. | macOS-only harness outside the engine. |
-| `harness/bootstrap.py:33-43` and `harness/setup_fl.py:40-117` | Assume bundle resource paths, dylib names, and macOS library-validation behavior. | Bridge installation and development harness. |
-| `tools/fl_harness.py:20,31,111,188` | Requires macOS accessibility, names `OsxFL`, uses `pgrep`, and writes `/tmp` evidence. | macOS-only UI harness. |
-| `experiments/_guard.py:14` | Identifies FL as `OsxFL`. | Historical macOS experiment helper. |
-| `experiments/e4_render_cli.py:1-71` | Proves macOS `-R`, finds `Contents/MacOS`, and uses broad `pkill`. | Render evidence and superseded process handling. |
-| `experiments/README.md:17` | Records the `OsxFL -R` macOS render result. | Render evidence. |
 | `native/CMakeLists.txt:30-46` | Sets universal macOS architectures and selects macOS or Windows bridge leaves. | Native bridge build target. |
 | `native/CMakeLists.txt:92-108` | Builds one bridge target and assigns `.dylib` or `.dll`. | Native bridge build target. |
 | `native/CMakeLists.txt:146-160` | Links the GUI test to CoreFoundation only on Apple. | Native GUI-thread seam. |
@@ -112,7 +101,6 @@ Lockfile wheel names are packaging metadata rather than platform behavior, and a
 | `native/bridge/src/bridge_gui.cpp:6-45` | Imports libdispatch and pthread, then uses the Cocoa main queue on Apple. | Native GUI-thread marshalling seam that needs a Windows implementation or an explicit unsupported operation. |
 | `native/bridge/tests/bridge_gui_test.cpp:18-64` | Imports CoreFoundation and pthread to drain the macOS main queue. | Native GUI-thread test. |
 | `native/bridge/src/bridge_discover.cpp:3-4` | Imports `mmap` and `unistd` for macOS reverse-engineering passes. | Native macOS ABI discovery. |
-| `native/bridge/src/bridge_discover_windows.cpp:1-15` | Fails discovery operations closed on Windows rather than guessing a dispatcher ABI. | Native Windows safety seam. |
 | `native/bridge/src/bridge_udp_windows.cpp:1-31` | Fails UDP startup closed so the Windows bridge uses the spool. | Native Windows safety seam. |
 | `native/bridge/src/bridge_udp.cpp:7` and `native/bridge/src/bridge*.cpp:43-46` | Use POSIX `unistd` and `sys/stat` APIs in macOS bridge code. | Native filesystem and socket portability work. |
 | `native/bridge/tests/bridge_core_test.cpp:11-12`, `bridge_events_test.cpp:7-8`, and `bridge_udp_test.cpp:11-12` | Import POSIX filesystem headers and use `/tmp` test fixtures. | Native test portability work. |
@@ -122,13 +110,12 @@ Lockfile wheel names are packaging metadata rather than platform behavior, and a
 | `native/bridge/WINDOWS.md:1-67` | Documents a DLL build, private SDK, spool-first validation, and deferred capture. | Existing Windows bridge rollout record. |
 | `.github/workflows/ci.yml:1-21` | Runs only the Python fake-FL suite on Ubuntu and has no native build matrix. | CI gap. |
 | `README.md:10,47-55` and `SETUP.md:5` | Describe macOS support and current Windows limits. | Product and onboarding documentation. |
-| `docs/03-protocols.md:15-27,99-101` | States CoreMIDI virtual-port creation and a Windows loopback-driver or MIDI Services alternative. | MIDI wire factory and spool portability. |
-| `docs/04-native-plugin.md:33-40,130`, `docs/12-fl2026-native-surface.md`, and `docs/25-fl-capability-catalog.md:39,135,202,281` | Record macOS plugin paths, signing, ABI facts, CoreMIDI assumption, and render evidence. | Native ABI, MIDI, bridge install, and render evidence. |
-| `docs/14-spool-first-verdict.md`, `docs/21-v2-rewrite-spec.md`, `docs/24-coverage-map.md`, `docs/26-master-plan.md`, and `docs/34-per-session-control.md` | Specify macOS spool, bundle, live-host, and Unix-broker behavior. | Historical architecture records that need link-level follow-up, not compatibility code. |
+| `docs/12-fl2026-native-surface.md`, and `docs/25-fl-capability-catalog.md:39,135,202,281` | Record macOS plugin paths, signing, ABI facts, CoreMIDI assumption, and render evidence. | Native ABI, MIDI, bridge install, and render evidence. |
+| `docs/21-v2-rewrite-spec.md`, `docs/24-coverage-map.md`, `docs/26-master-plan.md`, and `docs/34-per-session-control.md` | Specify macOS spool, bundle, live-host, and Unix-broker behavior. | Historical architecture records that need link-level follow-up, not compatibility code. |
 | `docs/research/save-render-api-2026-09-01.md:15,95-109` | Distinguishes the macOS `-R` evidence from the reported Windows `/R` and `/Ewav` form. | Render command evidence. |
 | `docs/research/r4-streamline-and-audit.md:269-275` and `MERGE_NOTES.md:96,114,133,147` | Preserve the refuted broad-`pkill` and duplicate-process-probe history plus the rtmidi broker decision. | Process-sweep and MIDI design history. |
 | `docs/research/insights-2026-08-31.md:33-35`, `docs/research/r3-tier2-production.md:67`, `RUNBOOK_E2E.md`, and `PR_LOG_HANDOFF.md` | Refer to macOS render evidence, streaming, and dylib-based ABI discovery. | Evidence and operations records. |
-| `native/probe/PROBE_FINDINGS.md`, `native/probe/PROBE_VERDICT_2026-08-30.md`, `native/bridge/BRIDGE_FINDINGS.md`, `RUNBOOK_BRIDGE_UDP.md`, `RUNBOOK_BRIDGE_V2.md`, `RUNBOOK_BRIDGE_V3.md`, and `RUNBOOK_DISCOVERY.md` | Contain macOS-only binary, Cocoa, `lipo`, `otool`, `/tmp`, and kill-runbook evidence. | Historical native ABI evidence, intentionally retained and labeled macOS-specific. |
+| `native/probe/PROBE_FINDINGS.md`, `native/probe/PROBE_VERDICT_2026-08-30.md`, `native/bridge/BRIDGE_FINDINGS.md`, `RUNBOOK_BRIDGE_UDP.md`, `RUNBOOK_BRIDGE_V3.md`, and `RUNBOOK_DISCOVERY.md` | Contain macOS-only binary, Cocoa, `lipo`, `otool`, `/tmp`, and kill-runbook evidence. | Historical native ABI evidence, intentionally retained and labeled macOS-specific. |
 
 ## Boundary design
 
@@ -143,7 +130,7 @@ class Platform(Protocol):
     def kernel_launcher(self) -> Launcher: ...
 ```
 
-`kernel_launcher()` starts the `run` kernel and each workspace tool call: an AppContainer on Windows, a plain subprocess on macOS ([38](38-python-kernel.md), [39](39-workspace-tools.md)).
+`kernel_launcher()` starts the `run` kernel an AppContainer on Windows, a plain subprocess on macOS ([38](38-python-kernel.md)).
 
 `BrokerEndpoint` is one immutable TCP-loopback value object for every platform: `host="127.0.0.1"`, ephemeral `port`, 128-bit `token`, and `port_file` for discovery. It owns bind, connect, stale-endpoint cleanup, and its identifier, so neither broker side imports `AF_UNIX`. This is the existing proven pattern in `core/carriers/udp.py` and `bridge_udp.json`: one code path, no 104-character socket-path limit, and no Node pipe semantics to preserve because the broker is Python-only. Delete the AF_UNIX endpoint rather than retaining it beside a named pipe. Named pipes are not a target.
 
@@ -195,7 +182,7 @@ Keep one `bridge` target named `FL MCP Bridge_x64` with no prefix, producing `.d
 
 Keep the portable spool executor, command ledger, note conversion, JSON protocol, and SDK headers common to both artifacts.
 
-Keep macOS Free Pascal dispatcher discovery, Mach-O scraper evidence, and live UDP disabled on Windows until independently proven there, as `bridge_discover_windows.cpp` and `bridge_udp_windows.cpp` already do. Windows is spool-first.
+Keep macOS Free Pascal dispatcher discovery, Mach-O scraper evidence, and live UDP off Windows until independently proven there; `bridge_udp_windows.cpp` does that for UDP. Windows is spool-first.
 
 Replace direct POSIX includes in portable bridge and test sources with a small filesystem and temporary-directory adapter, so the core and its unit tests compile under MSVC.
 
@@ -314,12 +301,13 @@ The wheel carries every runtime file: the controller script and its wire codec a
 The runtime closure has no git or direct references; `flpkit==0.9.0` comes from PyPI.
 The repo-root `harness` package is not part of the runtime.
 
-The engine venv uses CPython 3.12, not the box's 3.13.
-`python-rtmidi` 1.5.8, the latest release, ships no cp313 Windows wheel, and a box has no compiler to build one.
+The engine venv uses CPython 3.12, the Python the install commands pin, not the box's 3.13.
 `scripts/build-wheel.sh` fails if the Windows closure stops resolving to binary wheels for 3.12.
 
 The MIDI carrier is loopMIDI.
-RtMidi's WinMM backend lists every port as `<name> <index>`, so the engine matches `FLMCP Req 0` as `FLMCP Req`, and refuses a missing or duplicated port.
+The engine opens the ports with Windows' own MIDI calls (`core/carriers/winmm.py`), by exact name, and refuses a missing or duplicated port.
+It does not use `python-rtmidi` there. RtMidi has Windows call it for each message, and closing the port can wait for that call while the call waits for the close. With messages arriving, that stopped the process for good about once in 60 closes with a Python callback and once in 100 without one.
+On a Mac the engine reads RtMidi's queue and gives it no Python callback: with one, closing froze there too.
 loopMIDI ports belong to the user session and exist only while loopMIDI runs there.
 loopMIDI has no command-line port creation; it recreates its ports from `HKCU\Software\Tobias Erichsen\loopMIDI` at start, so a captured `reg export` of that key provisions them.
 
@@ -337,9 +325,9 @@ The result is `C:\FLMCP\install-result.json` (schema `flmcp-box-install/1`: per-
 ### Single-session defaults
 
 A box runs one FL, started by the console session without `FLMCP_*` variables.
-Without `FLMCP_SPOOL_ROOT` the engine and the Bridge both use `Documents\Image-Line\FL Studio\Settings\Piano roll scripts\FLMCP` (then its parent), so they agree as long as both run as the FL user.
+Without `FLMCP_SPOOL_ROOT` the engine and the Bridge both use `Documents\Image-Line\FL Studio\Settings\Piano roll scripts\FLMCP\<FL process id>`, so they agree as long as both run as the FL user.
 The Windows Bridge has UDP disabled, so it publishes no `bridge_udp.json` and every Bridge command rides the file spool.
-Without `FLMCP_AGENT_PROJECT` the engine's project is `Documents\Image-Line\FL Studio\Projects\FLMCP Agent.flp` when that file exists.
+The engine's project is the file FL has open, which the Bridge's heartbeat names (`song_file=`). Until the Bridge has seen it, the engine finds a file to read by the song's name (`project_file=`) in FL's Projects folder or among Windows' recently opened files. `FLMCP_AGENT_PROJECT` is the file an app means. It is never taken for the open one.
 The engine uses the per-machine MIDI wire directly, not the session broker.
 
 FL must have the Bridge loaded, and the packaged template carries it as the last Master insert effect.
@@ -361,9 +349,8 @@ A trial FL cannot reopen a project it saved, and it answers Save with a modal Bu
 | Where the engine needs FL to save or open a .flp | Code | Trial |
 | --- | --- | --- |
 | FL launch on the agent project (box install, `fl-mcp-dev-session`) | `fl.process.launch_fl` | Works: the file is a fresh copy of the licensed-authored template, never saved by the trial. |
-| File-lane reload after a project-file edit: note writes whose target channel the live Bridge cannot verify | `FLSession._reload_fl`, `lifecycle.reload_fl` | Refused: it kills FL and reopens a file the trial may have saved. |
 | `render_wav` (play the live arrangement once while the Bridge captures) | `controls.render_wav` | Works: it saves nothing, and its length is read live (`controls.live_arrangement_span`). |
-| Bridge note results (save, then parse the saved file) | `BridgeLane._saved_state` | `save_project` is never attempted; the Bridge acknowledgement confirms the write and the session records it. |
+| Bridge note results (save, then parse the saved file) | `NoteWriter._saved_state` | `save_project` is never attempted; the Bridge acknowledgement confirms the write and the session records it. |
 
 Live lanes need no file: control-wire tempo, channel levels, plugin parameters, transport, and Bridge note writes work the same in trial.
 Reads are FL's live answer or an error (0.1.15); only what FL cannot report (notes nobody wrote this session, the playlist's clips, automation clips, the project's notes) comes from the song FL opened, with this session's edits.

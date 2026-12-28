@@ -1,7 +1,6 @@
 """SpoolCarrier: the file-mailbox framing against a tmp_path root.
 
-The consumer side (the piano-roll pyscript) is exercised separately in
-test_pyscript.py under the FL sandbox emulation; here we prove the carrier
+Here we prove the carrier
 half: atomic sequenced files, queue upkeep, honest timeouts, tombstoned
 cancellations. Validation and id allocation belong to Transport
 (test_transport.py) - a carrier only moves already-built commands.
@@ -9,20 +8,16 @@ cancellations. Validation and id allocation belong to Transport
 
 from __future__ import annotations
 
-import json
-import logging
 import threading
 from pathlib import Path
 
 import pytest
 
+from fl_mcp.core import shared_file
 from fl_mcp.core.carriers.spool import (
     SpoolCarrier,
     SpoolUnavailable,
-    read_json,
-    resume_next_id,
     spool_roots,
-    write_json_atomic,
 )
 from fl_mcp.errors import ToolError
 from fl_mcp.schemas import SpoolCommand
@@ -30,11 +25,12 @@ from fl_mcp.schemas import SpoolCommand
 
 def make_carrier(tmp_path) -> tuple[SpoolCarrier, Path]:
     root = tmp_path / "spoolroot"
-    return SpoolCarrier(root), root
+    root.mkdir()
+    return SpoolCarrier(lambda: [root]), root
 
 
 def queue_ids(root) -> list[int]:
-    payload = read_json(root / "commands" / "queue.json")
+    payload = shared_file.read_object(root / "commands" / "queue.json")
     return (payload or {}).get("ids", [])
 
 
@@ -48,7 +44,7 @@ def test_send_writes_the_command_file_and_queues_it(tmp_path):
     carrier, root = make_carrier(tmp_path)
     carrier.send(CMD)
 
-    on_disk = read_json(root / "commands" / "000001.json")
+    on_disk = shared_file.read_object(root / "commands" / "000001.json")
     assert on_disk["op"] == "add_notes"
     assert on_disk["proto"] == 2
     assert on_disk["args"] == CMD.args
@@ -59,7 +55,7 @@ def test_send_without_any_root_raises(tmp_path, monkeypatch):
     # An empty machine: no FL settings tree anywhere under HOME.
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     with pytest.raises(SpoolUnavailable, match="settings folder"):
-        SpoolCarrier().send(CMD)
+        SpoolCarrier(spool_roots).send(CMD)
 
 
 def test_spool_root_environment_override_is_the_only_session_root(tmp_path, monkeypatch):
@@ -84,7 +80,7 @@ def test_is_live_always_the_base_medium(tmp_path):
 def test_await_returns_consumer_response_and_prunes_queue(tmp_path):
     carrier, root = make_carrier(tmp_path)
     carrier.send(CMD)
-    write_json_atomic(
+    shared_file.write_object(
         root / "responses" / f"{CMD.id:06d}.json",
         {"id": CMD.id, "ok": True, "op": "add_notes", "notes_written": 1},
     )
@@ -101,7 +97,7 @@ def test_await_wakes_while_polling(tmp_path):
     carrier.send(cmd)
 
     def respond_later() -> None:
-        write_json_atomic(
+        shared_file.write_object(
             root / "responses" / f"{cmd.id:06d}.json",
             {"id": cmd.id, "ok": True, "op": "ping"},
         )
@@ -122,11 +118,11 @@ def test_timeout_cancels_the_command_then_raises(tmp_path):
         carrier.await_response(CMD.id, timeout=0.05)
 
     assert excinfo.value.category == "note_plane_unavailable"
-    assert excinfo.value.retryable is True
+    assert excinfo.value.retryable is False
     assert "confirm" in excinfo.value.message and "Check what changed" in excinfo.value.fix
     # A late manual trigger must find a tombstone, not the command: the tool
     # already reported this write as failed.
-    on_disk = read_json(root / "commands" / f"{CMD.id:06d}.json")
+    on_disk = shared_file.read_object(root / "commands" / f"{CMD.id:06d}.json")
     assert on_disk == {"consumed": True, "id": CMD.id}
     assert queue_ids(root) == []
 
@@ -134,54 +130,25 @@ def test_timeout_cancels_the_command_then_raises(tmp_path):
 # -- helpers --------------------------------------------------------------------
 
 
-def test_resume_next_id_covers_files_queue_and_ledger(tmp_path):
-    root = tmp_path / "spoolroot"
-    carrier = SpoolCarrier(root)
-    carrier.send(SpoolCommand(id=2, op="ping", args={}))
-    assert resume_next_id([root]) == 3
-
-    # The ledger alone must also advance the counter: the consumer refuses ids
-    # it has already applied, even when the server's own files are gone.
-    write_json_atomic(root / "consumed.json", {"ids": [41]})
-    assert resume_next_id([root]) == 42
-
-
-def test_read_json_missing_is_none_silently(tmp_path, caplog):
-    with caplog.at_level(logging.ERROR):
-        assert read_json(tmp_path / "nope.json") is None
-    assert not caplog.records
-
-
-def test_read_json_corruption_is_logged_never_empty(tmp_path, caplog):
-    torn = tmp_path / "consumed.json"
-    torn.write_text("{not json", encoding="utf-8")
-    with caplog.at_level(logging.ERROR):
-        assert read_json(torn) is None
-    assert any("refusing" in r.getMessage() for r in caplog.records)
-
-
-def test_read_json_wrong_shape_is_logged_never_empty(tmp_path, caplog):
-    wrong = tmp_path / "queue.json"
-    wrong.write_text("[]", encoding="utf-8")
-    with caplog.at_level(logging.ERROR):
-        assert read_json(wrong) is None
-    assert any("invalid shape" in r.getMessage() for r in caplog.records)
-
-
-def test_send_recovers_from_malformed_queue_shape(tmp_path, caplog):
+def test_a_queue_that_cannot_be_read_is_never_taken_as_empty(tmp_path):
     carrier, root = make_carrier(tmp_path)
-    write_json_atomic(root / "commands" / "queue.json", {"ids": [99]})
+    (root / "commands").mkdir(exist_ok=True)
     (root / "commands" / "queue.json").write_text("[]", encoding="utf-8")
 
-    with caplog.at_level(logging.ERROR):
+    with pytest.raises(SpoolUnavailable, match=r"queue\.json"):
         carrier.send(CMD)
 
-    assert queue_ids(root) == [1]
-    assert any("invalid shape" in r.getMessage() for r in caplog.records)
+    assert (root / "commands" / "queue.json").read_text(encoding="utf-8") == "[]"
 
 
-def test_write_json_atomic_leaves_no_temp_files(tmp_path):
-    target = tmp_path / "deep" / "cmd.json"
-    write_json_atomic(target, {"id": 1})
-    assert json.loads(target.read_text(encoding="utf-8")) == {"id": 1}
-    assert [p.name for p in target.parent.iterdir()] == ["cmd.json"]
+def test_a_reply_that_cannot_be_read_withdraws_the_command(tmp_path):
+    carrier, root = make_carrier(tmp_path)
+    carrier.send(CMD)
+    (root / "responses").mkdir(exist_ok=True)
+    (root / "responses" / f"{CMD.id:06d}.json").write_text("{torn", encoding="utf-8")
+
+    with pytest.raises(shared_file.Unreadable):
+        carrier.await_response(CMD.id, 1.0)
+
+    assert queue_ids(root) == []
+    assert shared_file.read_object(root / "commands" / f"{CMD.id:06d}.json") == {"consumed": True, "id": CMD.id}

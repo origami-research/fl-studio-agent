@@ -27,6 +27,18 @@ inline std::string Environment(const char *name) {
 #endif
 }
 
+#if defined(_WIN32)
+// "" when the name is not text: Windows allows half of a UTF-16 pair in one.
+inline std::string Utf8(const std::wstring &name) {
+  const auto convert = [&](char *to, int room) {
+    return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()), to, room, nullptr, nullptr);
+  };
+  std::string text(static_cast<std::size_t>(convert(nullptr, 0)), '\0');
+  convert(text.data(), static_cast<int>(text.size()));
+  return text;
+}
+#endif
+
 inline std::filesystem::path Native(const std::string &utf8) {
   auto path = std::filesystem::u8path(utf8);
 #if defined(_WIN32)

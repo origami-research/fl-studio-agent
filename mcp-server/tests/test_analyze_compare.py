@@ -163,7 +163,7 @@ def test_analyze_reads_per_bar_levels_from_render_span_and_ignores_capture_tail(
     render = Render.of(
         RenderReceipt(
             path=wav_path,
-            span=RenderSpan(source="song", start_bar=1, beats=16.0, tempo_bpm=120.0, seconds=8.0),
+            span=RenderSpan(source="song", start_bar=1, bars=4, beats=16.0, tempo_bpm=120.0, seconds=8.0),
         )
     )
 

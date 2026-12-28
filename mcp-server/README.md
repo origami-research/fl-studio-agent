@@ -7,7 +7,7 @@
 - **Find online effects** with `fl.search_sfx`. A search sends the name to Myinstants or Wikimedia Commons. Only selected recordings download. Sample banks keep source information for review. Check usage rights before sharing.
 - **Compose & arrange (`fl.pattern`, `fl.playlist.place`):** Write piano-roll notes and patterns, arrange clips on the playlist, and place audio clips or tempo-stretched loops.
 - **Build & mix (`fl.channels.add`, `fl.mixer`, `fl.pattern(...).automate`):** Add instrument and sampler channels, load presets and samples, route mixer tracks, set levels, sends, and effects, and automate parameters.
-- **Split stems, listen & iterate (`fl.separate`, `fl.render`, `fl.undo`, `fl.draft`):** Split any audio into 4 stems — vocals, drums, bass, other — check live mixer meters, render mixes or stems, and undo or draft safely.
+- **Split stems, listen & iterate (`fl.separate`, `fl.render`, `fl.listen`):** Split any audio into 4 stems — vocals, drums, bass, other — check live mixer meters, render mixes or stems, and compare a render before and after an edit.
 
 Source, docs, and the native Bridge plugin: https://github.com/origami-research/fl-studio-agent
 
@@ -72,8 +72,8 @@ It prompts for Administrator privileges if needed (approve under your own Window
 
 ### Start producing
 
-1. **Open `FLMCP Agent.flp` in FL Studio**: File > Open in `Documents/Image-Line/FL Studio/Projects` (macOS: `open "$HOME/Documents/Image-Line/FL Studio/Projects/FLMCP Agent.flp"`).
-   It carries the Bridge on its Master insert; in any other song there is no Bridge running, so notes and `render` are refused.
+1. **Open FL Studio** with any song, before or after your MCP client.
+   The Bridge is added to a free Master effect slot the first time your assistant edits the song. Your song is not saved or reopened.
 2. **Start (or restart) your MCP client** — **Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Cursor**, **VS Code**, and **Windsurf** are configured automatically by `fl-mcp-install` (`--no-clients` skips that step), and **Conductor** automatically inherits your Claude Code (`~/.claude.json`) and Codex (`~/.codex/config.toml`) setup — or configure a client manually below, and ask for "a 4-bar chord loop in A minor".
 
 <details>
@@ -254,9 +254,9 @@ Run the doctor while FL Studio is open:
 uvx --python 3.12 --from fl-studio-agent fl-mcp-doctor
 ```
 
-It prints one JSON report of the control plane (controller script and MIDI ports), the note plane (the Bridge), and the agent project.
-Its `status` is `ok` only when all of them are connected, and `not_ready` otherwise, with a `fix` for each one that is not.
-The usual fixes: open `FLMCP Agent.flp` in FL Studio before your client starts the server (the doctor reports no running Bridge when another song is open, and rerunning `fl-mcp-install` when none is installed); after an upgrade rerun `uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install` and restart FL and your client (until then the server refuses a stale controller and says so); on Windows, keep loopMIDI running with both ports.
+It prints one JSON report of the control plane (controller script and MIDI ports), the note plane (the Bridge), and the open song's file.
+Its `status` is `ok` only when the first two are connected, and `not_ready` otherwise, with a `fix` for each one that is not. A song that was never saved has no file: it can be edited and heard, and notes the assistant did not write become readable once you save it in a licensed FL Studio (the trial scrambles the songs it saves).
+The usual fixes: run `fl-mcp-doctor --connect`, which also adds the Bridge to the open song; free one effect slot if Master is full; after an upgrade rerun `uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install` and restart FL and your client (until then the server refuses a stale controller and says so); on Windows, keep loopMIDI running with both ports.
 Using the FL Studio trial? Set `FLMCP_FL_LICENSE=trial` in the server's `env`, and answer **No** when FL asks to save `FLMCP Agent.flp`: the trial cannot reopen a song it saved. If it was saved, delete it and rerun `fl-mcp-install`, which creates it again.
 If something failed earlier, the report's `logs` names the folder of the engine's logs, each named by its start time and kept on your computer for 14 days. Reporting a bug? Attach the newest `server` log after checking it: it can name your files, channels and presets.
 `uvx --python 3.12 fl-studio-agent --version` prints the installed version.
@@ -264,5 +264,5 @@ If something failed earlier, the report's `logs` names the folder of the engine'
 
 ## Tools
 
-One tool, `run`: Python against the live FL session through the `fl` object (sound search, channels and presets, notes and tempo-stretched playlist audio, mixer routing/sends/effects/automation, 4-stem separation, live meters, renders, undo and drafts), with numpy, scipy, librosa and matplotlib installed. Its description is the short manual; `help(fl.x)` and `fl.guide()` in `run` give the detail.
+One tool, `run`: Python against the live FL session through the `fl` object (sound search, channels and presets, notes and tempo-stretched playlist audio, mixer routing/sends/effects/automation, 4-stem separation, live meters, renders), with numpy, scipy, librosa and matplotlib installed. Its description is the short manual; `help(fl.x)` and `fl.guide()` in `run` give the detail.
 The full description is in the [repository README](https://github.com/origami-research/fl-studio-agent#tools).

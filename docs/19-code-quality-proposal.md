@@ -187,7 +187,7 @@ Four boundaries claim success they never verified:
 | `flp_writer.py:write_notes` | docstring says "re-reads the saved file" | returns `len(blob)//NOTE_SIZE` (intended count), never re-parses. `set_tempo`/`set_channel_levels` in the *same file* do re-parse - `write_notes` is the gap. |
 | `server.py:set_tempo` (live) | `"tempo": bpm` applied | reports the *requested* bpm; never reads `mixer.getCurrentTempo()` back, though `_hello_fields` already calls it. |
 | `server.py:set_channel_mix` | one clean `"applied"` | if live volume lands but live pan fails, it falls through to a file-rewrite + FL reload that *discards* the live volume - partial edit silently blown away. |
-| `MCP Write Notes.pyscript:_consumed_ids` | anti-replay ledger | on a corrupt/torn `consumed.json` it `except: pass` → treats it as empty → **replays** an already-applied `add_notes`/`clear_notes` (duplicate notes). |
+| hand-run note script `_consumed_ids` | anti-replay ledger | on a corrupt/torn `consumed.json` it `except: pass` → treats it as empty → **replays** an already-applied `add_notes`/`clear_notes` (duplicate notes). |
 
 **Fix (principle):** a boundary either reads back and reports the *confirmed*
 state, or returns a typed result naming what actually happened and which backend

@@ -57,18 +57,58 @@
 
 namespace bridge_gui {
 
-// True when the caller is FL's GUI thread. On macOS that is the process main
-// thread: every Cocoa/AppKit app runs its UI there, and FL 2026 is no
-// exception.
+// True only when the caller is known to be FL's GUI thread. On macOS that is the process main
+// thread, where every Cocoa/AppKit app runs its UI. On Windows it is the thread that owns FL's
+// main window. A window of the caller's own says nothing; without FL's, false.
 bool OnGuiThread();
 
-// Run `fn` on the GUI thread: inline when already there, otherwise queued onto
-// the main run loop and run at its next pass. Never blocks the caller - a
+// Run `fn` on the GUI thread: inline when already there, otherwise on macOS queued
+// onto the main run loop and run at its next pass. Never blocks the caller - a
 // mixer-thread tick hands the work over and returns immediately, which is the
-// whole point (an audio callback must not wait on the UI).
+// whole point (an audio callback must not wait on the UI). Elsewhere there is
+// no queue: off the GUI thread `fn` does not run and the answer is false; the
+// next tick asks again.
 //
 // `fn` must own everything it touches (the Bridge passes a shared_ptr copy) -
 // it can outlive the plugin instance that queued it.
-void RunOnGuiThread(std::function<void()> fn);
+bool RunOnGuiThread(std::function<void()> fn);
+
+// The moments that decide whether a key or a click can have changed the song around an edit. FL
+// tells its script of a change only some milliseconds later, and a busy FL handles input late, so
+// input counts from a little before the edit: from before FL last stopped answering, if that was
+// only just now. Times are monotonic nanoseconds. Pure arithmetic, apart from the system.
+class InputWindow {
+ public:
+  static constexpr long long kSettle = 500'000'000;  // several of FL's idle rounds (about 50 to 100 ms each)
+  static constexpr long long kBusy = 250'000'000;    // a longer gap between two idle rounds: FL was busy
+  void Idle(long long now);          // each of FL's idle rounds
+  void Open(long long now);          // an edit is about to run
+  long long since() const { return since_; }
+
+ private:
+  long long last_idle_ = 0, busy_from_ = 0, busy_to_ = 0, since_ = 0;
+};
+
+// Whether FL had a key, mouse button or wheel around an edit: one more reason for the script not to
+// undo that edit. No input is no evidence that the last change in FL is the script's own. Keeps
+// only the time of the latest one, in memory; never which key. GUI thread only.
+//
+// Windows: each such message FL takes off its queue, seen by a hook on FL's own thread, so input
+// that waited through an edit counts when FL handles it. macOS: each press the window server
+// counted while FL was in front, whether or not FL has handled it.
+// Neither sees a MIDI controller, automation or another program that changes the song.
+class InputWatch {
+ public:
+  InputWatch();
+  ~InputWatch();
+  InputWatch(const InputWatch &) = delete;
+  InputWatch &operator=(const InputWatch &) = delete;
+  void Idle(long long now);
+  // Whether FL may have had input since then. True when input cannot be watched.
+  bool Any(long long since, long long now) const;
+
+ private:
+  long long in_front_ = 0;  // macOS: when FL was last in front
+};
 
 }  // namespace bridge_gui

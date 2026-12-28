@@ -59,10 +59,10 @@ the installed FL copy, preserving this layout:
 
 `Plugin.nfo` contains `ps_Vendorname=FL MCP`. Restart FL, insert the effect on
 any mixer track, and issue a spool `ping` before a note write. A successful
-ping creates `bridge_heartbeat.txt` in the selected spool root. Set
+ping creates `bridge_heartbeat.txt` in `<spool root>\\<FL process id>`. Set
 `FLMCP_SPOOL_ROOT` in the FL process environment before launch to isolate a
 session; otherwise the bridge uses `%USERPROFILE%\\Documents\\Image-Line\\FL
-Studio\\Settings\\Piano roll scripts\\FLMCP` and its parent fallback.
+Studio\\Settings\\Piano roll scripts\\FLMCP`.
 
 For the first live Windows validation, prove: DLL loads, heartbeat appears, ping is
 acknowledged, and a concrete pattern/channel note write reads back from FL.

@@ -1,34 +1,32 @@
 """The wire link and the session factory: hello/ping liveness, hot-plug
-self-heal, settle, reload reconnect, and create_session."""
+self-heal, and create_session."""
 
 from __future__ import annotations
 
 import ast
-import shutil
 from itertools import product
 from pathlib import Path
 from typing import Any
 
 import pytest
 from session_fakes import (
-    FIVE_CHANNEL_PROJECT,
     HELLO,
-    NOTES,
-    TARGET,
+    NOW,
     FakeControl,
     FakePlatform,
     FakeSpool,
+    linked,
     live_untargeted_bridge,
     make_session,
+    unproved,
 )
 
-from fl_mcp import errors, flp
-from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION
+from fl_mcp import __version__, errors
+from fl_mcp.controller_version import CONTROLLER_BUILD, CONTROLLER_PROTOCOL_VERSION
+from fl_mcp.core.carriers.wire import ControlUnavailable
 from fl_mcp.schemas import ControlResponse, SpoolResponse
 from fl_mcp.session import FLSession, create_session
-from fl_mcp.session import detect as detect_mod
 from fl_mcp.session import facade as facade_mod
-from fl_mcp.session import lifecycle as lifecycle_mod
 from fl_mcp.session import link as link_mod
 from fl_mcp.session.link import ControlLink
 
@@ -61,7 +59,8 @@ def test_create_session_is_the_factory(monkeypatch):
     fake = FakeControl(hello=HELLO)
     session = create_session(platform=FakePlatform(fake))
     assert isinstance(session, FLSession)
-    assert session.control is fake
+    assert session.control is None, "the wire opens when something first needs it"
+    assert session.link.wire() is fake
     assert "/" not in session.store.project_key
 
 
@@ -72,11 +71,11 @@ class _TwoControlPlatform(FakePlatform):
         super().__init__(first)
         self._queue = [first, then]
 
-    def control_factory(self):
+    def control_factory(self, root=None):
         return lambda: self._queue.pop(0)
 
 
-@pytest.mark.parametrize("initial", [None, HELLO], ids=["silent", "lost-after-ping"])
+@pytest.mark.parametrize("initial", [None, HELLO], ids=["silent", "lost-after-hello"])
 def test_doctor_probes_once_without_spending_the_cold_boot_budget(monkeypatch, initial):
     # A running Bridge with silent MIDI used to recycle once in prewarm and
     # again in doctor, outlasting Desktop's 190 second process timeout.
@@ -84,6 +83,8 @@ def test_doctor_probes_once_without_spending_the_cold_boot_budget(monkeypatch, i
     first, second = FakeControl(hello=initial), FakeControl()
 
     def lose_wire(_args):
+        if first.hello is not None and first.frames == ["ctl.hello"]:
+            return HELLO.model_dump(mode="json")
         first.hello = None
         raise errors.control_plane_unavailable("ctl.hello", link_mod.LIVE_ANSWER_SECONDS)
 
@@ -91,12 +92,11 @@ def test_doctor_probes_once_without_spending_the_cold_boot_budget(monkeypatch, i
     session = create_session(platform=_TwoControlPlatform(first, second), prewarm=False)
     clock = FakeClock(now=0.0)
     session.link._clock, session.link._sleep = clock, clock.sleep
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
-    # With several hosts a successful ping cannot rule out a later hot-plug.
-    monkeypatch.setattr(link_mod, "fl_pids", lambda: [413, 414])
+    # With several hosts one answer cannot rule out a later hot-plug.
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413, 414])
     report = session.doctor()
     if initial is not None:
-        assert first.frames == ["ping", "ctl.hello"]
+        assert first.frames == ["ctl.hello", "ctl.hello"]
     assert first.closed and session.control is second
     assert 0 < clock() <= 6.0
     assert report.status == "not_ready" and not report.control_plane.connected
@@ -109,7 +109,7 @@ def test_write_host_confirmation_still_allows_a_cold_boot(monkeypatch):
     session = create_session(platform=_TwoControlPlatform(first, second), prewarm=False)
     clock = FakeClock(now=0.0)
     session.link._clock, session.link._sleep = clock, clock.sleep
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413, 414])
     with pytest.raises(errors.ToolError) as exc:
         session._require_write_host("set_tempo")
     assert exc.value.category == "control_plane_unavailable"
@@ -124,9 +124,9 @@ def test_create_session_recycles_through_the_platform_wire(monkeypatch):
     silent, live = FakeControl(hello=None), FakeControl(hello=HELLO)
     silent.close = lambda: None
     session = create_session(platform=_TwoControlPlatform(silent, live))
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413, 414])
 
-    assert session._ensure_hello() is HELLO
+    assert session._ensure_hello() == HELLO
     assert session.control is live
 
 
@@ -138,19 +138,6 @@ def test_create_session_ignores_a_missing_project_override(monkeypatch, tmp_path
 
     assert session.project is None
 
-
-def test_project_key_is_a_single_safe_component():
-    """The raw project path as a key was a live bug: pathlib's join replaces
-    the base on an absolute right-hand side, pointing the store at the .flp."""
-    from fl_mcp.session.facade import _project_key
-
-    key = _project_key(Path("/Users/someone/Documents/FLMCP Agent.flp"))
-    assert "/" not in key and "\\" not in key
-    assert key.startswith("FLMCP Agent-")
-    assert _project_key(None) == "default"
-    # stable across calls, distinct across paths
-    assert key == _project_key(Path("/Users/someone/Documents/FLMCP Agent.flp"))
-    assert key != _project_key(Path("/elsewhere/FLMCP Agent.flp"))
 
 
 def test_project_dir_rejects_path_separators():
@@ -166,44 +153,85 @@ def test_project_dir_rejects_path_separators():
 def test_matching_controller_hello_does_not_warn(caplog):
     session, _ = make_session(control=FakeControl(hello=HELLO))
 
-    assert session._ensure_hello() is HELLO
-    assert HELLO.script_ver == CONTROLLER_PROTOCOL_VERSION
-    assert "controller protocol version mismatch" not in caplog.text
+    assert session._ensure_hello() == HELLO
+    assert HELLO.script_build == CONTROLLER_BUILD
+    assert errors.STALE_CONTROLLER not in caplog.text
 
 
 def test_stale_controller_hello_warns_once(caplog):
-    stale_hello = HELLO.model_copy(update={"script_ver": "0.0.0"})
+    stale_hello = HELLO.model_copy(update={"script_ver": "0.0.0", "script_build": None})
     session, _ = make_session(control=FakeControl(hello=stale_hello))
 
-    assert session._ensure_hello() is stale_hello
-    assert session._ensure_hello() is stale_hello
-    assert caplog.text.count("controller protocol version mismatch") == 1
+    assert session._ensure_hello() == stale_hello
+    assert session._ensure_hello() == stale_hello
+    assert caplog.text.count(errors.STALE_CONTROLLER) == 1
     assert CONTROLLER_PROTOCOL_VERSION in caplog.text
 
 
-def test_a_stale_controller_is_sent_nothing_until_a_matching_one_says_hello():
+@pytest.mark.parametrize("stale", [
+    {"script_ver": "0.2.5", "script_build": None}, {"script_build": "0" * 64},
+], ids=["an older release", "another build of this version"])
+def test_a_stale_controller_is_sent_nothing_until_a_matching_one_says_hello(stale):
     """Issue #320: a controller before 0.2.9 answered on FL's MIDI thread and froze FL (#328),
     and an engine upgraded without rerunning fl-mcp-install kept driving it. A controller this
-    server does not match is sent nothing past the liveness ping, so the error names the fix;
+    server does not match is only asked which script it is, so the error names the fix;
     once a matching controller says hello, requests go through again."""
-    stale_hello = HELLO.model_copy(update={"script_ver": "0.2.5"})
+    stale_hello = HELLO.model_copy(update=stale)
     control = FakeControl(
         hello=stale_hello,
-        handlers={"state.snapshot": lambda args: {}, "channels.selectedChannel": lambda args: 0},
+        handlers={"state.snapshot": lambda args: {}},
     )
     session, _ = make_session(control=control)
 
-    assert session._ensure_hello() is stale_hello
+    assert session._ensure_hello() == stale_hello
     with pytest.raises(errors.ToolError) as excinfo:
         session.link.call("state.snapshot")
-    assert "version 0.2.5" in excinfo.value.message and CONTROLLER_PROTOCOL_VERSION in excinfo.value.message
-    assert "fl-mcp-install" in excinfo.value.fix
-    assert detect_mod._selected_channel(session.link) is None  # the note lane's probe too
-    assert [op for op, _ in control.calls] == ["ping", "ping"]
+    assert excinfo.value.message == f"{errors.STALE_CONTROLLER}, so nothing was sent to it."
+    assert f"--from fl-studio-agent=={__version__} fl-mcp-install`" in excinfo.value.fix
+    assert set(control.frames) == {"ctl.hello"}
 
     control.hello = HELLO
-    assert session._ensure_hello() is HELLO
+    assert session._ensure_hello() == HELLO
     assert session.link.call("state.snapshot") == {}
+
+
+@pytest.mark.parametrize("first", [
+    lambda session: session.link.confirm_host(), lambda session: session.link.call("state.snapshot"),
+], ids=["an edit", "a read"])
+@pytest.mark.parametrize("loaded", ["in the same FL", "in a new FL", "in a new FL on new ports"])
+def test_fl_is_asked_again_after_its_script_was_refused(monkeypatch, first, loaded):
+    """Found live on FL 26.1.6 (2026-12-28): FL had loaded the new script, as the refusal told the user to
+    make it, and the engine went on refusing. The carrier keeps the first greeting, so only an answer
+    asked for now says which script FL runs."""
+    old = HELLO.model_copy(update={"script_ver": "0.2.13", "script_build": None})
+    snapshot = {"state.snapshot": lambda args: {}}
+    control = FakeControl(hello=old, handlers=dict(snapshot))
+    control.await_hello = lambda timeout=5.0: old  # what BrokerControl keeps for as long as this FL runs
+    control.handlers["ctl.hello"] = lambda args: control.hello.model_dump(mode="json")
+    control.announces_hello = True  # as the shipped carrier does
+    session, _ = make_session(control=control)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [control.pid])
+    session.link._clock = clock = FakeClock(now=100.0)
+
+    for _ in range(2):  # refused for as long as it is so
+        with pytest.raises(errors.ToolError, match=errors.STALE_CONTROLLER):
+            first(session)
+    assert set(control.frames) <= {"ctl.hello"}  # and sent nothing else
+
+    pid = control.pid if loaded == "in the same FL" else control.pid + 1
+    new = HELLO.model_copy(update={"controller_id": "2" * 32, "fl_pid": pid})
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [pid])
+    if loaded == "in a new FL on new ports":
+        control.handlers["ctl.hello"] = _silence  # BrokerControl refuses a process that has ended
+        fresh = FakeControl(hello=new, handlers=dict(snapshot))
+        fresh.pid = pid
+        session.link._control_factory = lambda: fresh
+    else:
+        control.hello, control.pid = new, pid
+    first(session)
+    clock.now += 3600  # the kept greeting is read again once the last answer is old
+    assert session._ensure_hello().script_build == CONTROLLER_BUILD
+    first(session)
 
 
 def test_silent_wire_recycles_ports_when_fl_is_running(monkeypatch):
@@ -216,29 +244,33 @@ def test_silent_wire_recycles_ports_when_fl_is_running(monkeypatch):
     healed = FakeControl(hello=HELLO)
     session, _ = make_session(control=silent)
     session.link._control_factory = lambda: healed
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413, 414])
 
-    assert session._ensure_hello() is HELLO
+    assert session._ensure_hello() == HELLO
     assert silent.closed
     assert session.control is healed
 
 
+def _silence(args):
+    raise errors.control_plane_unavailable("ctl.hello", 0)
+
+
 def test_an_fl_that_answered_and_stopped_is_reported_not_recycled(monkeypatch):
     """Issue #290 (box, 2026-11-02): FL froze mid-playback after answering this session, and
-    every later call spent two minutes recycling ports that cannot revive it. A recycle binds
-    ports an FL missed at launch; the same FL silent for a moment is busy (retryable), silent
-    for STOPPED_AFTER_SECONDS it is reported stopped, and a different FL process is recycled."""
+    every later call spent two minutes waiting for it to start. On the engine's own ports the
+    same FL silent for a moment is busy (retryable), silent for STOPPED_AFTER_SECONDS it is
+    reported stopped, and a different FL process is recycled."""
     control = FakeControl(hello=HELLO)
     session, _ = make_session(control=control)
     now = [100.0]
     session.link._clock = lambda: now[0]
     factory_calls: list[bool] = []
     session.link._control_factory = lambda: factory_calls.append(True)
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
-    monkeypatch.setattr(link_mod, "fl_pids", lambda: [4242])
-    assert session._ensure_hello() is HELLO
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [4242])
+    assert session._ensure_hello() == HELLO
 
-    control.handlers["ping"] = lambda args: ControlResponse(id=1, ok=False, err="no answer")
+    control.announces_hello = True
+    control.handlers["ctl.hello"] = _silence
     now[0] += 5.0
     assert session._ensure_hello() is None
     assert factory_calls == [] and not session.link.stopped_answering  # busy, not frozen yet
@@ -246,24 +278,53 @@ def test_an_fl_that_answered_and_stopped_is_reported_not_recycled(monkeypatch):
     now[0] += link_mod.STOPPED_AFTER_SECONDS
     assert session._ensure_hello() is None
     assert factory_calls == [] and session.link.stopped_answering
-    assert "stopped answering" in session.not_answering("ctl.save", 8.0, "nothing was saved").message
+    assert "stopped answering" in session.link.not_answering("ctl.save", 8.0, "nothing was saved").message
 
     healed = FakeControl(hello=HELLO)
     session.link._control_factory = lambda: healed
-    monkeypatch.setattr(link_mod, "fl_pids", lambda: [5151])  # FL was restarted
-    assert session._ensure_hello() is HELLO
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [5151])  # FL was restarted
+    assert session._ensure_hello() == HELLO
     assert session.control is healed and not session.link.stopped_answering
+
+
+def test_ports_that_restarted_under_fl_are_reopened_without_the_wait_for_a_start(monkeypatch):
+    """Issue #502 (FL 26.1.6 and 26.2.3): loopMIDI restarted under a connected FL. Every call waited two
+    minutes for a start that had already happened, because on ports the engine does not own nothing
+    recorded that FL had answered. FL shows "Error from MIDI driver" only on its first start after an
+    install; otherwise only its "Refresh device list" opens the ports again."""
+    first = FakeControl(hello=HELLO)
+    session, _ = make_session(control=first)
+    clock = FakeClock(now=100.0)
+    session.link._clock, session.link._sleep = clock, clock.sleep
+    opened = [first]
+    session.link._control_factory = lambda: opened.append(FakeControl(hello=None)) or opened[-1]
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [HELLO.fl_pid])
+    first.pid = HELLO.fl_pid
+    session.link.confirm_host()  # the only way a Windows edit or read reaches FL
+
+    first.handlers["ctl.hello"] = first.handlers["ping"] = _silence
+    clock.now += link_mod.STOPPED_AFTER_SECONDS
+    for call in range(1, 3):
+        began = clock()
+        with pytest.raises(errors.ToolError, match="stopped answering") as excinfo:
+            session.link.confirm_host()
+        assert '"Error from MIDI driver"' in excinfo.value.fix and '"Refresh device list"' in excinfo.value.fix
+        assert clock() - began <= link_mod.RECYCLE_HELLO_RETRY_INITIAL_SECONDS, "no wait for FL to start"
+        assert opened[-2].closed and len(opened) == call + 1
+
+    opened[-1].hello = HELLO  # FL opened its ports again
+    assert session.link.confirm_host().controller_id == HELLO.controller_id
+    assert not session.link.stopped_answering
 
 
 def test_with_several_fl_processes_the_link_recycles_as_before(monkeypatch):
     """docs/34: one machine may run several FLs; which one answered is then unknown."""
     control = FakeControl(hello=HELLO)
     session, _ = make_session(control=control)
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
-    monkeypatch.setattr(link_mod, "fl_pids", lambda: [4242, 5151])
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [4242, 5151])
     monkeypatch.setattr(link_mod, "RECYCLE_HELLO_WAIT_SECONDS", 0.0)
-    assert session._ensure_hello() is HELLO
-    control.handlers["ping"] = lambda args: ControlResponse(id=1, ok=False, err="no answer")
+    assert session._ensure_hello() == HELLO
+    control.handlers["ctl.hello"] = _silence
     reopened: list[bool] = []
     session.link._control_factory = lambda: (reopened.append(True), FakeControl(hello=None))[1]
 
@@ -271,12 +332,26 @@ def test_with_several_fl_processes_the_link_recycles_as_before(monkeypatch):
     assert reopened == [True] and not session.link.stopped_answering
 
 
+@pytest.mark.parametrize(("running", "says"), [([4242, 5151], "More than one FL Studio is open"), ([4242], "did not answer in time")])
+def test_a_new_session_says_when_several_fls_keep_it_from_choosing(monkeypatch, running, says):
+    """Seen with 26.1.6 and 26.2.3 open: the advice was MIDI settings, not to close the extra FL."""
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: running)
+    monkeypatch.setattr(link_mod, "RECYCLE_HELLO_WAIT_SECONDS", 0.0)
+    silent = FakeControl(hello=None)
+    silent.pid = None  # the wire has not chosen an FL either
+    session, _ = make_session(control=silent)
+    session.link._control_factory = lambda: silent
+
+    with pytest.raises(errors.ToolError, match=says):
+        session.pattern(1)
+
+
 def test_silent_wire_does_not_recycle_when_fl_is_closed(monkeypatch):
     silent = FakeControl(hello=None)
     calls: list[bool] = []
     session, _ = make_session(control=silent)
     session.link._control_factory = lambda: calls.append(True)
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: False)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [])
 
     assert session._ensure_hello() is None
     assert calls == []
@@ -294,16 +369,17 @@ def test_recycle_is_rate_limited_but_never_refuses_the_first(monkeypatch):
         factory_calls.append(clock())
         return FakeControl(hello=None)
 
-    link = ControlLink(FakeControl(hello=None), factory=factory, clock=clock, sleep=clock.sleep)
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
-    monkeypatch.setattr(link_mod, "RECYCLE_HELLO_WAIT_SECONDS", 0.0)
+    link = linked(FakeControl(hello=None), factory=factory, clock=clock, sleep=clock.sleep)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413, 414])
 
     assert link.hello() is None
-    assert link.hello() is None  # immediately again - inside the interval
-    assert factory_calls == [5.0]
+    waited = clock()
+    assert waited >= 5.0 + link_mod.RECYCLE_HELLO_WAIT_SECONDS
+    assert link.hello() is None  # immediately again: the interval starts when the wait ends (issue #502)
+    assert factory_calls == [5.0] and clock() == waited
     clock.now += link_mod.RECYCLE_MIN_INTERVAL_SECONDS
     assert link.hello() is None
-    assert factory_calls == [5.0, 35.0]
+    assert factory_calls == [5.0, waited + link_mod.RECYCLE_MIN_INTERVAL_SECONDS]
 
 
 def test_recycle_hello_failure_is_logged(monkeypatch, caplog):
@@ -311,7 +387,7 @@ def test_recycle_hello_failure_is_logged(monkeypatch, caplog):
     silent = FakeControl(hello=None)
     session, _ = make_session(control=silent)
     session.link._control_factory = lambda: FakeControl(hello=None)
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413, 414])
     monkeypatch.setattr(link_mod, "RECYCLE_HELLO_WAIT_SECONDS", 0.0)
 
     with caplog.at_level("ERROR"):
@@ -338,8 +414,8 @@ def test_recycle_retries_hello_until_fl_finishes_booting(monkeypatch, caplog):
 
     delayed = DelayedHello()
     clock = FakeClock()
-    link = ControlLink(FakeControl(hello=None), factory=lambda: delayed, clock=clock, sleep=clock.sleep)
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    link = linked(FakeControl(hello=None), factory=lambda: delayed, clock=clock, sleep=clock.sleep)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413, 414])
 
     with caplog.at_level("INFO"):
         assert link.hello() is HELLO
@@ -360,34 +436,9 @@ def test_sticky_hello_is_not_trusted_without_a_live_ping(monkeypatch):
             return ControlResponse(id=1, ok=False, err="no response")
 
     session, _ = make_session(control=DeadWire(hello=HELLO))
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: False)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [])
 
     assert session._ensure_hello() is None
-
-
-def test_reload_reconnects_the_wire_fresh(monkeypatch, tmp_path):
-    """Our own reload kills FL and the old ports; a fresh wire after the
-    relaunch hits FL's reliable hot-plug bind and must replace the dead one."""
-    live_untargeted_bridge(monkeypatch, tmp_path)  # notes need a Bridge; the file lane serves this one
-    monkeypatch.setattr(flp, "write_notes", lambda path, notes, *, pattern, channel, mode: list(notes))
-    monkeypatch.setattr(lifecycle_mod, "fl_process_running", lambda: False)  # skip the pkill branch
-    monkeypatch.setattr(lifecycle_mod, "launch_fl", lambda project: None)
-    monkeypatch.setattr(link_mod, "FL_BOOT_TIMEOUT_SECONDS", 0.0)  # no FL to settle on
-    old = FakeControl(hello=HELLO)
-    fresh = FakeControl(hello=HELLO)
-    project = tmp_path / "agent.flp"
-    shutil.copyfile(FIVE_CHANNEL_PROJECT, project)
-    session, _ = make_session(control=old, transport=FakeSpool(), project=project)
-    session.link._control_factory = lambda: fresh
-    session.link._last_recycle = 12345.0
-
-    session.write_notes(TARGET, NOTES, "merge")
-
-    assert old.closed and session.control is fresh
-    assert session.link._last_recycle == float("-inf")
-
-
-# --- settle after reload (issue #47 / experiment E7) --------------------------
 
 
 def test_session_wire_has_one_owner():
@@ -399,51 +450,19 @@ def test_session_wire_has_one_owner():
                 pytest.fail(f"{path.name}:{node.lineno} bypasses ControlLink")
 
 
-def test_channel_probe_cannot_follow_a_controller_switch():
+def test_a_call_cannot_follow_a_controller_switch():
     class Switched(FakeControl):
         def send_request(self, op, args=None, kwargs=None, timeout=2.0):
-            if op != "ping":
+            if op == "ctl.bound":
                 self.hello = HELLO.model_copy(update={"controller_id": "2" * 32})
             return super().send_request(op, args, kwargs, timeout)
 
     control = Switched(hello=HELLO, handlers={"channels.selectedChannel": lambda _: 0})
-    assert detect_mod._selected_channel(ControlLink(control, lambda: control)) is None
-    assert control.frames == ["ping", "ctl.bound"]
-
-
-@pytest.mark.parametrize("invalid", [True, False, 1.5, "2", -1, None])
-def test_channel_probe_rejects_invalid_channel(invalid):
-    control = FakeControl(hello=HELLO, handlers={"channels.selectedChannel": lambda _: invalid})
-    assert detect_mod._selected_channel(ControlLink(control, lambda: control)) is None
-
-
-def test_channel_probe_does_not_retry_even_on_explicit_refusal():
-    control = FakeControl(hello=HELLO, handlers={"channels.selectedChannel": lambda _: UNSAFE})
-    assert detect_mod._selected_channel(ControlLink(control, lambda: control)) is None
-    assert control.frames == ["ping", "ctl.bound"]
-
-
-def test_settle_returns_once_snapshot_answers(monkeypatch):
-    busy = ControlResponse(id=1, ok=False, err="loading")
-    answers = iter([busy, busy, ControlResponse(id=1, ok=True)])
-    control = FakeControl(hello=HELLO, handlers={"state.snapshot": lambda args: next(answers)})
-    session, _ = make_session(control=control)
-    monkeypatch.setattr(link_mod, "SETTLE_POLL_SECONDS", 0.0)
-    session.link.settle()
-    snapshot_calls = [c for c in control.calls if c[0] == "state.snapshot"]
-    assert len(snapshot_calls) == 3
-    # A refused snapshot invalidates cached liveness before the next poll.
-    assert control.frames == ["ping", "ctl.bound"] * 3
-
-
-def test_settle_times_out_quietly_when_fl_never_answers(monkeypatch, caplog):
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: False)
-    control = FakeControl(handlers={})  # no controller even answers hello
-    session, _ = make_session(control=control)
-    monkeypatch.setattr(link_mod, "SETTLE_POLL_SECONDS", 0.0)
-    monkeypatch.setattr(link_mod, "FL_BOOT_TIMEOUT_SECONDS", 0.05)
-    session.link.settle()  # must not raise: the reload itself succeeded
-    assert any("settle" in r.message for r in caplog.records)
+    link = linked(control, lambda: control)
+    link.hello()
+    with pytest.raises(errors.ToolError):
+        link.call("channels.selectedChannel", [0, 0])
+    assert control.frames == ["ctl.hello", "ctl.bound"]
 
 
 # --- transient FL refusals are absorbed by the link ---------------------------
@@ -469,7 +488,7 @@ def _flaky(failures: list[ControlResponse | Exception], answer: object) -> Any:
 def _link(handlers: dict[str, Any]) -> tuple[ControlLink, FakeControl, FakeClock]:
     clock = FakeClock()
     control = FakeControl(hello=HELLO, handlers=handlers)
-    return ControlLink(control, factory=lambda: control, clock=clock, sleep=clock.sleep), control, clock
+    return linked(control, factory=lambda: control, clock=clock, sleep=clock.sleep), control, clock
 
 
 def test_an_unsafe_refusal_is_retried_with_backoff_until_fl_takes_it():
@@ -519,12 +538,12 @@ def test_a_real_refusal_is_not_retried():
 
 
 def test_a_composite_an_older_controller_lacks_says_to_rerun_the_installer():
-    """A server update adds composites (state.peaks, #317) that a controller installed by
+    """A server update adds composites (state.plugin_params) that a controller installed by
     an older release refuses as unknown; the error says how to fix it, not "check the arguments"."""
-    old = ControlResponse(id=1, ok=False, err="unknown composite op 'state.peaks'")
-    link, control, _ = _link({"state.peaks": lambda args: old})
+    old = ControlResponse(id=1, ok=False, err="unknown composite op 'state.plugin_params'")
+    link, control, _ = _link({"state.plugin_params": lambda args: old})
     with pytest.raises(errors.ToolError) as excinfo:
-        link.call("state.peaks", [[0, 1]])
+        link.call("state.plugin_params", [0, -1, None, 10])
     assert excinfo.value.category == "fl_api_error"
     assert "older than this server" in excinfo.value.message and "fl-mcp-install" in excinfo.value.fix
     assert len(control.calls) == 1
@@ -589,7 +608,7 @@ def test_a_busy_wire_that_waits_out_each_timeout_is_bounded_by_the_window():
         raise errors.control_plane_busy("mixer.getCurrentTempo", 2.0)
 
     control = FakeControl(hello=HELLO, handlers={"mixer.getCurrentTempo": held})
-    link = ControlLink(control, factory=lambda: control, clock=clock, sleep=clock.sleep)
+    link = linked(control, factory=lambda: control, clock=clock, sleep=clock.sleep)
     started = clock.now
     with pytest.raises(errors.ToolError) as excinfo:
         link.call("mixer.getCurrentTempo")
@@ -624,9 +643,8 @@ class VirtualPorts(FakeControl):
 def test_first_tempo_through_session_factory(tmp_path, monkeypatch, prewarm, fault):
     live_untargeted_bridge(monkeypatch, tmp_path)
     spool = FakeSpool({"ping": SpoolResponse(id=0, ok=True, op="ping")})
-    monkeypatch.setattr(facade_mod, "Transport", lambda _: spool)
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
-    monkeypatch.setattr(link_mod, "fl_pids", lambda: [413])
+    monkeypatch.setattr(facade_mod, "Transport", lambda *_: spool)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413])
     clock = FakeClock()
     last = HELLO.model_copy(update={"controller_id": "2" * 32}) if fault == "changed_host" else HELLO
     wire = VirtualPorts(clock, HELLO, None, HELLO, None if fault == "silent" else last)
@@ -637,6 +655,8 @@ def test_first_tempo_through_session_factory(tmp_path, monkeypatch, prewarm, fau
         return 120000
 
     wire.handlers["mixer.getCurrentTempo"] = tempo
+    # The factory leaves the session on the real clock, and the stand-in Bridge is on the suite's.
+    monkeypatch.setitem(facade_mod.FLSession.__init__.__kwdefaults__, "clock", lambda: NOW)
     session = create_session(platform=FakePlatform(wire), prewarm=prewarm)
     session.link._clock, session.link._sleep = clock, clock.sleep
     try:
@@ -660,8 +680,7 @@ def test_first_tempo_through_session_factory(tmp_path, monkeypatch, prewarm, fau
 def test_cold_dispatch_under_combined_faults(monkeypatch, op):
     """Each of two announcements precedes four replies with eight possible outcomes each.
     Only the prefix through the first matching pair can affect this operation."""
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
-    monkeypatch.setattr(link_mod, "fl_pids", lambda: [413])
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413])
     events = {
         "match": HELLO,
         "trial": HELLO.model_copy(update={"fl_ver": "Trial"}),
@@ -669,7 +688,7 @@ def test_cold_dispatch_under_combined_faults(monkeypatch, op):
         "process": HELLO.model_copy(update={"fl_pid": 414}),
         "controller": HELLO.model_copy(update={"controller_id": "2" * 32}),
         "build": HELLO.model_copy(update={"fl_version": (26, 2, 2, 5735)}),
-        "protocol": HELLO.model_copy(update={"script_ver": "0.2.11"}),
+        "protocol": HELLO.model_copy(update={"script_ver": "0.2.11", "script_build": None}),
         "missing": HELLO.model_copy(update={"controller_id": None}),
     }
     valid = {"match", "trial"}
@@ -683,13 +702,13 @@ def test_cold_dispatch_under_combined_faults(monkeypatch, op):
             wire = VirtualPorts(clock, *(events[r] for r in replies))
             wire.hello = events[initial]
             wire.handlers["state.snapshot"] = lambda _: {}
-            link = ControlLink(wire, lambda: pytest.fail("unexpected recycle"), clock=clock, sleep=clock.sleep)
+            link = linked(wire, lambda: pytest.fail("unexpected recycle"), clock=clock, sleep=clock.sleep)
             try:
                 if op == "ctl.save":
                     link.confirm_host()
                     ok = link.request(op, timeout=1).ok
                 else:
-                    ok = link.probe(op) is not None
+                    ok = link.request(op, timeout=link_mod.LIVE_ANSWER_SECONDS).ok
             except errors.ToolError:
                 ok = False
             assert ok == allowed, (initial, replies)
@@ -703,8 +722,8 @@ def test_virtual_ports_settle_before_first_operation(monkeypatch, entry):
     clock = FakeClock()
     wire = VirtualPorts(clock, HELLO, None, None, None, HELLO, HELLO, HELLO)
     first = FakeControl() if entry in ("recycle", "reconnect") else wire
-    link = ControlLink(first, lambda: wire, clock=clock, sleep=clock.sleep)
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    link = linked(first, lambda: wire, clock=clock, sleep=clock.sleep)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413, 414])
     if entry == "reconnect":
         link.reconnect()
     if entry == "write":
@@ -719,15 +738,15 @@ def test_virtual_ports_settle_before_first_operation(monkeypatch, entry):
 
 @pytest.mark.parametrize("delta", [
     {"controller_id": "2" * 32}, {"fl_version": (26, 2, 2, 5735)}, {"fl_pid": 414},
-    {"script_ver": "0.2.11"}, {"controller_id": None},
+    {"script_ver": "0.2.11", "script_build": None}, {"controller_id": None},
 ])
 def test_cold_virtual_port_cannot_switch_identity(delta):
     clock = FakeClock()
     wire = VirtualPorts(clock, HELLO, HELLO.model_copy(update=delta))
-    link = ControlLink(wire, lambda: pytest.fail("changed identity recycled"), clock=clock, sleep=clock.sleep)
+    link = linked(wire, lambda: pytest.fail("changed identity recycled"), clock=clock, sleep=clock.sleep)
     with pytest.raises(errors.ToolError) as refused:
         link.confirm_host()
-    assert refused.value.category == ("fl_api_error" if "script_ver" in delta else "unsupported_fl_build")
+    assert refused.value.category == ("fl_api_error" if "script_build" in delta else "unsupported_fl_build")
     assert wire.frames == ["ctl.hello", "ctl.hello"]
     assert link.project_session(413, "epoch") is None
 
@@ -735,8 +754,8 @@ def test_cold_virtual_port_cannot_switch_identity(delta):
 def test_cold_virtual_port_never_trusts_a_lone_reply_or_extends_deadline(monkeypatch):
     clock = FakeClock(0)
     wire = VirtualPorts(clock, HELLO)
-    link = ControlLink(wire, lambda: wire, clock=clock, sleep=clock.sleep)
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: False)
+    link = linked(wire, lambda: wire, clock=clock, sleep=clock.sleep)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [])
     assert link.hello(recycle_limit=1) is None
     assert 0 < clock() <= 1
     assert set(wire.frames) == {"ctl.hello"}
@@ -747,7 +766,7 @@ def test_the_first_hello_fixes_the_version_until_a_reconnect(version):
     """A read's hello binds it: an edit never adopts whatever answers later."""
     first = HELLO.model_copy(update={"fl_version": version})
     wire, fresh = FakeControl(hello=first), FakeControl()
-    link = ControlLink(wire, lambda: fresh)
+    link = linked(wire, lambda: fresh)
     assert link.hello() == first and link.fl_version == version
     assert link.confirm_host() == first
     wire.hello = fresh.hello = first.model_copy(update={"fl_version": (*version[:3], version[3] + 1)})
@@ -766,7 +785,7 @@ def test_transient_trial_hello_vetoes_a_cold_save(when):
     wire = VirtualPorts(clock, trial if when == "first" else HELLO, trial if when == "second" else HELLO)
     if when == "announcement":
         wire.hello = trial
-    link = ControlLink(wire, lambda: wire, clock=clock, sleep=clock.sleep)
+    link = linked(wire, lambda: wire, clock=clock, sleep=clock.sleep)
     link.confirm_host()
     with pytest.raises(errors.ToolError) as refused:
         link.request("ctl.save", timeout=1)
@@ -782,7 +801,7 @@ def test_direct_cold_read_checks_ports_and_does_not_replay_a_missing_reply():
         raise errors.control_plane_unavailable("state.mixer", 1)
 
     wire.handlers["state.mixer"] = dropped
-    link = ControlLink(wire, lambda: wire, clock=clock, sleep=clock.sleep)
+    link = linked(wire, lambda: wire, clock=clock, sleep=clock.sleep)
     with pytest.raises(errors.ToolError, match="did not answer"):
         link.call("state.mixer", timeout=1)
     assert wire.frames == ["ctl.hello"] * 4 + ["ctl.bound"]
@@ -800,8 +819,8 @@ def test_initial_virtual_port_waits_for_fl_before_forcing_a_rebind(monkeypatch):
             return HELLO
 
     wire = Binding(clock, HELLO, HELLO)
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
-    link = ControlLink(wire, lambda: pytest.fail("destroyed binding ports"), clock=clock, sleep=clock.sleep)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413, 414])
+    link = linked(wire, lambda: pytest.fail("destroyed binding ports"), clock=clock, sleep=clock.sleep)
     assert link.hello() == HELLO
     assert not wire.closed
     assert link.hello() == HELLO
@@ -811,7 +830,7 @@ def test_initial_virtual_port_waits_for_fl_before_forcing_a_rebind(monkeypatch):
 def test_cold_ports_do_not_spend_remaining_budget_on_a_packet_sent_during_rebind():
     clock = FakeClock(0)
     wire = VirtualPorts(clock, HELLO, *([None] * 6), HELLO, HELLO)
-    link = ControlLink(wire, lambda: wire, clock=clock, sleep=clock.sleep)
+    link = linked(wire, lambda: wire, clock=clock, sleep=clock.sleep)
     assert link.hello() == HELLO
     assert clock() < 2
 
@@ -820,8 +839,8 @@ def test_trace_retains_bounded_steps_and_cannot_modify_the_session(monkeypatch):
     clock = FakeClock()
     wire = VirtualPorts(clock, None, HELLO, HELLO)
     wire.handlers["private"] = lambda _: "secret"
-    link = ControlLink(wire, lambda: wire, clock=clock, sleep=clock.sleep)
-    monkeypatch.setattr(link_mod, "fl_process_running", lambda: True)
+    link = linked(wire, lambda: wire, clock=clock, sleep=clock.sleep)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413, 414])
     assert link.hello() == HELLO
     assert [(s["phase"], s["result"]) for s in link.diagnostics()] == [
         ("attach", "reply"), ("settle", "unavailable"), ("settle", "reply"), ("settle", "reply")
@@ -850,3 +869,20 @@ def test_nonretryable_broker_refusal_is_final():
     with pytest.raises(errors.ToolError) as refused:
         link.command("general.undo")
     assert refused.value is error and len(control.calls) == 1 and not clock.sleeps
+
+
+def test_a_wire_that_could_not_open_is_opened_by_the_next_use():
+    """Issue #476: one failed open (loopMIDI not running yet) stored "no control" for good."""
+    ports = []
+
+    def factory():
+        if not ports:
+            raise ControlUnavailable("loopMIDI port 'FLMCP Req' is missing.")
+        return ports[0]
+
+    link = ControlLink(factory, unproved)
+    with pytest.raises(errors.ToolError, match="could not be opened: loopMIDI port 'FLMCP Req' is missing") as refused:
+        link.call("ping")
+    assert refused.value.category == "control_plane_unavailable" and link.port_error is not None
+    ports.append(FakeControl(hello=HELLO))
+    assert link.hello() is not None and link.control is ports[0] and link.port_error is None

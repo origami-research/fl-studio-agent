@@ -19,6 +19,7 @@ from __future__ import annotations
 import itertools
 import logging
 import sys
+import xml.etree.ElementTree as ET
 from typing import TYPE_CHECKING
 
 from fl_mcp import budget, errors
@@ -33,14 +34,16 @@ from fl_mcp.schemas import (
     PlacedClip,
 )
 
-from . import routing
+from . import jobs, routing
+from . import notes as note_ops
 from .controls import (
-    BEATS_PER_BAR,
     FL_STEPS_PER_BEAT,
     GENERATOR_SLOT,
     _live_int,
     _live_read,
     _live_write,
+    bar_count,
+    bar_start,
     channel_index,
     check_effect,
     check_name,
@@ -59,14 +62,6 @@ FFNEP_DONT_PROMPT_NAME = 2
 PATTERN_NAME_MAX = 64
 # A placement records for one beat, so FL keeps the marker however its playback starts.
 PLACE_BEATS = 1
-# How long the engine waits for a recording job past its own length: arming, starting,
-# stopping and disarming each take a few ticks (live: 0.6 s for a one-beat placement), and
-# the controller allows each of its six steps 3 s and the recording 5 s more.
-JOB_OVERHEAD_SECONDS = 30.0
-# After giving up, how long the engine waits for the controller to leave FL stopped.
-JOB_CANCEL_SECONDS = 12.0
-# Polled twice a second: the status is small, and FL answers it while it plays.
-JOB_POLL_SECONDS = 0.5
 # FL records once per OnIdle tick and plays a recorded value until the next one, so a played
 # back value is the line asked for somewhere within one recording step of where it is read,
 # to this much (live: within 0.005 on a 2-bar ramp). Read against the exact position, a dip
@@ -77,22 +72,18 @@ SKIP_FIRST_TICKS = 1
 # The automation a take reports: FL's played-back values, thinned to this many points.
 REPORTED_POINTS = 17
 # FL asks "What would you like to record?" before it records unless this setting is 1
-# (RMC under FL Studio <N> in the Windows registry or macOS reg.xml).
-RECORD_QUESTION_SECTION = "RMC"
+# (under FL Studio <N> in the Windows registry or macOS reg.xml).
 RECORD_QUESTION_SETTING = "PopupRec"
 
 # What the controller records or samples: {"kind": "channel" | "mixer" | "effect", ...}.
 ControlTarget = dict[str, object]
 
 
-def _bar_beats(bar: int) -> float:
-    return (bar - 1) * BEATS_PER_BAR
-
-
-def _bar_of(beat: float) -> str:
+def _bar_of(session: FLSession, beat: float) -> str:
     """A start in beats as the bar it falls in, with the beat when it is not a bar's first."""
-    bar, within = divmod(beat, BEATS_PER_BAR)
-    return f"{int(bar) + 1}" if within == 0 else f"{int(bar) + 1} (beat {within + 1:g})"
+    bar = bar_count(session, beat + 1 / _live_int(session, "general.getRecPPQ"))
+    within = beat - bar_start(session, bar)
+    return f"{bar}" if within == 0 else f"{bar} (beat {within + 1:g})"
 
 
 def pattern_info(session: FLSession, number: int) -> PatternInfo:
@@ -136,6 +127,7 @@ def _check_name(call: str, name: str) -> str:
 
 
 def _rename(session: FLSession, number: int, name: str) -> PatternInfo:
+    session.live.renames()
     _live_write(session, "patterns.setPatternName", [number, name])
     info = pattern_info(session, number)
     if info.name != name:
@@ -160,24 +152,36 @@ def new_pattern(session: FLSession, name: str, copy_of: PatternInfo | None = Non
                 fix="Check fl.patterns and the destination notes before making another copy.", retryable=False,
             )
         session.copy_pattern_notes(source, number)
+    else:
+        session.live.empty.add(number)  # before the name makes FL stop calling it empty
     return _rename(session, number, name)
 
 
 def rename_pattern(session: FLSession, number: int, name: str) -> PatternInfo:
-    return _rename(session, number, _check_name("Pattern.rename", name))
+    name = _check_name("Pattern.rename", name)
+    return _rename(session, number, name)
 
 
 # -- recording jobs ---------------------------------------------------------------
 
 
-def require_record_question_off() -> None:
-    """Refuse before FL would ask what to record: the question is modal, so a recording
-    started while it is on waits for a person (and froze FL when asked from a MIDI call)."""
+def require_record_question_off(version: tuple[int, int, int, int]) -> None:
+    """Refuse before the FL Studio of ``version`` would ask what to record: the question is modal, so a
+    recording started while it is on waits for a person (and froze FL when asked from a MIDI call)."""
     if sys.platform not in ("win32", "darwin"):
         return
     from fl_mcp.fl.install import fl_settings
 
-    if fl_settings(RECORD_QUESTION_SECTION).get(RECORD_QUESTION_SETTING) == "1":
+    section = "RMC" if version[0] >= 26 else "DSTITF"  # FL 2026 moved the answer
+    try:
+        settings = fl_settings(section, version[0])
+    except (OSError, ET.ParseError) as exc:
+        raise errors.ToolError(
+            "fl_api_error",
+            f"FL Studio's settings could not be read, so it is unknown whether it would ask what to record: {exc}",
+            "Check that FL Studio's settings can be read, then try again.",
+        ) from exc
+    if settings.get(RECORD_QUESTION_SETTING) == "1":
         return
     raise errors.ToolError(
         "fl_api_error",
@@ -187,62 +191,20 @@ def require_record_question_off() -> None:
     )
 
 
+def _unconfirmed(detail: str) -> WriteRejected:
+    return WriteRejected(detail, fix="Check FL for partial changes before repeating the job.", retryable=False)
+
+
 def _run_job(session: FLSession, spec: dict[str, object], seconds: float, what: str) -> dict[str, object]:
-    """Start one controller job and wait for its end; a failure raises with FL's reason."""
-    def unconfirmed(detail: str) -> WriteRejected:
-        return WriteRejected(
-            detail, fix="Check FL for partial changes before repeating the job.", retryable=False,
-        )
-
-    try:
-        started = _live_write(session, "ctl.record", [spec])
-    except errors.ToolError as exc:
-        _cancel(session)  # an answer that comes late would leave a job running
-        raise unconfirmed(f"FL Studio did not confirm starting {what}: {exc.message}") from exc
-    job = started.get("job") if isinstance(started, dict) else None
-    if type(job) is not int or job < 1:
-        _cancel(session)
-        raise unconfirmed(f"FL Studio returned no valid job number for {what}.")
-    deadline = session._monotonic() + seconds + JOB_OVERHEAD_SECONDS
-    status: object = None
-    while session._monotonic() < deadline:
-        try:
-            status = _live_read(session, "ctl.job", [])
-        except errors.ToolError as exc:
-            _cancel(session)  # a job the engine stops following must not keep recording
-            raise unconfirmed(f"FL Studio stopped answering during {what}: {exc.message}") from exc
-        if isinstance(status, dict) and type(status.get("id")) is int and status["id"] == job:
-            if status.get("phase") == "failed":
-                raise unconfirmed(f"FL Studio stopped {what}: {status.get('error')}.")
-            if status.get("phase") == "done":
-                if spec["mode"] == "record":
-                    events = status.get("events")
-                    if type(events) is not int or events < 0:
-                        raise unconfirmed(f"FL Studio returned no valid event count after {what}.")
-                return status
-        session._sleep(JOB_POLL_SECONDS)
-    _cancel(session)
-    raise WriteRejected(
-        f"FL Studio did not finish {what} in {seconds + JOB_OVERHEAD_SECONDS:.0f} s.",
-        fix="Check FL for an open dialog and partial changes before repeating the job.",
-        retryable=False,
-    )
-
-
-def _cancel(session: FLSession) -> None:
-    """Ask the controller to stop a job the engine no longer waits for, and wait until it
-    has left FL stopped and not recording; a controller that does not answer is logged."""
-    try:
-        if _live_write(session, "ctl.cancel", []) is None:
-            return
-        deadline = session._monotonic() + JOB_CANCEL_SECONDS
-        while session._monotonic() < deadline:
-            status = _live_read(session, "ctl.job", [])
-            if not isinstance(status, dict) or status.get("phase") in ("done", "failed"):
-                return
-            session._sleep(JOB_POLL_SECONDS)
-    except errors.ToolError as exc:
-        log.warning("could not stop the recording job: %s", exc.message)
+    """One recording or playback, followed to its end; a failure raises with FL's reason."""
+    status = jobs.run(session, spec, seconds, what, _unconfirmed)
+    if status["phase"] == "failed":
+        raise _unconfirmed(f"FL Studio stopped {what}: {status.get('error')}.")
+    if spec["mode"] == "record":
+        events = status.get("events")
+        if type(events) is not int or events < 0:
+            raise _unconfirmed(f"FL Studio returned no valid event count after {what}.")
+    return status
 
 
 def _seconds(beats: float, session: FLSession) -> float:
@@ -250,11 +212,28 @@ def _seconds(beats: float, session: FLSession) -> float:
     return beats * 60.0 / tempo
 
 
-def _active_tracks(session: FLSession, start: int, ppq: int) -> set[int]:
-    """The playlist tracks FL reports playing a clip at ``start``: FL answers only while it
+def _listening(session: FLSession, pattern: PatternInfo, ppq: int) -> tuple[int, int]:
+    """Where in a clip of ``pattern`` to listen for it, in ticks: from, and for how long. FL reports
+    a clip's track only while one of its notes sounds (live: from a quarter beat before a drum hit
+    to a tenth of a beat after it), so half a beat around the first note is enough. Notes nobody here
+    knows can be anywhere, so the whole clip is played then. Playback must end inside the clip,
+    which can be the song's last."""
+    into, beats = 0.0, pattern.beats
+    try:
+        rolls = note_ops.all_notes(session, patterns={pattern.number})
+    except errors.NotePlaneUnavailable as exc:
+        log.info("listening to all of pattern %d for its clip: %s", pattern.number, exc.message)
+    else:
+        into, beats = min((n.start for roll in rolls.values() for n in roll), default=0.0) - 0.25, 0.5
+    start = max(2, round(min(into, pattern.beats - 0.5) * ppq))
+    return start, max(1, min(round(beats * ppq), round(pattern.beats * ppq) - start))
+
+
+def _active_tracks(session: FLSession, start: int, length: int, ppq: int) -> set[int]:
+    """The playlist tracks FL reports playing a clip in these ticks: FL answers only while it
     plays, and only for clips of notes (live)."""
-    spec = {"mode": "play", "start": start + 2, "length": max(1, ppq // 2), "seconds": 0.5, "tracks": True}
-    status = _run_job(session, spec, 0.5, "reading the playlist")
+    spec = {"mode": "play", "start": start, "length": length, "tracks": True}
+    status = _run_job(session, spec, _seconds(length / ppq, session), "reading the playlist")
     tracks = status.get("tracks")
     if not isinstance(tracks, list) or any(type(t) is not int or t < 1 for t in tracks):
         raise placement_failed([], "FL Studio did not report valid playlist tracks during playback.")
@@ -279,39 +258,48 @@ def place(session: FLSession, pattern: PatternTarget, bars: list[int]) -> list[P
     number = resolve_pattern(session, "Pattern.place", pattern)
     session.check_placement()
     info = pattern_info(session, number)
-    first = session.first_clip_beat(number)
+    first, unchecked = session.first_clip_beat(number)
+    starts = {bar: bar_start(session, bar) for bar in bars}
     for bar in bars:
-        if first is not None and _bar_beats(bar) >= first:
+        if first is not None and starts[bar] >= first:
             raise errors.ToolError(
                 "invalid_argument",
-                f"The first clip of pattern {number} ({info.name}) may already be at bar {_bar_of(first)}. "
+                f"The first clip of pattern {number} ({info.name}) may already be at bar {_bar_of(session, first)}. "
                 f"FL adds a pattern's clip only before its first one, so it cannot add one at bar {bar}.",
                 f"Check fl.playlist. For a separate copy use fl.new_pattern({info.name + ' 2'!r}, copy_of={number}).",
             )
     ppq = _live_int(session, "general.getRecPPQ")
+    into, length = _listening(session, info, ppq)
     placed: list[PlacedClip] = []
     try:
         for bar in sorted(set(bars), reverse=True):
-            start = round(_bar_beats(bar) * ppq)
-            before = _active_tracks(session, start, ppq)
+            start = round(starts[bar] * ppq)
+            before = _active_tracks(session, start + into, length, ppq)
             spec = {
                 "mode": "record", "pattern": number, "start": start, "length": PLACE_BEATS * ppq,
-                "seconds": _seconds(PLACE_BEATS, session), "target": {"kind": "bridge"}, "marker": info.name,
+                "target": {"kind": "bridge"}, "marker": info.name,
             }
             check_pattern(session, pattern if isinstance(pattern, PatternInfo) else info)
-            status = _run_job(session, spec, spec["seconds"], f"placing {info.name} at bar {bar}")
+            clip = PlacedClip(pattern=number, name=info.name, bar=bar, beats=info.beats, unchecked=unchecked)
+            session.expect_clip(clip, starts[bar])
+            status = _run_job(session, spec, _seconds(PLACE_BEATS, session), f"placing {info.name} at bar {bar}")
             if not status["events"]:
+                session.unexpect_clip(clip)
                 raise WriteRejected(
                     f"FL Studio recorded nothing at bar {bar}, so it added no clip of {info.name} there.",
                     fix="Place it again.",
                 )
-            # Keep the tentative placement even if FL stops answering during playback.
-            clip = PlacedClip(pattern=number, name=info.name, bar=bar, beats=info.beats)
-            session.record_clip(clip)
+            new = _active_tracks(session, start + into, length, ppq) - before
+            if not new:  # FL reports a clip only by playing its notes
+                raise WriteRejected(
+                    f"FL Studio played no new clip of {info.name} at bar {bar}, so it is not confirmed there.",
+                    fix="Check that Automation is ticked in FL's recording filter (right-click Record) and "
+                    "that the pattern has notes. fl.playlist lists it with confirmed=False.",
+                    retryable=False,
+                )
+            clip.track = new.pop() if len(new) == 1 else None
+            session.record_clip(clip, starts[bar])
             placed.append(clip)
-            new = _active_tracks(session, start, ppq) - before
-            if len(new) == 1:
-                clip.track = new.pop()
     except errors.ToolError as exc:
         if not placed:
             raise
@@ -395,16 +383,17 @@ def automate(
     # It plays twice (recording, then playing back to check); refused before it adds a pattern.
     budget.require(2 * seconds, f"Automating {label}", "automate fewer beats at a time")
     ppq = _live_int(session, "general.getRecPPQ")
-    start = round(_bar_beats(bar) * ppq)
-    first = session.first_clip_beat(number)
-    if first is not None and first != _bar_beats(bar):
+    start_beat = bar_start(session, bar)
+    start = round(start_beat * ppq)
+    first, unchecked = session.first_clip_beat(number)
+    if first is not None and first != start_beat:
         raise errors.ToolError(
             "invalid_argument",
-            f"Pattern {number} starts at bar {_bar_of(first)}, not bar {bar}.",
+            f"Pattern {number} starts at bar {_bar_of(session, first)}, not bar {bar}.",
             "Automate it where its first clip starts, or record into a new pattern from fl.new_pattern(name).",
         )
     spec = {
-        "mode": "record", "pattern": number, "start": start, "length": round(beats * ppq), "seconds": seconds,
+        "mode": "record", "pattern": number, "start": start, "length": round(beats * ppq),
         "target": target, "points": [[round(p.position * ppq), p.value] for p in points],
         "marker": label,
     }
@@ -414,15 +403,19 @@ def automate(
         check_effect(session, effect)
     if channel is not None:
         channel_index(session, channel)
+    expected = None
+    if first is None:  # the recording adds the pattern's clip
+        name = pattern_info(session, number).name
+        expected = PlacedClip(pattern=number, name=name, bar=bar, beats=beats)
+        session.expect_clip(expected, start_beat)
     recorded = _run_job(session, spec, seconds, f"recording the automation of {label}")
     if not recorded["events"]:
+        if expected is not None:
+            session.unexpect_clip(expected)
         raise WriteRejected(f"FL Studio recorded none of the automation of {label}.", fix="Automate it again.")
-    if session.first_clip_beat(number) is None:
-        info = pattern_info(session, number)
-        session.record_clip(PlacedClip(pattern=number, name=info.name, bar=bar, beats=info.beats, track=None))
     played = _run_job(
         session,
-        {"mode": "play", "start": start, "length": round(beats * ppq), "seconds": seconds, "target": target},
+        {"mode": "play", "start": start, "length": round(beats * ppq), "target": target},
         seconds,
         f"playing back the automation of {label}",
     )
@@ -436,13 +429,19 @@ def automate(
             f"FL Studio plays the automation of {label} back up to {worst:.2f} away from the values asked for.",
             fix="Check that Automation is ticked in FL's recording filter (right-click Record), then automate again.",
         )
+    if session.first_clip_beat(number)[0] is None:  # FL played it back, so its clip is in the song
+        info = pattern_info(session, number)
+        clip = PlacedClip(pattern=number, name=info.name, bar=bar, beats=info.beats, track=None)
+        session.record_clip(clip, start_beat)
     return AutomationTake(
         target=label,
         pattern=pattern_info(session, number),
         bar=bar,
+        bars=bar_count(session, start_beat + beats) - bar + 1,
         beats=beats,
         points=_thin(rows, start, ppq),
         max_error=round(worst, 4),
+        unchecked=unchecked,
     )
 
 

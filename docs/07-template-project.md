@@ -1,6 +1,7 @@
 # 07 - The Agent Project
 
-The engine works on one open FL project, the agent project: `Documents/Image-Line/FL Studio/Projects/FLMCP Agent.flp`, or the file `FLMCP_AGENT_PROJECT` names (`session/facade.py`, `make_agent_project.py`).
+The engine works on the song open in FL, and reads the file FL's Bridge names for it (`session/songfile.py`): no default file ever stands in for the open song.
+`fl-mcp-install` also creates one starter song, the agent project: `Documents/Image-Line/FL Studio/Projects/FLMCP Agent.flp`, or the file `FLMCP_AGENT_PROJECT` names (`make_agent_project.py`).
 Whoever launches FL opens it; the engine never opens a project itself.
 It is either the packaged session template or a user's own project prepared for the engine.
 
@@ -9,8 +10,8 @@ What follows is what ships.
 
 ## What the engine needs from the project
 
-- **The FL MCP Bridge on the Master insert, loaded when FL opens the project.**
-  The engine cannot add a plugin to an open project: FL's `ilmcp.addEffect` is unavailable from the controller interpreter, and no Bridge op loads plugins.
+- **The FL MCP Bridge on the Master insert.**
+  The engine adds it to the open song before the first edit, or on `fl-mcp-doctor --connect`, by opening FL's own preset file for the Bridge with the running FL (`session/attach.py`, [measurements](research/bridge-attach-live-2026-12-26.md)). It needs one free Master effect slot. This works for no other plugin: `ilmcp.addEffect` is unavailable from the controller interpreter, and no Bridge op loads plugins.
   The engine requires it: without a running Bridge, note writes and render are refused, `fl-mcp-doctor` reports `not_ready`, and the audio stream does not start (`check` still plays, but whatever song FL has open).
 - **One Bridge, after every other Master effect.**
   Render records the Bridge's own input, so effects after it on Master are not heard; two Bridges sharing one spool ledger misbehave.

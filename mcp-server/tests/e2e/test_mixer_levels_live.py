@@ -19,8 +19,8 @@ import sys
 
 import pytest
 
+from e2e.owned_fl import require_no_fl
 from fl_mcp.fl.paths import fl_app
-from fl_mcp.fl.process import fl_process_running
 
 pytestmark = pytest.mark.e2e
 
@@ -30,8 +30,7 @@ def test_a_mixer_tracks_fader_and_pan_change_what_its_render_hears() -> None:
         pytest.skip("live-FL e2e disabled; set FL_E2E=1 to run")
     if not fl_app().exists():
         pytest.skip("FL Studio not installed")
-    if fl_process_running():
-        pytest.skip("the live check requires FL Studio closed before it starts")
+    require_no_fl()
 
     source = '''
 import json

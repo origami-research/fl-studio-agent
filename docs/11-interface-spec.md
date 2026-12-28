@@ -1,5 +1,7 @@
 # 11 - Interface & Representation Spec (plain language)
 
+**Superseded.** This is the first design, kept for its reasoning. The engine has one tool, takes nothing back and keeps no named undo steps: [design-decisions.md](design-decisions.md) says what it does now.
+
 This document records everything we decided in the design workshop and how the
 system will actually work.
 
@@ -252,7 +254,7 @@ Composition helpers (pure math, no FL round trip):
 Transport and arrangement:
 
 - `play`, `stop`, `record`, `set_tempo`, `set_song_position`,
-  `select_pattern`, `set_pattern_name`, `set_loop_mode`, `undo_last`
+  `select_pattern`, `set_pattern_name`, `set_loop_mode`
 
 Channels and step sequencer:
 
@@ -281,7 +283,6 @@ the template project covers them at setup time).
     bass.notes(filter?)         -> lazy handle + summary, materialize on demand
     bass.write(notes, mode)     -> queued command, applied on cell end
     fl.play() / fl.stop() / fl.set_tempo(140)
-    fl.undo_last()
     helpers: chord(), scale(), drums("x---x---"), transpose(), quantize()
 
 Rules: reads come from the server's records (labeled fresh or stale);

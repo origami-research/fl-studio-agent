@@ -6,20 +6,27 @@ tests/test_controller_framing.py.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import queue
 import sys
 import threading
+import time
 import types
+from functools import partial
 from itertools import product
 from typing import Any
 
 import pytest
-from session_fakes import make_session
+from session_fakes import BRIDGE_EPOCH, NOW, bridge_identity, mailbox, make_session, report_song, rewrites
 
 from fl_mcp import errors
+from fl_mcp.core.carriers import spool as spool_mod
 from fl_mcp.core.carriers import wire
 from fl_mcp.core.carriers.broker_client import BrokerControl
 from fl_mcp.core.carriers.control_broker import ControlBroker
+from fl_mcp.core.heartbeat import read_heartbeat
+from fl_mcp.fl import process
 from fl_mcp.fl_scripts import device_FLMCP as script
 from fl_mcp.fl_scripts.flmcp_codec import (
     MAGIC,
@@ -29,7 +36,7 @@ from fl_mcp.fl_scripts.flmcp_codec import (
     encode_frame,
     encode_message,
 )
-from fl_mcp.schemas import ControlRequest, ControlResponse
+from fl_mcp.schemas import BRIDGE_PROTO, ControlRequest, ControlResponse
 
 
 @pytest.mark.parametrize(("pids", "expected"), [([], None), ([71], 71), ([71, 99], None)])
@@ -61,14 +68,20 @@ class _FakeMidiOut:
 
 class _FakeMidiIn:
     def __init__(self):
-        self.callback = None
+        self.queue = queue.Queue()
+        self.taken = []
         self.port_name = None
 
     def ignore_types(self, **kwargs):
         pass
 
-    def set_callback(self, fn):
-        self.callback = fn
+    def get_message(self):
+        if self.taken:
+            self.taken.pop().set()
+        with contextlib.suppress(queue.Empty):
+            frame, taken = self.queue.get_nowait()
+            self.taken.append(taken)
+            return list(frame), 0.0
 
     def open_virtual_port(self, name):
         self.port_name = name
@@ -83,13 +96,17 @@ class _FakeMidiIn:
         pass
 
     def deliver(self, frame: bytes) -> None:
-        """Hand one raw frame to the registered callback the way real rtmidi
-        does: fn((message_bytes, delta_time), user_data)."""
-        self.callback((list(frame), 0.0), None)
+        """Queue one raw frame as real rtmidi does, and return once the wire has dealt with it."""
+        taken = threading.Event()
+        self.queue.put((frame, taken))
+        assert taken.wait(30), "the wire never read this frame"
 
 
 class _FakeRtmidiError(Exception):
     pass
+
+
+SAVED = ["probe", "probe", "save", "probe", "probe", "probe"]  # fl looks around every write, and before and after a save
 
 
 def _fake_rtmidi_module() -> types.ModuleType:
@@ -100,7 +117,7 @@ def _fake_rtmidi_module() -> types.ModuleType:
         created["out"] = _FakeMidiOut()
         return created["out"]
 
-    def midi_in():
+    def midi_in(queue_size_limit):
         created["in"] = _FakeMidiIn()
         return created["in"]
 
@@ -116,6 +133,8 @@ def rig(monkeypatch):
     """A MidiControl wired to fake ports, plus the fake ports themselves."""
     mod = _fake_rtmidi_module()
     monkeypatch.setitem(sys.modules, "rtmidi", mod)
+    monkeypatch.setattr(wire, "fl_pids", lambda: [])  # never this computer's processes; a test with an FL names it
+    monkeypatch.setattr(wire, "IDLE_SECONDS", 0.001)
     control = wire.MidiControl()
     yield control, mod.created["in"], mod.created["out"]
     control.close()
@@ -124,11 +143,16 @@ def rig(monkeypatch):
 @pytest.fixture(params=["direct", "broker"])
 def host_wire(request, rig, monkeypatch, tmp_path):
     direct, incoming, outgoing = rig
+    # The broker client's look for this FL is on the suite's clock too, so a slow computer cannot age the Bridge.
+    monkeypatch.setattr(process, "read_heartbeat", partial(read_heartbeat, clock=lambda: NOW))
+    monkeypatch.setattr(spool_mod, "spool_roots", lambda: [tmp_path])
+    (mailbox(tmp_path, os.getpid()) / "bridge_heartbeat.txt").write_text(  # the Bridge in the one FL open
+        bridge_identity(os.getpid()) + f"unix_time={int(NOW)}\nproto={BRIDGE_PROTO}\nabi=ok\nrender_rate=1\n"
+    )
     if request.param == "direct":
         yield direct, incoming, outgoing, None
         return
     endpoint = tmp_path / "broker.json"
-    (tmp_path / "bridge_heartbeat.txt").write_text(f"pid={os.getpid()}\n")
     broker = ControlBroker(endpoint, wire_factory=lambda: direct)
     assert broker.bind() and broker._server is not None
     broker._server.settimeout(0.05)
@@ -147,21 +171,36 @@ def host_wire(request, rig, monkeypatch, tmp_path):
 @pytest.mark.parametrize("change", [
     "stable", "unknown-build", "wrong-build", "same-build-restart", "trial", "loading", "loaded", "failed",
 ])
-def test_save_through_real_codec_and_controller(monkeypatch, host_wire, change):
+def test_save_through_real_codec_and_controller(monkeypatch, tmp_path, host_wire, change):
     """Only FL and the physical ports are fake. Warm the carrier's stale hello first."""
     control, incoming, outgoing, root = host_wire
     monkeypatch.setattr(wire, "fl_pids", lambda: [os.getpid()])
     fields = [26, 1, 5, 5384, "Producer Edition"]
-    events = []
+    events, heard = [], []  # heard: the saves FL told the Bridge of
     monkeypatch.setattr(script, "ui", types.SimpleNamespace(getVersion=lambda mode=4: fields[mode]))
-    monkeypatch.setattr(script, "mixer", types.SimpleNamespace(getCurrentTempo=lambda: 120000))
+    monkeypatch.setattr(script, "mixer", types.SimpleNamespace(
+        getCurrentTempo=lambda: 120000, trackCount=lambda: 1, getTrackName=lambda _: "Master",
+        getTrackVolume=lambda _: 0.8, getTrackPan=lambda _: 0.0, isTrackMuted=lambda _: False,
+        isTrackSolo=lambda _: False, isTrackPluginValid=lambda _, slot: slot == 0, getRouteSendActive=lambda *_: False,
+    ))
+    monkeypatch.setattr(script, "channels", types.SimpleNamespace(channelCount=lambda _: 0))
+    monkeypatch.setattr(script, "plugins", types.SimpleNamespace(
+        getPluginName=lambda *_: "FL MCP Bridge", getName=lambda *_: f"1 {len(heard)}"))
     monkeypatch.setattr(script, "device", types.SimpleNamespace(midiOutSysex=incoming.deliver))
     monkeypatch.setattr(script, "midi", types.SimpleNamespace(FPT_Save=1, PME_System=2, GT_All=3, PL_LoadOk=100))
     monkeypatch.setattr(script, "_INSTANCE", "1" * 32)
-    monkeypatch.setattr(script, "transport", types.SimpleNamespace(globalTransport=lambda *_: events.append("save")))
+    song = tmp_path / "song.flp"
+
+    def save(*_):
+        events.append("save")
+        heard.append(1)
+        rewrites(song)([])
+        report_song("song", (1, len(heard)), song)
+
+    monkeypatch.setattr(script, "transport", types.SimpleNamespace(globalTransport=save))
     monkeypatch.setattr(script, "general", types.SimpleNamespace(
-        getRecPPQ=lambda: 96, getUndoHistoryPos=lambda: events.append("probe") or 0,
-        getUndoHistoryCount=lambda: 0, getUndoHistoryLast=lambda: 0, getUndoLevelHint=lambda: "",
+        getRecPPQ=lambda: 96, getUndoHistoryPos=lambda: 0,
+        getUndoHistoryCount=lambda: 0, getUndoHistoryLast=lambda: 0, getUndoLevelHint=lambda: events.append("probe") or "", getChangedFlag=lambda: 0,
     ))
 
     def send(frame):
@@ -172,7 +211,10 @@ def test_save_through_real_codec_and_controller(monkeypatch, host_wire, change):
     if change == "unknown-build":
         fields[:4] = [99, 0, 0, 1]
     script.OnInit()
-    session, _ = make_session(control=control, session_spool_root=root)
+    script.OnProjectLoad(100)
+    song.write_bytes(b"FLhd")
+    report_song("song", file=song)  # the Bridge was in it when FL opened it
+    session, _ = make_session(control=control, session_spool_root=root, project=song)
     assert session._ensure_hello().fl_version == tuple(fields[:4])
     if change == "wrong-build":
         fields[:4] = [26, 9, 9, 9999]
@@ -182,17 +224,23 @@ def test_save_through_real_codec_and_controller(monkeypatch, host_wire, change):
         fields[4] = "Trial v26.1.5 [build 5384]"
     elif change in {"loading", "loaded", "failed"}:
         session.save_project()
-        assert events == ["probe", "save", "probe"]
+        assert events == SAVED
         events.clear()
+        heard.clear()  # the next song has a Bridge of its own
+        report_song("song", file=song)
         script.OnProjectLoad(0)
+        if change == "loaded":
+            beat = mailbox(tmp_path, os.getpid()) / "bridge_heartbeat.txt"
+            beat.write_text(beat.read_text().replace(BRIDGE_EPOCH, "b" * 32))
         if change != "loading":
             script.OnProjectLoad(100 if change == "loaded" else 101)
         with pytest.raises(errors.ToolError) as refused:
             session.set_tempo(142)
-        assert refused.value.category == "unsupported_fl_build"
+        # The same FL with a new controller has loaded another song.
+        assert refused.value.category == ("operation_unsafe" if change == "loaded" else "unsupported_fl_build")
     if change in {"stable", "unknown-build"}:
         session.save_project()
-        assert events == ["probe", "save", "probe"]
+        assert events == SAVED
     else:
         with pytest.raises(errors.ToolError) as refused:
             session.save_project()
@@ -200,12 +248,13 @@ def test_save_through_real_codec_and_controller(monkeypatch, host_wire, change):
             assert refused.value.category == "fl_trial_unsupported"
             assert "save" not in events
         else:
-            assert refused.value.category == "unsupported_fl_build"
+            another_song = change in {"same-build-restart", "loaded"}
+            assert refused.value.category == ("operation_unsafe" if another_song else "unsupported_fl_build")
             assert events == []
         if change == "loaded":
-            fresh, _ = make_session(control=control, session_spool_root=root)
+            fresh, _ = make_session(control=control, session_spool_root=root, project=song)
             fresh.save_project()
-            assert events == ["probe", "save", "probe"]
+            assert events == SAVED
 
 
 def _last_sent_request(out: _FakeMidiOut) -> dict:
@@ -245,59 +294,6 @@ def test_ports_open_with_the_documented_names(rig):
     _control, midi_in, midi_out = rig
     assert midi_out.port_name == wire.REQ_PORT_NAME
     assert midi_in.port_name == wire.RES_PORT_NAME
-
-
-def test_windows_opens_provisioned_ports_by_exact_name(monkeypatch):
-    mod = _fake_rtmidi_module()
-    monkeypatch.setitem(sys.modules, "rtmidi", mod)
-    control = wire.windows_midi_control()
-    try:
-        assert mod.created["out"].port_name == wire.REQ_PORT_NAME
-        assert mod.created["in"].port_name == wire.RES_PORT_NAME
-    finally:
-        control.close()
-
-
-def _listed_ports(out_names, in_names):
-    """A fake rtmidi whose ports list the given names, as a real backend would."""
-    mod = _fake_rtmidi_module()
-    make_out, make_in = mod.MidiOut, mod.MidiIn
-
-    def midi_out():
-        port = make_out()
-        port.get_ports = lambda: list(out_names)
-        return port
-
-    def midi_in():
-        port = make_in()
-        port.get_ports = lambda: list(in_names)
-        return port
-
-    mod.MidiOut, mod.MidiIn = midi_out, midi_in
-    return mod
-
-
-def test_windows_opens_winmm_suffixed_loopmidi_names(monkeypatch):
-    """RtMidi's WinMM backend lists ports as '<name> <index>' (RtMidi.cpp
-    getPortName). Exact-name lookup alone never found loopMIDI's ports."""
-    mod = _listed_ports(["Microsoft GS Wavetable Synth 0", "FLMCP Req 1", "FLMCP Res 2"], ["FLMCP Req 0", "FLMCP Res 1"])
-    monkeypatch.setitem(sys.modules, "rtmidi", mod)
-    control = wire.windows_midi_control()
-    try:
-        assert mod.created["out"].port_name == "FLMCP Req 1"
-        assert mod.created["in"].port_name == "FLMCP Res 1"
-    finally:
-        control.close()
-
-
-@pytest.mark.parametrize(
-    ("listed", "problem"),
-    [(["FLMCP Request 0", "FLMCP Res 1"], "is missing"), (["FLMCP Req 0", "FLMCP Req 1"], "more than once")],
-)
-def test_windows_refuses_a_missing_or_ambiguous_port(monkeypatch, listed, problem):
-    monkeypatch.setitem(sys.modules, "rtmidi", _listed_ports(listed, ["FLMCP Res 0"]))
-    with pytest.raises(wire.ControlUnavailable, match=problem):
-        wire.windows_midi_control()
 
 
 def test_missing_rtmidi_is_control_unavailable(monkeypatch):
@@ -384,7 +380,7 @@ def test_timeout_after_hello_does_not_guess_the_cause(rig):
         control.send_request("mixer.getCurrentTempo", timeout=0.05)
     err = exc_info.value
     assert err.category == "control_plane_unavailable"
-    assert err.retryable is True
+    assert err.retryable is False
     assert err.message == "FL Studio answered earlier but this request timed out."
 
 
@@ -392,8 +388,13 @@ def test_timeout_after_hello_does_not_guess_the_cause(rig):
 def test_bound_deadline_under_combined_faults(rig, monkeypatch, fault):
     """Decide by arrival, including lock and send time. Never replay a possible edit."""
     control, incoming, outgoing = rig
+    really_wait = threading.Event.wait
+
+    class Reply(threading.Event):
+        """What the caller waits on. The reader's own waits are real."""
+
     # Binary fractions keep exact deadline equality deterministic.
-    units, limit = 1024, 256
+    units, limit, pending = 1024, 256, wire._Pending
 
     def acquire(timeout):
         nonlocal now
@@ -405,8 +406,10 @@ def test_bound_deadline_under_combined_faults(rig, monkeypatch, fault):
         outgoing.sent.append(bytes(message))
         now += transmit
 
-    def wait(_, remaining):
+    def wait(event, remaining):
         nonlocal now
+        if not isinstance(event, Reply):
+            return really_wait(event, remaining)
         assert remaining * units == max(0, limit - now)
         request = _last_sent_request(outgoing)
         assert request["wait"] * units == limit - lock
@@ -422,7 +425,8 @@ def test_bound_deadline_under_combined_faults(rig, monkeypatch, fault):
         now += wake  # the OS may resume the waiting caller well after the deadline
 
     monkeypatch.setattr(control, "_call_lock", types.SimpleNamespace(acquire=acquire, release=lambda: None))
-    monkeypatch.setattr(wire, "time", types.SimpleNamespace(monotonic=lambda: now / units))
+    monkeypatch.setattr(wire, "time", types.SimpleNamespace(monotonic=lambda: now / units, sleep=lambda _: time.sleep(0)))
+    monkeypatch.setattr(wire, "_Pending", lambda op, deadline: pending(op, deadline, Reply()))
     monkeypatch.setattr(outgoing, "send_message", send)
     monkeypatch.setattr(threading.Event, "wait", wait)
     for lock, transmit, delay, wake in product(
@@ -646,31 +650,6 @@ def test_send_request_fails_fast_when_the_shared_wire_stays_busy(rig):
     assert "busy" in exc_info.value.message
 
 
-def test_provisioned_ports_ask_the_controller_for_its_hello(monkeypatch):
-    """loopMIDI ports outlive FL's controller init: its OnInit hello went out
-    before this process opened them, so a provisioned wire asks with ctl.hello
-    instead of waiting for an announcement that already happened."""
-    mod = _fake_rtmidi_module()
-    monkeypatch.setitem(sys.modules, "rtmidi", mod)
-    control = wire.windows_midi_control()
-    midi_in, midi_out = mod.created["in"], mod.created["out"]
-    try:
-        thread, box = _in_thread(lambda: control.await_hello(timeout=2.0))
-        for _ in range(400):
-            if midi_out.sent:
-                break
-            threading.Event().wait(0.005)
-        assert midi_out.sent, "no request was sent"
-        request = _last_sent_request(midi_out)
-        assert request["op"] == "ctl.hello"
-        _deliver_response(midi_in, request["id"], ret={"script_ver": "0.2.1", "fl_ver": "Trial v26.1.6", "ppq": 96})
-        thread.join(timeout=2.0)
-        assert box["result"].fl_ver == "Trial v26.1.6"
-        assert control.is_live()
-    finally:
-        control.close()
-
-
 def test_virtual_ports_wait_for_the_announced_hello(rig):
     """Virtual ports hot-plug into a running FL, whose bind announces hello:
     nothing to ask, so nothing is sent."""
@@ -719,6 +698,7 @@ def test_bound_mutation_with_lost_reply_is_never_replayed(monkeypatch, host_wire
     monkeypatch.setattr(script, "_INSTANCE", "c" * 32)
     monkeypatch.setattr(script, "_inbox", [])
     monkeypatch.setattr(script, "_deferred_ops", [])
+    monkeypatch.setattr(script, "_now", lambda: 0.0)  # a busy computer must not expire the request
     calls = []
 
     def edit():
@@ -736,6 +716,11 @@ def test_bound_mutation_with_lost_reply_is_never_replayed(monkeypatch, host_wire
 
     monkeypatch.setitem(script.ALLOWED, "mixer", types.SimpleNamespace(setCurrentTempo=edit))
     monkeypatch.setattr(script, "device", types.SimpleNamespace(midiOutSysex=disconnect))
+    monkeypatch.setattr(script, "general", types.SimpleNamespace(
+        getUndoHistoryPos=lambda: 0, getUndoHistoryCount=lambda: 0, getUndoHistoryLast=lambda: 0,
+        getChangedFlag=lambda: 0,
+    ))
+    monkeypatch.setattr(script, "_ask_saves", lambda: None)
     monkeypatch.setattr(outgoing, "send_message", send)
     with pytest.raises(errors.ToolError) as refusal:
         control.send_request("ctl.bound", ["c" * 32, "mixer.setCurrentTempo", []], timeout=0.1)

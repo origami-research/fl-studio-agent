@@ -11,20 +11,27 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <signal.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <random>
 #include <set>
 #include <system_error>
 
+#if defined(FLMCP_LAB_DISCOVERY)
 #include "bridge_discover.h"
+#endif
 #include "bridge_files.h"
 #include "fl_host_abi.h"
 #include FL_MCP_PLUGIN_API_HEADER
@@ -62,8 +69,7 @@ bool ReadFile(const std::string &path, std::string *out) {
 }
 
 // Pending ids listed by any root's queue index. The queue - never a directory
-// listing - is the discovery mechanism, matching the pyscript (directory
-// scanning is unmeasured in FL's sandbox; here it is just protocol fidelity).
+// listing - is the discovery mechanism.
 bool ReadQueue(const std::string &root, std::vector<int> *out) {
   std::string text;
   if (!ReadFile(Join(root, "commands/queue.json"), &text)) return false;
@@ -79,7 +85,7 @@ bool ReadQueue(const std::string &root, std::vector<int> *out) {
 
 // First readable non-tombstone copy of the command across roots (the mirrored
 // copies are equivalent; a tombstone anywhere means settled only when no root
-// still holds the real command - same rule as the pyscript's _read_command).
+// still holds the real command).
 // Returns the raw text so the executor receives the command JSON verbatim,
 // exactly as the UDP carrier delivers it.
 bool ReadCommand(const std::vector<std::string> &roots, int id, std::string *out_text) {
@@ -97,13 +103,16 @@ bool ReadCommand(const std::vector<std::string> &roots, int id, std::string *out
   return false;
 }
 
-void WriteResponse(const std::vector<std::string> &roots, int id, const std::string &json) {
+// Whether a root took it.
+bool WriteResponse(const std::vector<std::string> &roots, int id, const std::string &json) {
+  bool written = false;
   for (const std::string &root : roots) {
     // The server mkdirs responses/ at Spool construction; recreate it here so a
     // half-provisioned root still gets its mirror copy (native code, no sandbox).
     bridge_files::MakeDirectory(Join(root, "responses"));
-    bridge_files::Replace(Join(root, ("responses/" + CommandName(id)).c_str()), json);
+    if (bridge_files::Replace(Join(root, ("responses/" + CommandName(id)).c_str()), json)) written = true;
   }
+  return written;
 }
 
 bool Contains(const std::vector<int> &ids, int id) {
@@ -111,7 +120,15 @@ bool Contains(const std::vector<int> &ids, int id) {
 }
 
 bool IsMutation(const std::string &op) {
-  return op == "add_notes" || op == "clear_notes" || op == "load_in_channel" || op == "load_audio_clip";
+  return op == "add_notes" || op == "load_in_channel" || op == "load_audio_clip";
+}
+
+// Whether FL's script still has time to run a command the engine wrote. A command with no end
+// would wait in its file for any later turn.
+bool InTime(double expires_at) {
+  const double left =
+      expires_at - std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+  return left > 0 && left <= kMaxEditWaitSeconds;
 }
 
 bool IsToken(const std::string &token) {
@@ -124,12 +141,40 @@ bool IsKnownOp(const std::string &op) {
   return IsMutation(op) || op == "ping" || op == "capture_start" || op == "capture_stop" || op == "stream_start" || op == "stream_stop";
 }
 
+// The first argument of a song-changing command that this Bridge would not act on, else "".
+// Ignoring one would edit the song in a way the sender did not ask for and answer ok.
+std::string UnknownArgument(const std::string &op, const minijson::Value *args) {
+  if (args == nullptr) return "";
+  const auto unknown = [](const minijson::Value &object, const std::set<std::string> &known) {
+    for (const auto &field : object.object) {
+      if (known.count(field.first) == 0) return field.first;
+    }
+    return std::string();
+  };
+  if (op != "add_notes") return unknown(*args, {"path", "hash"});
+  std::string name = unknown(*args, {"target", "notes", "ppq"});
+  const minijson::Value *notes = args->Get("notes");
+  if (notes == nullptr) return name;
+  for (const minijson::Value &note : notes->array) {
+    if (name.empty()) name = unknown(note, {"key", "start", "length", "velocity", "pan", "color"});
+  }
+  return name;
+}
+
 // A regular file at a UTF-8 path. FL may raise a dialog for a name it cannot
 // open, and a dialog stalls the GUI thread every command runs on, so a missing
 // file is refused before FL sees it.
 bool IsRegularFile(const std::string &utf8_path) {
   std::error_code error;
   return std::filesystem::is_regular_file(std::filesystem::u8path(utf8_path), error) && !error;
+}
+
+// An FL score file, at a valid UTF-8 path. The engine writes it for one edit, unlike a sample,
+// which FL keeps using from the user's own folder.
+bool IsScore(const std::string &utf8_path) {
+  std::string end = std::filesystem::u8path(utf8_path).extension().u8string();
+  for (char &c : end) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+  return end == ".fsc";
 }
 
 // Decode one UTF-8 code point at text[*at], advancing *at. False on any
@@ -199,10 +244,32 @@ bool ProjectEpoch::Matches(const std::string &token) const {
   return !token.empty() && token == token_ && !invalid_.load();
 }
 
+namespace {
+// UTF-8 that a heartbeat line can hold.
+bool IsOneLine(const std::string &text) {
+  for (std::size_t at = 0; at < text.size();) {
+    std::uint32_t point = 0;
+    if (!NextCodePoint(text, &at, &point) || point < 0x20 || point == 0x7F) return false;
+  }
+  return true;
+}
+}  // namespace
+
+std::optional<std::string> HostProjectFile(TFruityPlugHost *host, std::intptr_t host_tag) {
+  constexpr std::size_t kLongestName = 1024;  // file systems stop at 255 characters
+  const auto *raw = reinterpret_cast<const char *>(
+      fl_abi::HostDispatch(host, host_tag, FHD_GetProjectInfo, GPI_FileName, 0));
+  if (raw == nullptr) return std::nullopt;
+  // FL reuses the buffer, so copy it before anything else can call the host.
+  std::string name;
+  while (name.size() < kLongestName && raw[name.size()] != '\0') name += raw[name.size()];
+  if (name.size() == kLongestName || !IsOneLine(name)) return std::nullopt;
+  return name;
+}
+
 std::string FormatHeartbeat(const HeartbeatState &s) {
   // Fixed key set and order: the first block is the historical heartbeat the
-  // existing tools read; proto/pat/chan are the docs/27 s6 additions L1's
-  // detect() parses. pat/chan are -1 when unknown.
+  // existing tools read; proto is what L1's detect() matches.
   std::string out;
   out += "tick=" + std::to_string(s.tick) + "\n";
   out += "applied=" + std::to_string(s.applied) + "\n";
@@ -216,10 +283,17 @@ std::string FormatHeartbeat(const HeartbeatState &s) {
   out += "gui_pending=" + std::to_string(s.gui_pending) + "\n";
   out += "tick_on_gui=" + std::to_string(s.tick_on_gui) + "\n";
   out += "instances=" + std::to_string(s.instances) + "\n";
-  out += "proto=" + std::to_string(s.proto) + "\n";
+  out += "proto=" + std::to_string(kMutationProto) + "\n";
   if (IsToken(s.project_epoch)) out += "project_epoch=" + s.project_epoch + "\n";
-  out += "pat=" + std::to_string(s.pattern) + "\n";
-  out += "chan=" + std::to_string(s.channel) + "\n";
+  if (s.project_file) out += "project_file=" + *s.project_file + "\n";
+  if (s.song) {
+    out += "saves=" + s.song->saves + "\n";
+    if (!s.song->path.empty() && IsOneLine(s.song->path)) {
+      out += "song_file=" + s.song->path + "\n";
+      out += "song_size=" + std::to_string(s.song->stamp.size) + "\n";
+      out += "song_modified_ns=" + std::to_string(s.song->stamp.modified_ns) + "\n";
+    }
+  }
   out += "event_seq=" + std::to_string(s.event_seq) + "\n";
   out += "event_dropped=" + std::to_string(s.event_dropped) + "\n";
   out += std::string("abi=") + s.abi + "\n";
@@ -328,13 +402,8 @@ std::string UserDataDir(const char *home) {
 }
 
 static std::vector<std::string> SettingsSpools(const std::string &user_data) {
-  std::vector<std::string> roots;
-  if (user_data.empty()) return roots;
-  const char *subdirs[] = {"Piano roll scripts/FLMCP", "Piano roll scripts"};
-  for (const char *sub : subdirs) {
-    roots.push_back(user_data + "/FL Studio/Settings/" + sub);
-  }
-  return roots;
+  if (user_data.empty()) return {};
+  return {user_data + "/FL Studio/Settings/Piano roll scripts/FLMCP"};
 }
 
 std::vector<std::string> SpoolRoots(const char *home, const char *spool_root) {
@@ -342,7 +411,7 @@ std::vector<std::string> SpoolRoots(const char *home, const char *spool_root) {
   return SettingsSpools(UserDataDir(home));
 }
 
-std::vector<std::string> LiveSpoolRoots() {
+static std::vector<std::string> SharedSpoolRoots() {
   const auto root = bridge_files::Environment("FLMCP_SPOOL_ROOT");
   if (!root.empty()) return {root};
   // Match Python's Path.home() on Windows even if a shell also set HOME.
@@ -355,6 +424,80 @@ std::vector<std::string> LiveSpoolRoots() {
   const auto selected = UserDataDir(home.c_str());
   if (selected.empty() || !DirExistsUtf8(selected + "/FL Studio/Settings")) return {};
   return SettingsSpools(selected);
+}
+
+static bool ProcessRunning(long pid) {
+#if defined(_WIN32)
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+  if (process == nullptr) return GetLastError() != ERROR_INVALID_PARAMETER;  // the one answer for no such process
+  DWORD code = 0;
+  const bool running = !GetExitCodeProcess(process, &code) || code == STILL_ACTIVE;
+  CloseHandle(process);
+  return running;
+#else
+  return kill(static_cast<pid_t>(pid), 0) == 0 || errno != ESRCH;
+#endif
+}
+
+static bool IsMailboxFile(const std::string &name) {
+  return name.compare(0, 7, "bridge_") == 0 || name.compare(0, 13, "consumed.json") == 0 || name == "commands" ||
+         name == "responses" || name == "captures";
+}
+
+// The process a mailbox belongs to, or 0 for a folder that is not one. A user's folder can
+// also be named with digits, so a mailbox must hold a heartbeat. Every delete below asks this.
+static long MailboxOwner(const std::filesystem::path &folder) {
+  const std::string name = folder.filename().u8string();
+  if (name.empty() || name.size() > 9 || name.find_first_not_of("0123456789") != std::string::npos) return 0;
+  std::error_code ec;
+  return std::filesystem::is_regular_file(folder / "bridge_heartbeat.txt", ec) ? std::stol(name) : 0;
+}
+
+// Delete a mailbox's own files, the heartbeat last so that an interrupted delete is still
+// recognised, then the folder if nothing else is in it.
+static void DeleteMailbox(const std::filesystem::path &folder) {
+  namespace fs = std::filesystem;
+  const fs::path heartbeat = folder / "bridge_heartbeat.txt";
+  std::error_code ec;
+  std::vector<fs::path> files;
+  for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+    if (IsMailboxFile(it->path().filename().u8string()) && it->path() != heartbeat) files.push_back(it->path());
+  }
+  for (const auto &file : files) fs::remove_all(file, ec);
+  fs::remove(heartbeat, ec);
+  fs::remove(folder, ec);
+}
+
+std::vector<std::string> LiveSpoolRoots() {
+  namespace fs = std::filesystem;
+#if defined(_WIN32)
+  const long pid = static_cast<long>(GetCurrentProcessId());
+#else
+  const long pid = static_cast<long>(getpid());
+#endif
+  // FL can unload and reload the plugin. The environment remembers that this process
+  // already owns its mailbox, which may hold a command it has not read yet.
+  const std::string own = std::to_string(pid);
+  const bool claimed = bridge_files::Environment("FLMCP_MAILBOX_PID") == own;
+  auto roots = SharedSpoolRoots();
+  for (std::string &root : roots) {
+    std::error_code ec;
+    std::vector<fs::path> stale;
+    for (fs::directory_iterator it(bridge_files::Native(root), ec), end; !ec && it != end; it.increment(ec)) {
+      const long owner = MailboxOwner(it->path());
+      if (owner == 0) continue;
+      if (owner == pid ? !claimed : !ProcessRunning(owner)) stale.push_back(it->path());
+    }
+    for (const auto &folder : stale) DeleteMailbox(folder);
+    root += "/" + own;
+    fs::create_directories(bridge_files::Native(root), ec);
+  }
+#if defined(_WIN32)
+  _putenv_s("FLMCP_MAILBOX_PID", own.c_str());
+#else
+  setenv("FLMCP_MAILBOX_PID", own.c_str(), 1);
+#endif
+  return roots;
 }
 
 // --- load_in_channel -----------------------------------------------------------
@@ -493,7 +636,7 @@ float NoteVol(const TNoteParams &note) {
   return vol;
 }
 
-NotesParamsBuffer BuildNotesParams(const minijson::Value &args, int ppq_default, bool empty_first) {
+NotesParamsBuffer BuildNotesParams(const minijson::Value &args, int ppq_default) {
   NotesParamsBuffer buf;
 
   const minijson::Value *notes = args.Get("notes");
@@ -512,25 +655,9 @@ NotesParamsBuffer BuildNotesParams(const minijson::Value &args, int ppq_default,
   const double ppq = buf.used_default_ppq ? static_cast<double>(ppq_default) : ppq_field->number;
   buf.ppq = static_cast<int>(ppq);
 
-  const bool replace = empty_first || args.Str("mode", "merge") == "replace";
-
-  // A concrete target or nothing - see the header for why -1 is not an option.
-  const minijson::Value *target = args.Get("target");
-  if (target == nullptr || target->type != minijson::Type::Object) {
-    buf.error = "command carries no target object";
-    return buf;
-  }
-  const int pat_num = target->Int("pattern", 0);
-  const int chan_num = target->Int("channel", -1);
-  if (pat_num < 1 || chan_num < 0) {
-    buf.error = "target must name a concrete pattern (>= 1) and channel (>= 0)";
-    return buf;
-  }
-
   // TNoteParams is #pragma pack(1) and TNotesParams ends in a flexible array,
   // so size from offsetof, not sizeof (which would fold in the trailing
-  // element). ONE SPARE ZEROED SLOT past Count, always: it gives a pure clear
-  // (count 0 + replace) a valid NoteParams[0], and an inclusive
+  // element). ONE SPARE ZEROED SLOT past Count, always: an inclusive
   // `for i := 0 to Count` on FL's side still lands in memory we own and
   // zeroed - the same medicine bridge.cpp's ExtReserved tail applies to the
   // object, for the same reason (FL 2026 reads past documented struct ends).
@@ -543,9 +670,9 @@ NotesParamsBuffer BuildNotesParams(const minijson::Value &args, int ppq_default,
   }
 
   params->Target = 1;  // piano roll
-  params->Flags = replace ? NPF_EmptyFirst : 0;
-  params->PatNum = pat_num;
-  params->ChanNum = chan_num;
+  params->Flags = 0;  // add to the notes that are there
+  params->PatNum = -1;  // FL's current pattern and selected channel: see the header
+  params->ChanNum = -1;
   params->Count = count;
 
   for (int i = 0; i < count; ++i) {
@@ -610,6 +737,11 @@ std::vector<int> ReadConsumedIds(const std::vector<std::string> &roots) {
 }
 
 bool AlreadyConsumed(const std::vector<std::string> &roots, int id) {
+  for (const std::string &root : roots) {
+    std::error_code error;
+    const auto receipt = bridge_files::Native(Join(root, ("responses/" + CommandName(id)).c_str()));
+    if (std::filesystem::exists(receipt, error) || error) return true;  // cannot tell: never run it twice
+  }
   return Contains(ReadConsumedIds(roots), id);
 }
 
@@ -627,8 +759,7 @@ int RecordConsumed(const std::vector<std::string> &roots, int id) {
   }
   json += "]}";
 
-  // Same tombstone the server writes on timeout and the pyscript writes on
-  // consume; the ledger, not the tombstone, is what correctness depends on
+  // Same tombstone the server writes on timeout; the ledger, not the tombstone, is what correctness depends on
   // (a root may be readable but not writable). Keyed by id, so a UDP-carried
   // command tombstones only its own mirrored file (usually absent) and can
   // never clobber a different command queued on disk.
@@ -649,7 +780,7 @@ int RecordConsumed(const std::vector<std::string> &roots, int id) {
 ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
                           const std::vector<std::string> &roots, const ProjectEpoch &project, int ppq_default,
                           const std::string &payload_json, ResultCache *cache,
-                          CaptureControl *capture) {
+                          CaptureControl *capture, bool in_turn) {
   ExecResult result;
   PollOutcome &outcome = result.outcome;
 
@@ -703,12 +834,13 @@ ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
   }
   if (AlreadyConsumed(roots, id)) {
     // Different clients can allocate the same integer. Only an identical retry
-    // on the same song may claim an earlier receipt, never a bare ledger hit.
+    // may claim an earlier receipt, never a bare ledger hit. A song-changing
+    // command has one receipt, its file in responses/.
     result.duplicate = true;
     outcome.id = id;
     outcome.op = op;
     const std::string *cached = cache != nullptr ? cache->Find(id, payload_json) : nullptr;
-    if (cached && (!mutation || (bound && project.Matches(epoch)))) {
+    if (cached) {
       result.ack_json = *cached;
     } else {
       outcome.error = "No matching receipt for a consumed command";
@@ -724,23 +856,46 @@ ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
   outcome.op = op;
 
   // Claim before executing: a command that crashes FL must not replay on
-  // restart and crash it again. Same ordering as the pyscript (_consume_all
-  // runs before the proto check and the handler). THE crash-safety invariant -
-  // do not reorder.
+  // restart and crash it again. THE crash-safety invariant - do not reorder.
   const int claimed = RecordConsumed(roots, id);
 
-  // Trace writes to disk and argument preparation can take time. Validate the
-  // epoch after both, at the actual GUI dispatch. A reentrant load also vetoes
+  // The receipt and trace writes and argument preparation can take time. Validate
+  // the epoch after them, at the actual GUI dispatch. A reentrant load also vetoes
   // SetDirty on the next song.
   bool uncertain = false;
+  const double expires_at = command.Num("expires_at", 0);
+  std::string score, score_hash;  // the score file this command loads, and what its bytes must be
+  const auto score_is = [&] {
+    std::string bytes;
+    return score.empty() || (ReadFile(score, &bytes) && TextHash(bytes) == score_hash);
+  };
   auto apply = [&](int call, std::intptr_t value, const char *enter, const char *done, int notes) {
+    if (!WriteResponse(roots, id, "{\"id\": " + std::to_string(id) + ", \"ok\": false" + receipt +
+                                      ", \"outcome_unknown\": true, \"err\": \"FL has not finished this edit\"}")) {
+      outcome.error = "Unable to write a receipt before dispatch";
+      return false;
+    }
     Trace(enter, id, notes);
     if (!project.Matches(epoch)) {
       outcome.error = "FL project changed before dispatch";
       return false;
     }
+    if (!InTime(expires_at)) {
+      outcome.error = op + " came too late to run";
+      return false;
+    }
+    if (!score_is()) {
+      outcome.error = "The score file is not the one this command was made for";
+      return false;
+    }
+    outcome.reached_fl = true;
     fl_abi::HostDispatch(host, host_tag, call, 0, value);
     Trace(done, id, notes);
+    if (!score_is()) {
+      outcome.error = "The score file changed while FL read it";
+      uncertain = true;
+      return false;
+    }
     if (project.Matches(epoch)) {
       fl_abi::HostDispatch(host, host_tag, FHD_SetDirty, 0, 0);
       Trace("FHD_SetDirty:return", id, notes);
@@ -755,12 +910,19 @@ ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
   CaptureReceipt capture_receipt;
   std::string discover_result;  // wp_* ops embed their pass output here
   const int required = mutation ? kMutationProto : kProtoVersion;
+  const std::string unknown = mutation ? UnknownArgument(op, command.Get("args")) : "";
   if (ambiguous) {
     outcome.error = "Ambiguous command fields";
   } else if (command.Num("proto", 0) != required) {
     outcome.error = "protocol mismatch: " + op + " requires v" + std::to_string(required);
+  } else if (mutation && !in_turn) {
+    outcome.error = op + " runs only when FL's controller script asks for it";
   } else if (mutation && (!bound || !project.Matches(epoch))) {
     outcome.error = "Unverified FL project or request";
+  } else if (mutation && !InTime(expires_at)) {
+    outcome.error = op + " came too late to run";
+  } else if (!unknown.empty()) {
+    outcome.error = op + " does not take '" + unknown + "'";
   } else if (mutation && !claimed) {
     outcome.error = "Unable to record the command before dispatch";
   } else if (op == "ping") {
@@ -808,6 +970,7 @@ ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
       outcome.error = capture_receipt.error;
       summary = outcome.ok ? "stream stopped" : "stream did not stop";
     }
+#if defined(FLMCP_LAB_DISCOVERY)
   } else if (bridge_discover::IsDiscoverOp(op)) {
     // Discovery rides the ONE executor: claimed-once like any command (the
     // RecordConsumed above already ran, so a discover call that crashes FL
@@ -826,7 +989,8 @@ ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
       outcome.ok = true;
       summary = "discovery op " + op + " complete";
     }
-  } else if (op == "add_notes" || op == "clear_notes") {
+#endif
+  } else if (op == "add_notes") {
     const minijson::Value *args = command.Get("args");
     minijson::Value no_args;
     no_args.type = minijson::Type::Object;
@@ -835,19 +999,16 @@ ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
     if (host == nullptr) {
       outcome.error = "no plugin host";
     } else {
-      NotesParamsBuffer buf = BuildNotesParams(checked_args, ppq_default, op == "clear_notes");
+      NotesParamsBuffer buf = BuildNotesParams(checked_args, ppq_default);
       if (buf.params == nullptr) {
         outcome.error = buf.error;
       } else if (apply(FHD_AddNotesToPR, reinterpret_cast<std::intptr_t>(buf.params),
                        "FHD_AddNotesToPR:enter", "FHD_AddNotesToPR:return", buf.count)) {
         outcome.notes_written = buf.count;
-        // A note write to PatNum >= 1 made that pattern current (SetCurrentPattern
-        // side effect); record it so the heartbeat can publish `pat=`.
-        outcome.pattern_after = buf.params->PatNum;
         outcome.ok = true;
         summary = "applied " + std::to_string(buf.count) + " note(s) via FHD_AddNotesToPR at ppq " +
                   std::to_string(buf.ppq);
-        if (buf.used_default_ppq && op == "add_notes") {
+        if (buf.used_default_ppq) {
           summary += " (WARNING: command carried no ppq stamp; assumed default " +
                      std::to_string(ppq_default) + " - horizontal placement unverified)";
         }
@@ -872,13 +1033,19 @@ ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
         outcome.error = name.error;
       } else if (!IsRegularFile(path->text)) {
         outcome.error = "no file at " + path->text;
-      } else if (apply(host_call, reinterpret_cast<std::intptr_t>(name.bytes.data()),
-                       clip ? "FHD_LoadAudioClip:enter" : "FHD_LoadInChannel:enter",
-                       clip ? "FHD_LoadAudioClip:return" : "FHD_LoadInChannel:return", 0)) {
-        outcome.ok = true;
-        // FL returns nothing; the server selects the channel (or playlist position) first and reads
-        // the result back itself.
-        summary = "sent " + path->text + " via " + (clip ? "FHD_LoadAudioClip" : "FHD_LoadInChannel");
+      } else {
+        if (IsScore(path->text)) {
+          score = path->text;
+          score_hash = args->Str("hash", "");
+        }
+        if (apply(host_call, reinterpret_cast<std::intptr_t>(name.bytes.data()),
+                  clip ? "FHD_LoadAudioClip:enter" : "FHD_LoadInChannel:enter",
+                  clip ? "FHD_LoadAudioClip:return" : "FHD_LoadInChannel:return", 0)) {
+          outcome.ok = true;
+          // FL returns nothing; the server selects the channel (or playlist position) first and reads
+          // the result back itself.
+          summary = "sent " + path->text + " via " + (clip ? "FHD_LoadAudioClip" : "FHD_LoadInChannel");
+        }
       }
     }
   } else {
@@ -911,11 +1078,49 @@ ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
   if (!summary.empty()) json += ", \"summary\": \"" + minijson::Escape(summary) + "\"";
   json += "}";
   result.ack_json = json;
-  if (cache != nullptr) cache->Put(id, payload_json, json);
+  if (cache != nullptr && !mutation) cache->Put(id, payload_json, json);
   // Written for every claimed command regardless of carrier: fl_doctor, the
   // differential tests, and the server's await_response all read one place.
-  WriteResponse(roots, id, json);
+  if (!WriteResponse(roots, id, json) && outcome.reached_fl) {
+    outcome.ok = false;
+    outcome.error = "Unable to write the receipt after dispatch";
+  }
   return result;
+}
+
+// --- the controller script's edit ---------------------------------------------
+
+std::string TextHash(const std::string &text) {
+  std::uint64_t hash = 0xcbf29ce484222325ULL;
+  for (const char c : text) hash = (hash ^ static_cast<unsigned char>(c)) * 0x100000001b3ULL;
+  char out[17];
+  snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(hash));
+  return out;
+}
+
+std::string ScriptEdit::Prepare(const std::vector<std::string> &roots, int id) {
+  EndTurn();
+  number_ = 0;
+  if (AlreadyConsumed(roots, id) || !ReadCommand(roots, id, &text_)) return "";
+  std::random_device source;
+  while (number_ == 0 || number_ == id) number_ = static_cast<int>(source() & INT_MAX);
+  prepared_ = std::chrono::steady_clock::now();
+  waiting_ = true;
+  return std::to_string(number_) + " " + TextHash(text_);
+}
+
+PollOutcome ScriptEdit::Run(TFruityPlugHost *host, std::intptr_t host_tag, const std::vector<std::string> &roots,
+                            const ProjectEpoch &project, int ppq_default) {
+  if (!waiting_) return PollOutcome();
+  waiting_ = false;  // first: FL can call back during the edit, or never return from it
+  const std::string text = std::move(text_);
+  if (std::chrono::steady_clock::now() - prepared_ > kMaxTurn) return PollOutcome();
+  return ExecuteCommand(host, host_tag, roots, project, ppq_default, text, nullptr, nullptr, /*in_turn=*/true).outcome;
+}
+
+void ScriptEdit::EndTurn() {
+  if (waiting_) number_ = 0;
+  waiting_ = false;
 }
 
 // --- the file-spool carrier ---------------------------------------------------
@@ -923,16 +1128,13 @@ ExecResult ExecuteCommand(TFruityPlugHost *host, std::intptr_t host_tag,
 PollOutcome PollOnce(TFruityPlugHost *host, std::intptr_t host_tag,
                      const std::vector<std::string> &roots, const ProjectEpoch &project, int ppq_default,
                      ResultCache *cache, CaptureControl *capture) {
-  // Lowest fresh id first: the server allocates ids in send order, and the
-  // pyscript applies in the same order, so both consumers agree on sequencing.
+  // Lowest fresh id first.
   std::vector<int> pending = QueueIds(roots);
   if (pending.empty()) return PollOutcome();
-  std::vector<int> consumed = ReadConsumedIds(roots);
-
   std::string text;
   bool found = false;
   for (int candidate : pending) {
-    if (Contains(consumed, candidate)) continue;
+    if (AlreadyConsumed(roots, candidate)) continue;
     if (ReadCommand(roots, candidate, &text)) {
       found = true;
       break;

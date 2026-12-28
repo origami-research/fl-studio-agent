@@ -47,7 +47,7 @@ def test_missing_value_falls_back_to_documents(home):
 def test_unavailable_error_names_the_resolved_folder(home):
     custom = home / "Music" / "Image-Line"
     _reg(home, f'<Value Name="Shared data" Type="2">{custom}/</Value>')
-    carrier = SpoolCarrier()
+    carrier = SpoolCarrier(spool_roots)
     with pytest.raises(SpoolUnavailable, match=str(custom)):
         carrier.send(SpoolCommand(id=1, op="ping", args={}))
 

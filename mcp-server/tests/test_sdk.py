@@ -10,9 +10,6 @@ mode drops by design (noted per docs/21 reporting duty):
   the failing line and later calls simply never run.
 - stale-handle generation machinery: no cached manifest/handles exist; every
   read re-resolves against the session and returns confirmed state.
-- undo_last returning the undone ActionEntry + shadow stale-marking: v2
-  ``undo()`` sends FL's own undo; the store keeps its provenance-labeled
-  claim (a shadow claim is exactly that - docs/21 provenance rule).
 - bootstrap/manifest persistence: no manifest; channels come from snapshot().
 """
 
@@ -161,7 +158,7 @@ def test_invalid_note_range_raises_typed_sdk_error_before_write(fl, fake_session
     assert "Track.write" in exc_info.value.message
     assert "key" in exc_info.value.message
     assert "Fix the argument" in exc_info.value.fix
-    assert fake_session.store.last_action() is None
+    assert not list(fake_session.store.history())
 
 
 def test_invalid_write_mode_raises_typed_sdk_error_before_write(fl, fake_session):
@@ -171,7 +168,7 @@ def test_invalid_write_mode_raises_typed_sdk_error_before_write(fl, fake_session
     assert exc_info.value.category == "invalid_argument"
     assert "Track.write" in exc_info.value.message
     assert "merge" in exc_info.value.message
-    assert fake_session.store.last_action() is None
+    assert not list(fake_session.store.history())
 
 
 def test_rejected_write_raises_and_applies_nothing(fl, fake_session):
@@ -182,7 +179,7 @@ def test_rejected_write_raises_and_applies_nothing(fl, fake_session):
 
     assert exc_info.value.category == "note_plane_unavailable"
     assert fl.pattern().track("Bass").notes() == []
-    assert fake_session.store.last_action() is None  # nothing recorded either
+    assert not list(fake_session.store.history())  # nothing recorded either
 
 
 def test_rejection_halts_a_script_before_later_writes(fl, fake_session):
@@ -297,9 +294,9 @@ def test_writes_record_history_write_through(fl, fake_session):
     fl.pattern().track("Bass").write(make_notes("C4"), mode="replace")
     fl.pattern().track("Bass").write([], mode="replace")
 
-    ops = [e.op for e in fake_session.store.history()]
-    assert ops == ["add_notes", "clear_notes"]
-    assert fake_session.store.last_action().backend == "project-write"
+    actions = list(fake_session.store.history())
+    assert [a.op for a in actions] == ["add_notes", "clear_notes"]
+    assert actions[-1].backend == "bridge"
 
 
 # -- reads return confirmed state ---------------------------------------------
@@ -394,7 +391,7 @@ def test_the_scene_mixer_and_tempo_are_plain_objects_in_run(fl, fake_session):
     """What get_scene reads, the mixer and the tempo are reachable as Python objects."""
     fake_session.mixer_tracks = lambda: [MixerTrack(index=0, name="Master"), MixerTrack(index=1, name="Drums", solo=True)]
     assert [(t.name, t.solo) for t in fl.mixer] == [("Master", False), ("Drums", True)]
-    with pytest.raises(errors.ToolError, match="cannot be read in this session"):  # no song, as get_scene
+    with pytest.raises(errors.ToolError, match=r"never been saved.*, so its layout and notes are unknown"):
         fl.scene()
     with pytest.raises(errors.ToolError, match='detail must be "summary" or "notes"'):
         fl.scene(detail="all")
@@ -564,30 +561,20 @@ def test_set_param_accepts_index_or_name_and_returns_readback(fl):
     )
 
 
-# -- transport -----------------------------------------------------------------
+# -- no undo: FL does not say who made its last change ---------------------------
 
 
-def test_undo_takes_back_the_last_call(fl, fake_session):
-    fl.undo()
-    assert fake_session.undone == [None]
+@pytest.mark.parametrize("call", ["undo", "draft"])
+def test_undo_and_draft_raise_before_the_session_or_the_block_does_anything(monkeypatch, call):
+    class Untouched:
+        def __getattr__(self, name):
+            pytest.fail(f"fl.{call} reached session.{name}")
 
-
-def test_a_draft_takes_back_its_changes_on_exit(fl, fake_session):
-    with fl.draft():
-        pass
-    assert fake_session.undone == [7]
-
-
-def test_a_draft_keeps_its_changes_when_told_to(fl, fake_session):
-    with fl.draft() as d:
-        d.keep()
-    assert fake_session.undone == []
-
-
-def test_a_draft_takes_its_changes_back_when_the_block_raises(fl, fake_session):
-    with pytest.raises(RuntimeError), fl.draft():
-        raise RuntimeError("stop")
-    assert fake_session.undone == [7]
+    fl = sdk.FL(Untouched())
+    refusal = pytest.raises(errors.ToolError, match=f"fl.{call} is not available.*Nothing was changed")
+    with refusal as refused, getattr(fl, call)():
+        pytest.fail("the block ran")
+    assert refused.value.category == "unsupported_in_live_session" and not refused.value.retryable
 
 
 # -- theory integration (fl_mcp/theory.py, imported untouched) -----------------

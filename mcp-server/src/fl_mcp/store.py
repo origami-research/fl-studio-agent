@@ -4,7 +4,8 @@ FL has no live note getter (PROBE_VERDICT Q1, re-checked 2026-10-18), so the
 note state of a target this session wrote is the state FL confirmed for that
 write; every other target is whatever the project held when FL loaded it,
 and a later save of the project (FL saving its live state) supersedes the
-records from a different file revision (docs/27 "Note state"). The state is in memory on purpose: it describes the
+records from a different file revision (docs/27 "Note state"). Neither counts once FL
+shows a change fl did not make (session/live.py). The state is in memory on purpose: it describes the
 FL session this server drives, and a later server must not inherit claims
 about an FL that has since been reset. The action log (before/after hashes
 and the structured delta per write) is durable history. No FL IO here - the
@@ -18,6 +19,7 @@ import json
 import threading
 from collections import Counter
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from pydantic import TypeAdapter
@@ -54,6 +56,32 @@ NoteState = dict[tuple[int, int], tuple[ProjectRevision | None, list[Note]]]
 def file_revision(project: Path) -> ProjectRevision:
     stat = project.stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+@dataclass(frozen=True)
+class Seen:
+    """The notes the caller last read or wrote in each roll of one song. A replacement is made from
+    these, so it may only land while FL still has them (session/notes.py)."""
+
+    # A key with None for its pattern or channel was read whole: a roll it did not list was empty.
+    rolls: dict[tuple[int | None, int | None], list[Note]] = field(default_factory=dict)
+
+    def read(self, pattern: int | None, channel: int | None, rolls: dict[tuple[int, int], list[Note]]) -> Seen:
+        kept = {
+            (p, c): notes for (p, c), notes in self.rolls.items()
+            if pattern not in (None, p) or channel not in (None, c)
+        }
+        return Seen({**kept, (pattern, channel): [], **rolls})
+
+    def copied(self, source: int, dest: int) -> Seen:
+        """FL made pattern ``dest`` a copy of ``source``, so the caller knows as much of it."""
+        rolls = {(p, c): notes for (p, c), notes in self.rolls.items() if p != dest}
+        return Seen(rolls | {(dest, c): notes for (p, c), notes in rolls.items() if p == source})
+
+    def notes(self, target: Target) -> list[Note] | None:
+        """None: the caller never read or wrote this roll."""
+        p, c = target.pattern, target.channel
+        return next((self.rolls[key] for key in ((p, c), (p, None), (None, c), (None, None)) if key in self.rolls), None)
 
 
 class Store:
@@ -136,10 +164,6 @@ class Store:
                 return iter(())
             lines = self.actions_path.read_text(encoding="utf-8").splitlines()
         return (ActionEntry.model_validate_json(line) for line in lines if line.strip())
-
-    def last_action(self) -> ActionEntry | None:
-        entries = list(self.history())
-        return entries[-1] if entries else None
 
 
 # -- pure functions ---------------------------------------------------------------

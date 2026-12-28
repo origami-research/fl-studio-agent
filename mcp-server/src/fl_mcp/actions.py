@@ -14,15 +14,13 @@ either path.
 Only changes in a row merge, so the list keeps FL's order and every sentence
 is true of the state it describes: three or more changes of one kind in a row
 become one sentence listing every item ("Set volume on 5 tracks: kick 0.60,
-..."), repeated undos become "Undid 4 actions in FL", and an identical
-sentence repeated in a row is counted. Changes are told apart by what they
+..."), and an identical sentence repeated in a row is counted. Changes are told apart by what they
 touch (channel and pattern), never by a name two channels may share.
 """
 
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -68,7 +66,6 @@ class _Kind:
     many: str  # the grouped sentence's lead: {n} counts targets, {tracks} the tracks they are on
     item: Callable[[str, Any], str]  # one target inside the grouped sentence
     adds: bool = False  # repeated changes to one target add up (merged notes) instead of the last standing
-    group_at: int = GROUP_AT
 
 
 @dataclass(frozen=True)
@@ -80,6 +77,10 @@ class _Entry:
     label: str = ""  # how the target reads
     value: Any = None
     track: int | None = None  # the channel it is on, for counting and telling equal names apart
+
+
+def _unchecked(why: str | None) -> list[_Entry]:
+    return [] if why is None else [_Entry(f"Earlier clips of this pattern could not be checked. {why}")]
 
 
 class _Run:
@@ -113,7 +114,7 @@ class _Run:
         kind = self.entry.kind
         if kind is None:
             return [self.entry.sentence + (f" ({self.count} times)" if self.count > 1 else "")]
-        if self.count < kind.group_at:
+        if self.count < GROUP_AT:
             return [entry.sentence for entry in self.first]
         if len(self.values) == 1:
             ((label, value, _),) = self.values.values()
@@ -167,15 +168,6 @@ _PITCH = _Kind(
     one=lambda t, v: f"Set {t} pitch to {v} semitones", many="Set pitch on {tracks}", item=lambda t, v: f"{t} {v}"
 )
 _TEMPO = _Kind(one=lambda t, v: f"Set tempo to {v} BPM", many="Set tempo", item=lambda t, v: v)
-_UNDO = _Kind(
-    one=lambda t, v: "Undid the last action in FL" if v == 1 else f"Undid {v} actions in FL",
-    many="Undid",
-    item=lambda t, v: t,
-    adds=True,
-    group_at=2,
-)
-
-
 def _param_kind(track: str) -> _Kind:
     return _Kind(
         one=lambda t, v: f"Set {track} {t} to {v}",
@@ -363,22 +355,16 @@ class ActionLog:
     def _place(self, kwargs: Mapping[str, Any], result: list[PlacedClip]) -> list[_Entry]:
         if not result:
             return []
-        name = result[0].name
-        entries = []
-        for confirmed, message in (
-            (True, f"Placed {name} in the song"),
-            (False, f"FL did not confirm the placement of {name}"),
-        ):
-            bars = [str(c.bar) for c in result if (c.track is not None) == confirmed]
-            if bars:
-                where = "bar" if len(bars) == 1 else "bars"
-                entries.append(_Entry(f"{message} at {where} {', '.join(bars)}"))
-        return entries
+        bars = [str(c.bar) for c in result]
+        where = "bar" if len(bars) == 1 else "bars"
+        entry = _Entry(f"Placed {result[0].name} in the song at {where} {', '.join(bars)}")
+        return [entry, *_unchecked(result[0].unchecked)]
 
     def _automate(self, kwargs: Mapping[str, Any], result: AutomationTake) -> list[_Entry]:
-        last = result.bar + max(1, math.ceil(result.beats / 4 - 1e-9)) - 1
+        last = result.bar + result.bars - 1
         span = f"bar {result.bar}" if last == result.bar else f"bars {result.bar}-{last}"
-        return [_Entry(f"Automated {result.target} over {span} in pattern {result.pattern.number}")]
+        entry = _Entry(f"Automated {result.target} over {span} in pattern {result.pattern.number}")
+        return [entry, *_unchecked(result.unchecked)]
 
     def _check(self, kwargs: Mapping[str, Any], result: CheckResult) -> list[_Entry]:
         return [_Entry(_checked(result))]
@@ -405,7 +391,7 @@ class ActionLog:
         span = receipt.span
         parts = [_duration(span.seconds)]
         if span.start_bar > 1 or bars is not None:
-            last = span.start_bar + max(1, math.ceil(span.beats / 4 - 1e-9)) - 1
+            last = span.start_bar + span.bars - 1
             parts.append(f"of bar {span.start_bar}" if last == span.start_bar else f"of bars {span.start_bar}-{last}")
         if span.source == "pattern" and span.pattern is not None:
             parts.append(f"of pattern {span.pattern}")
@@ -418,10 +404,6 @@ class ActionLog:
 
     def _save(self, kwargs: Mapping[str, Any], value: Any) -> list[_Entry]:
         return [_Entry("Saved the song")]
-
-    def _undo(self, kwargs: Mapping[str, Any], value: Any) -> list[_Entry]:
-        return [_Entry(_UNDO.one("", 1), _UNDO, ("undo",), ("undo",), "", 1)]
-
 
 _CALLS: dict[str, Callable[[ActionLog, Mapping[str, Any], Any], list[_Entry]]] = {
     "write_notes": ActionLog._write,
@@ -449,7 +431,6 @@ _CALLS: dict[str, Callable[[ActionLog, Mapping[str, Any], Any], list[_Entry]]] =
     "render_stems": ActionLog._stems,
     "separate": ActionLog._separate,
     "save_project": ActionLog._save,
-    "undo": ActionLog._undo,
 }
 
 

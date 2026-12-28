@@ -83,11 +83,6 @@ struct GetterSpec {
 // The curated SAFE getter table (goal 2 + 3 of the probe verdict).
 const std::vector<GetterSpec> &Getters();
 
-// The MIDI key wp_target plants for step `step`: unique per step so a file
-// readback attributes every landed note to one (PatNum, ChanNum) with no
-// ambiguity. Exposed for the test.
-int TargetStepKey(int step);
-
 // Run one wp_* op. `args` is the command's parsed `args` object; `roots` are
 // the spool roots (the first is where the durable in-flight checkpoint + the
 // wp_quarantine ledger live). `host` may be null in tests, in which case ops

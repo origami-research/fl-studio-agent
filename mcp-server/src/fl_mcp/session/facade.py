@@ -2,13 +2,11 @@
 plus create_session(), THE factory.
 
 Every method is a thin delegation; the behavior lives in the sibling modules
-(link, lifecycle, router, notes, controls, state). The division of labor is by
-CAPABILITY, chosen per call from evidence (docs/27 §2) - there is no flag.
+(link, notes, controls, state).
 """
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import os
 import sys
@@ -29,16 +27,12 @@ from fl_mcp.contract import (
     SceneSummary,
     fl_license_from_env,
 )
-from fl_mcp.core.carriers import CarrierUnavailable
-from fl_mcp.core.carriers.broker_client import BrokerControl
-from fl_mcp.core.carriers.spool import SpoolCarrier
+from fl_mcp.core.carriers import CarrierUnavailable, spool
+from fl_mcp.core.carriers.spool import SpoolCarrier, mailbox_roots
 from fl_mcp.core.carriers.udp import UdpCarrier
-from fl_mcp.core.carriers.wire import ControlUnavailable
 from fl_mcp.core.transport import Transport
-from fl_mcp.fl.paths import primary_settings_dir, sound_search_dir
-from fl_mcp.fl.process import bridge_pid
-from fl_mcp.observer import Observer
-from fl_mcp.ops import notes as ops_notes
+from fl_mcp.fl.paths import InvalidPreferences, sound_search_dir
+from fl_mcp.fl.process import ProcessListUnreadable
 from fl_mcp.platform import Platform, platform_for
 from fl_mcp.plugin_models import load_bundled_param_models
 from fl_mcp.schemas import (
@@ -72,6 +66,7 @@ from fl_mcp.schemas import (
     PluginParamModel,
     RenderReceipt,
     RollCheck,
+    SavedSong,
     SearchBy,
     SessionState,
     Sound,
@@ -79,33 +74,27 @@ from fl_mcp.schemas import (
     Target,
     WriteResult,
 )
-from fl_mcp.store import NoteState, ProjectRevision, Store, roll_revision
+from fl_mcp.store import ProjectRevision, Seen, Store, roll_revision
 
-from . import arrangement, controls, lifecycle, loading, preview, routing, state
+from . import arrangement, attach, controls, loading, preview, routing, songfile, state
 from . import check as check_mod
 from . import notes as note_ops
 from . import presets as preset_ops
 from .detect import (
+    BRIDGE_HEARTBEAT_FRESH_SECONDS,
     BRIDGE_PING_TIMEOUT_SECONDS,
     BridgeBreaker,
-    Capabilities,
-    detect,
-    freshest_heartbeat,
+    Heartbeat,
+    bridge_report,
     heartbeat_live,
-    read_heartbeat,
 )
-from .history import History
-from .link import ControlCarrier, ControlLink
-from .notes import BridgeLane, FileLane
+from .link import LIVE_ANSWER_SECONDS, ControlCarrier, ControlLink
+from .live import Live, OpenFile
+from .notes import NoteWriter
+from .songfile import UNREPORTED, SongFile
 
 log = logging.getLogger(__name__)
 
-# What an undo puts back besides FL: note state, placed clips, audio clips, and the song file's revision.
-_Caches = tuple[NoteState, list[PlacedClip], list[PlaylistClip], ProjectRevision | None]
-
-# The project this session may rewrite (the project-write backend's target).
-ENV_PROJECT = ENV_AGENT_PROJECT
-DEFAULT_PROJECT_NAME = "FLMCP Agent.flp"
 ENV_AUDIO_STREAM = "FLMCP_AUDIO_STREAM"
 _AUDIO_STREAM_POLL_SECONDS = 0.1
 _AUDIO_STREAM_RESPONSE_TIMEOUT_SECONDS = 2.0
@@ -113,6 +102,8 @@ _AUDIO_STREAM_RESPONSE_TIMEOUT_SECONDS = 2.0
 # landing usually finishes quickly, so wait once rather than turning that
 # ordinary serialization into a failed render request.
 RENDER_IN_FLIGHT_WRITE_WAIT_SECONDS = 15.0
+# How long a run waits for FL to finish loading a song: FL answered nothing for 17 to 18 s on 26.1.6 and 26.2.3.
+LOADING_SECONDS = 30.0
 
 
 def create_session(
@@ -122,76 +113,39 @@ def create_session(
     prewarm: bool = True,
 ) -> FLSession:
     """THE factory, called once at the entry point (server lifespan or
-    ``sdk.connect()``). Builds the wire (or None when python-rtmidi is missing
-    or ports can't open - tools then degrade honestly), the spool, the store,
-    and resolves the project file. No lazy construction hidden in getters."""
-    # Session mode (FLMCP_SPOOL_ROOT set, e.g. an arena contestant) uses
-    # BrokerControl: the machine-wide MIDI wire broadcasts pid-addressed
-    # requests through one bind-wins broker.
+    ``sdk.connect()``). Builds the spool and the
+    store; the link opens the wire when something first needs it.
+    The song's file is known once its Bridge reports it (songfile.py). No lazy
+    construction hidden in getters."""
     # The one host-OS read. FLSession takes its Platform by injection, so a
     # session built anywhere else never silently inherits the runner's OS.
     platform = platform or platform_for(sys.platform)
     # Likewise the one FLMCP_FL_LICENSE read: FLSession requires it injected.
     fl_license = fl_license_from_env(os.environ)
     spool_override = os.environ.get(ENV_SPOOL_ROOT)
-    control: ControlCarrier | None
-    control_factory: Callable[[], ControlCarrier]
-    if spool_override:
-        session_root = Path(spool_override)
-        endpoint = platform.broker_endpoint()
-        control = BrokerControl(session_root, endpoint)
-        control_factory = lambda: BrokerControl(session_root, endpoint)  # noqa: E731 - recycle = fresh carrier, same session
-    else:
-        # Every reopen (hot-plug recycle, post-reload reconnect) goes through
-        # the platform's wire too: Windows has provisioned ports, never virtual.
-        control_factory = platform.control_factory()
-        try:
-            control = control_factory()
-        except ControlUnavailable:
-            log.exception("control wire unavailable; tools degrade to file/spool backends")
-            control = None
-
-    override = os.environ.get(ENV_PROJECT)
-    if override:
-        candidate = Path(override).expanduser()
-        project = candidate if candidate.is_file() else None
-    else:
-        settings = primary_settings_dir()
-        candidate = settings.parent / "Projects" / DEFAULT_PROJECT_NAME if settings is not None else None
-        project = candidate if candidate is not None and candidate.is_file() else None
+    session_root = Path(spool_override) if spool_override else None
+    host_file = os.environ.get(ENV_AGENT_PROJECT)
 
     # Carrier by capability (docs/26 A4, now per CALL): one Transport over the
     # UDP carrier and the file spool, best-capability first, sharing one id
     # space and one consumed-ledger - everything downstream is carrier-blind.
+    mailbox = SpoolCarrier(lambda: session.mailboxes())
     session = FLSession(
-        control=control,
-        control_factory=control_factory,
-        transport=Transport([UdpCarrier(), SpoolCarrier()]),
-        store=Store(project_key=_project_key(project)),
-        project=project,
+        control_factory=platform.control_factory(session_root),
+        transport=Transport([UdpCarrier(lambda: session.mailboxes()), mailbox], mailbox),
+        store=Store(project_key="default"),
+        project=None,
+        host_file=Path(host_file).expanduser() if host_file else None,
         plugin_param_models=(
             load_bundled_param_models() if plugin_param_models is None else plugin_param_models
         ),
-        session_spool_root=Path(spool_override) if spool_override else None,
+        session_spool_root=session_root,
         platform=platform,
         fl_license=fl_license,
     )
     if prewarm:
         session.prewarm()  # a live bridge is used from the first write, not the second (#93)
     return session
-
-
-def _project_key(project: Path | None) -> str:
-    """A filesystem-safe, stable store key for a project path.
-
-    Single path component by construction: stem for readability plus a short
-    hash of the full path for uniqueness. Passing the raw path was a live bug -
-    pathlib's join replaces the base on an absolute right-hand side, pointing
-    the store at the .flp file itself."""
-    if project is None:
-        return "default"
-    digest = hashlib.sha1(str(project).encode()).hexdigest()[:8]
-    return f"{project.stem}-{digest}"
 
 
 class FLSession:
@@ -207,13 +161,13 @@ class FLSession:
     def __init__(
         self,
         *,
-        control: ControlCarrier | None,
         transport: Transport,
         store: Store,
         project: Path | None,
         platform: Platform,
         fl_license: FLLicense,
         control_factory: Callable[[], ControlCarrier],
+        host_file: Path | None = None,
         plugin_param_models: tuple[PluginParamModel, ...] = (),
         session_spool_root: Path | None = None,
         clock: Callable[[], float] = time.time,
@@ -224,18 +178,15 @@ class FLSession:
         # a check plays) run on ``monotonic`` and wait through ``sleep``.
         self._monotonic = monotonic
         self._sleep = sleep
-        self.link = ControlLink(control, factory=control_factory, clock=monotonic, sleep=sleep)
+        self.link = ControlLink(control_factory, self._prove_song, clock=monotonic, sleep=sleep, wall=lambda: self._clock())
         # The wall clock every Bridge heartbeat freshness check reads (the
         # heartbeat stamps unix_time), injected so it is one clock, not three.
         self._clock = clock
         self.plugin_param_models = plugin_param_models
         self.transport = transport
         self.store = store
-        self.project = project
         self.breaker = BridgeBreaker(ping=self._bridge_ping, clock=clock)
-        self.file_lane = FileLane(self)
-        self.bridge_lane = BridgeLane(self)
-        self.observer = Observer(project=project)
+        self.note_writer = NoteWriter(self)
         self.session_spool_root = session_spool_root
         self._configured_license = fl_license
         self.platform = platform
@@ -247,19 +198,202 @@ class FLSession:
         self._transport_lock = threading.Lock()
         self._write_state_lock = threading.Lock()
         self._write_action: str | None = None
-        # Clips FL added to the playlist this session (Pattern.place, Pattern.automate): FL has no
-        # clip getter, so the playlist reads the song FL opened plus these.
-        self._placed: list[PlacedClip] = []
-        self._audio_clips: list[PlaylistClip] = []
-        self._mixer_track_total: int | None = None
-        self._history = History(self.link, self._caches, self._restore_caches)
+        # The one file this session's app (Desktop) keeps copies of, so the only one it may save or put back.
+        # What the user chose there: it does not show that FL has the file open.
+        self.host_file = host_file
+        self._renamed: dict[tuple[int | None, int], int | None] = {}  # for every song's Live
+        self._left: Heartbeat | None = None  # the last one of the song this session stopped following
+        self._start_song(project)
         self._audio_stream_stop = threading.Event()
         self._audio_stream_thread: threading.Thread | None = None
         self._audio_endpoint: AudioEndpoint | None = None
         self._audio_bridge_pid: int | None = None
+
+    def _start_song(self, project: Path | None) -> None:
+        """Everything the session knows about one song, empty: at the start and when it follows
+        FL to another song. ``project`` is that song's file, or None when it is not known."""
+        self.project = project
+        self.seen = Seen()
+        # Why ``project`` is None while it is, and the file name and Bridge that answer came from.
+        self.song_file = SongFile(project) if project else UNREPORTED
+        self._file_name: str | None = None
+        self._file_epoch: str | None = None
+        self._file_saves: tuple[int, int] | None = None  # what the Bridge had seen of FL's saves by then
+        self._proven: tuple[str, str | None] | None = None  # the Bridge and controller confirm_song matched
+        # Clips FL added to the playlist this session (Pattern.place, Pattern.automate): FL has no
+        # clip getter, so the playlist reads the song FL opened plus these.
+        self._placed: list[tuple[PlacedClip, float]] = []  # each with its start in beats
+        # Clips FL may have added: recorded, never seen to play, and unknown until FL saves the song,
+        # each with its start in beats and the file's revision from before it.
+        self._unconfirmed: list[tuple[PlacedClip, float, ProjectRevision | None]] = []
+        self._audio_clips: list[PlaylistClip] = []
+        self._mixer_track_total: int | None = None
+        file = OpenFile(lambda: self.project, self._report, self._sleep)
+        self.live = Live(self.link, self.store, file, follow=self.learn_song_file, renamed=self._renamed)
         # Channel mutes a solo or mute render could not confirm it set back, by index and
         # name: the next one sets them back first (audition.py, #309).
         self.unrestored_mutes: dict[tuple[int, str], bool] = {}
+
+    def mailboxes(self) -> list[Path]:
+        return mailbox_roots(self.link.controlled_pid())
+
+    def _report(self) -> Heartbeat:
+        """The one reading of the controlled FL's Bridge that every consumer uses."""
+        return bridge_report(self.link.controlled_pid(), clock=self._clock)
+
+    def song_changed(self) -> bool | None:
+        """Whether FL has loaded a song, the Bridge in it, or itself again since this session bound them.
+        None when FL does not say."""
+        changed = self.link.song_changed(self.link.ask())  # first: it refuses an FL that was never chosen
+        return self._another_bridge() or changed
+
+    def _another_bridge(self) -> bool:
+        heartbeat = self._report()
+        return heartbeat_live(heartbeat) and self.transport.project_epoch not in (None, heartbeat.project_epoch)
+
+    def stay_in_song(self) -> bool:
+        """In a run, after its first fl call: whether FL has loaded its controller script again since the last look,
+        in the same song. Raises when it has another song open. An FL that does not say is asked by the call itself."""
+        if self._another_bridge():
+            raise errors.another_song()
+        said = self.link.ask()
+        if (said is not None and self.link.is_bound(said)) or not self.link.song_changed(said):
+            return False
+        try:
+            self.link.confirm_host()
+        except errors.ToolError as exc:
+            raise errors.another_song() from exc
+        return True
+
+    def _prove_song(self, hello: HelloEvent) -> None:
+        """Raise unless the new controller that said ``hello`` is in the same song as the one before it. Only a
+        Bridge already proved to be in that song can say so: one first seen now may be in the next song."""
+        if self._proven is None:
+            raise errors.another_song()
+        self.confirm_song(self._proven[0], hello)
+
+    def ticking_song(self) -> str | None:
+        """The epoch of the open song's Bridge, or None when none ticks. Asks FL nothing."""
+        try:
+            heartbeat = self._report()
+        except ProcessListUnreadable as exc:
+            log.warning("%s", exc.message)
+            return None
+        ticking = heartbeat_live(heartbeat) and heartbeat.age <= attach.TICKING_SECONDS
+        return heartbeat.project_epoch if ticking else None
+
+    def confirm_song(self, epoch: str, hello: HelloEvent) -> None:
+        """Prove that the Bridge with ``epoch`` and the controller that said ``hello`` are in the same
+        song, once for each pair. The last song's heartbeat outlives it, so it can sit beside the next
+        song's controller. FL has unloaded the last song by the time that controller answers, so only a
+        Bridge in the open song ticks after it."""
+        if self._proven == (epoch, hello.controller_id):
+            return
+        seen = heartbeat = self._report()
+        for _ in range(int(BRIDGE_HEARTBEAT_FRESH_SECONDS / attach.POLL_SECONDS)):
+            if not heartbeat_live(heartbeat):
+                break
+            if heartbeat.project_epoch != epoch:
+                raise errors.another_song()
+            if heartbeat.at != seen.at and heartbeat.pid == hello.fl_pid:
+                self._proven = (epoch, hello.controller_id)
+                return
+            self._sleep(attach.POLL_SECONDS)
+            heartbeat = self._report()
+        raise errors.lost_song()
+
+    def follow_song(self, asked_in: str | None) -> None:
+        """Work on the song FL has open now, at the first fl call of a run. ``asked_in`` is the
+        ``ticking_song`` when the run was asked for: a song opened since then is refused. Every later
+        call of the run stays bound to this song, so no edit reaches a song it was not meant for."""
+        bound = self.transport.project_epoch
+        changed = self._song_changed_once_loaded()
+        if asked_in is not None and self.ticking_song() not in (None, asked_in):
+            raise errors.another_song()
+        if changed and self._proven == (asked_in, self.link.controller_id):
+            # A new controller beside the bound song: its script was reloaded, or the song was loaded
+            # again and that Bridge's heartbeat is left over. Only a Bridge in the open song ticks now.
+            self.link.confirm_host()  # refuses, and changes nothing
+            changed = False
+        unproven = bound not in (None, asked_in) and (self._proven is None or self._proven[0] != bound)
+        if changed or unproven:
+            log.info("FL Studio opened another song or restarted; this session follows it")
+            last = self._report()
+            self._left = last if last.project_epoch == (bound or self._file_epoch) else None
+            self.link.reconnect()
+            self.transport.release_project()
+            self.store.restore({})
+            self._start_song(None)
+            # The new song's Bridge first reports within a second or two of loading.
+            for _ in range(int(attach.TICKING_SECONDS / attach.POLL_SECONDS)):
+                if self._reported_song() is not None:
+                    break
+                self._sleep(attach.POLL_SECONDS)
+        if asked_in is not None:
+            self.transport.bind_project(asked_in)
+        self.learn_song_file()
+
+    def _song_changed_once_loaded(self) -> bool | None:
+        """``song_changed``, asked until FL says. FL is silent while it loads a song, and so is the Bridge.
+        Beside a ticking Bridge it is the ports that are silent, and waiting longer would not help."""
+        started = self._clock()
+        while True:
+            loading = not self.link.stopped_answering and self.ticking_song() is None
+            changed = self.song_changed()
+            waited = self._clock() - started
+            if changed is not None or waited >= (LOADING_SECONDS if loading else LIVE_ANSWER_SECONDS):
+                return changed
+            self._sleep(attach.POLL_SECONDS)
+
+    def _reported_song(self) -> Heartbeat | None:
+        """The heartbeat of the Bridge in the open song, when it names the song and FL is not writing it. The
+        last song's heartbeat outlives it, so neither an old one nor the last one of the song just left counts."""
+        heartbeat = self._report()
+        named = heartbeat_live(heartbeat) and None not in (heartbeat.project_file, heartbeat.saves)
+        if not named or heartbeat.age > attach.TICKING_SECONDS or self._is_left(heartbeat):
+            return None
+        return heartbeat
+
+    def _is_left(self, heartbeat: Heartbeat) -> bool:
+        """Whether this is the last heartbeat of the song this session stopped following."""
+        return self._left is not None and (heartbeat.project_epoch, heartbeat.at) == (
+            self._left.project_epoch, self._left.at)
+
+    def learn_song_file(self) -> None:
+        """Take the open song's file from what FL is seen to have open, the only way a session gets one."""
+        heartbeat = self._reported_song()
+        if heartbeat is None or heartbeat.project_epoch is None:
+            return
+        name, saves = heartbeat.project_file, heartbeat.saves
+        assert name is not None and saves is not None  # _reported_song
+        found = songfile.shown(name, heartbeat.song_file)
+        if (found, name) == (self.song_file, self._file_name):
+            self._file_saves = saves
+            return
+        try:
+            self.confirm_song(heartbeat.project_epoch, self.link.confirm_host())
+        except errors.ToolError as exc:
+            log.warning("FL did not answer while its song file was looked up: %s", exc.message)
+            self.project, self.song_file, self._file_name = None, UNREPORTED, None  # the next edit or read asks again
+            return
+        if found.path != self.project:
+            self.project = found.path
+            if saves[1] == 0 or saves == self._file_saves:
+                # Learned late, not saved since: this session's writes are newer than the file. After a save
+                # they are of an older one, so the file answers for them (notes.newer_save).
+                revision = self.live.file.revision()
+                self.store.restore({
+                    target: (saved or revision, notes) for target, (saved, notes) in self.store.snapshot().items()
+                })
+        self.song_file, self._file_name = found, name
+        self._file_epoch, self._file_saves = heartbeat.project_epoch, saves
+
+    def is_host_file(self) -> bool:
+        """Whether the song's file is the one this session's app means, however each spells it."""
+        try:
+            return self.project is not None and self.host_file is not None and self.project.samefile(self.host_file)
+        except OSError:  # one of them is gone
+            return False
 
     @property
     def control(self) -> ControlCarrier | None:
@@ -269,19 +403,20 @@ class FLSession:
     def control(self, value: ControlCarrier | None) -> None:
         self.link.control = value
 
-    # -- the Routable surface (docs/30 Surface 3) -----------------------------
-
-    @property
-    def caps(self) -> Capabilities:
-        """Fresh per-op evidence; route() consumes it once per operation."""
-        return detect(self.link, clock=self._clock)
+    def bridge_problem(self) -> str | None:
+        """Why the Bridge cannot take a command now, for the log; None when it is live and
+        passes the breaker's check."""
+        heartbeat = self._report()
+        if not heartbeat_live(heartbeat):
+            return "no live Bridge (bridge_heartbeat.txt missing, stale, or incompatible)"
+        if not self.breaker.admit(heartbeat.at):
+            return "the Bridge is loaded but failed its check"
+        return None
 
     def prewarm(self) -> None:
         """Prime only the Bridge breaker. Channel selection is per operation,
         so sampling MIDI here just races port attachment and discards the answer."""
-        heartbeat = freshest_heartbeat(clock=self._clock)
-        if heartbeat_live(heartbeat):
-            self.breaker.admit(heartbeat.at)
+        self.bridge_problem()
 
     def start_audio_stream_lifecycle(self) -> None:
         """Publish session audio once a live Bridge is ready, when enabled."""
@@ -304,15 +439,15 @@ class FLSession:
 
     def _run_audio_stream_lifecycle(self) -> None:
         while not self._audio_stream_stop.wait(_AUDIO_STREAM_POLL_SECONDS):
-            self._audio_stream_pass()
+            try:
+                self._audio_stream_pass()
+            except errors.ToolError as exc:  # the next poll tries again
+                log.warning("live audio stream: %s", exc.message)
 
     def _audio_stream_pass(self) -> None:
         """One lifecycle poll: drop a replaced Bridge's endpoint, then start one for a live Bridge."""
-        root = self.session_spool_root
-        if root is None:
-            return
-        heartbeat = read_heartbeat(root / "bridge_heartbeat.txt", clock=self._clock)
-        pid = bridge_pid(root)
+        heartbeat = self._report()
+        pid = heartbeat.pid
         if self._audio_endpoint is not None and pid != self._audio_bridge_pid:
             self._stop_audio_stream(send_stop=False)
         live = pid is not None and heartbeat.age <= 10.0 and heartbeat.handshake_ok
@@ -358,50 +493,75 @@ class FLSession:
                 log.info("live audio stream stop was not acknowledged", exc_info=True)
         endpoint.close()
 
-    @property
-    def lanes(self) -> tuple[BridgeLane, FileLane]:
-        """Best-capability first: the live bridge, then the file lane."""
-        return (self.bridge_lane, self.file_lane)
-
     # -- notes ----------------------------------------------------------------
 
     def write_notes(
         self, target: Target, notes: list[EditedNote | Note], mode: NoteWriteMode,
         check: RollCheck = RollCheck(),
     ) -> WriteResult:
-        with self._write_guard("write_notes"):
+        with self._write_guard("write_notes", bridge=True):
             return self._write_roll(target, notes, mode, check)
 
     def _write_roll(
         self, target: Target, notes: list[EditedNote | Note], mode: NoteWriteMode, check: RollCheck
     ) -> WriteResult:
         """One roll's write, inside the caller's write guard."""
-        self._require_note_path()
-        # The concurrency rule (docs/27 §5): never clobber a mid-edit user
-        # note. Merge writes are purely additive, so they skip the guard.
-        if mode != "merge":
-            self.observer.guard_write(target)
         if check.pattern and arrangement.check_pattern(self, check.pattern) != target.pattern:
             raise errors.invalid_argument("Track.write", "select the intended pattern again")
         if check.channel and controls.channel_index(self, check.channel) != target.channel:
             raise errors.invalid_argument("Track.write", "select the intended channel again")
+        # A replacement is refused if the user changed the roll since the caller read or wrote it.
+        changed = mode == "merge" and self.note_writer.changed(target)
         track = check.channel.name if check.channel else self.track_name(target.channel)
-        after = ops_notes.write_notes(self, target, notes, mode, check.revision)
+        after = self.note_writer.write(
+            target, notes, mode, seen=self.seen.notes(target), expected_revision=check.revision
+        )
+        if after is not None and not changed:
+            self.seen = self.seen.read(target.pattern, target.channel, {(target.pattern, target.channel): after})
         return self._write_result(track, target, mode, len(notes), after)
 
+    def check_overwrites(self) -> None:
+        """Refuse a change of several rolls that FL could not finish (notes.py ``require_saves``)."""
+        with self._write_guard("check_overwrites", bridge=True):
+            note_ops.require_saves(self, "none of these rolls was replaced")
+
+    def read_song(self) -> flp.FlpProject | SongFile:
+        """The open song's file parsed, or why it cannot be read: THE one way to read it. Only the file FL has
+        open, as FL read or wrote it, says anything of the song."""
+        if self.project is None:
+            return self.song_file
+        read = songfile.read(self.project)
+        return read if self.live.file.is_open() else songfile.NOT_SHOWN
+
+    def song(self, what: str = "its layout and notes") -> flp.FlpProject:
+        """``read_song``, raising the reason and naming ``what`` is therefore unknown, so a failed
+        read is never an empty song."""
+        if self.project is not None and not self.live.file.is_open():
+            self.look()  # FL may have saved the song since the last look
+        read = self.read_song()
+        if isinstance(read, SongFile):
+            raise errors.NotePlaneUnavailable(
+                f"{read.why}, so {what} are unknown.", fix=read.fix, retryable=read.action == "wait"
+            )
+        return read
+
     def read_notes(self, target: Target) -> list[Note]:
-        return note_ops.read_notes(self, target)
+        self._ready_notes()
+        notes = note_ops.read_notes(self, target)
+        self.seen = self.seen.read(target.pattern, target.channel, {(target.pattern, target.channel): notes})
+        return notes
 
     def all_notes(self, project: flp.FlpProject | None = None) -> dict[tuple[int, int], list[Note]]:
+        if project is None:
+            self.look()
         return note_ops.all_notes(self, project)
 
     def _require_note_path(self) -> None:
-        """Notes need a live Bridge. Without one FL is not on the agent project (or
-        has no Bridge installed), and the old file fallback saved whatever song was
-        open, then killed and relaunched FL for every write."""
-        if heartbeat_live(freshest_heartbeat(clock=self._clock)):
+        """Notes need a live Bridge that passes its check; the write guard has already added a missing one."""
+        problem = self.bridge_problem()
+        if problem is None:
             return
-        log.warning("note write refused: no live Bridge (bridge_heartbeat.txt missing, stale, or incompatible)")
+        log.warning("note write refused: %s", problem)
         note_ops.refuse_if_bridge_stalled(self)
         raise errors.fl_not_prepared("note_plane_unavailable", "these notes were not written")
 
@@ -442,7 +602,7 @@ class FLSession:
         solo: tuple[int, ...] = (),
         mute: tuple[int, ...] = (),
     ) -> RenderReceipt:
-        with self._write_guard("render_wav"):
+        with self._write_guard("render_wav", bridge=True, edits=False):
             return controls.render_wav(self, output, start_bar=start_bar, bars=bars, solo=solo, mute=mute)
 
     def render_stems(
@@ -454,12 +614,24 @@ class FLSession:
         channels: tuple[int, ...] = (),
     ) -> StemsReceipt:
         """One play per stem, the whole set under one write guard, like one render."""
-        with self._write_guard("render_wav"):
+        with self._write_guard("render_wav", bridge=True, edits=False):
             return controls.render_stems(self, output, by, start_bar=start_bar, bars=bars, channels=channels)
 
-    def save_project(self) -> int | None:
-        with self._write_guard("save_project"):
-            return controls.save_project(self)
+    def save_project(self) -> None:
+        # The Bridge names the open song. A Trial cannot save, so it gets none added for this.
+        with self._write_guard("save_project", bridge=self.fl_license is not FLLicense.TRIAL, edits=False):
+            note_ops.save_song(self)
+
+    def require_saved(self) -> SavedSong:
+        """The file FL has open, which holds everything FL has; raises otherwise. Without the write guard,
+        which can add a Bridge."""
+        if not self._write_lock.acquire(blocking=False):
+            raise errors.concurrent_write("require_saved")
+        try:
+            self._require_write_host("require_saved")
+            return note_ops.require_saved(self)
+        finally:
+            self._write_lock.release()
 
     def set_channel_levels(
         self,
@@ -530,11 +702,13 @@ class FLSession:
         Never FL's patterns.clearPattern: it opens a modal confirm and FL stops answering
         until someone closes it (live, FL 2026, 2026-12-03)."""
         number = arrangement.resolve_pattern(self, "Pattern.clear", pattern)
-        rolls = self.scene_rolls([number])
+        self._ready_notes()
+        rolls = {c: notes for (_, c), notes in sorted(note_ops.all_notes(self, patterns={number}).items()) if notes}
         cleared = []
-        # One guard for every roll: one fl call is one undo.
-        with self._write_guard("clear_pattern"):
-            for _, channel, notes in rolls:
+        with self._write_guard("clear_pattern", bridge=True):
+            if len(rolls) > 1:
+                note_ops.require_saves(self, f"pattern {number} was not cleared")
+            for channel, notes in rolls.items():
                 target = Target(pattern=number, channel=channel)
                 try:
                     check = RollCheck(pattern if isinstance(pattern, PatternInfo) else None, revision=roll_revision(notes))
@@ -559,7 +733,7 @@ class FLSession:
 
     def check_placement(self) -> None:
         """Check that FL can record a clip without waiting for a modal question."""
-        arrangement.require_record_question_off()
+        arrangement.require_record_question_off(self.link.confirm_host().fl_version)
 
     def place(self, pattern: PatternTarget, bars: list[int]) -> list[PlacedClip]:
         with self._write_guard("place"):
@@ -578,28 +752,61 @@ class FLSession:
         with self._write_guard("automate"):
             return arrangement.automate(self, points, bar, pattern, param, channel, mixer_track, slot)
 
-    def first_clip_beat(self, pattern: int) -> float | None:
-        """Where the pattern's first clip that this session knows of starts, in beats: in the
-        song FL opened, or added since. None when it has none."""
-        starts = [(c.bar - 1) * controls.BEATS_PER_BAR for c in self._placed if c.pattern == pattern]
-        if self.project is not None and self.project.is_file():
-            starts += [c.start_beat for c in scene.read_clips(self.project) if c.pattern == pattern]
-        return min(starts) if starts else None
+    def first_clip_beat(self, pattern: int) -> tuple[float | None, str | None]:
+        """Where the pattern's first clip that this session knows of starts, in beats (None when
+        it knows of none), and why the song's own clips could not be checked (None when they were)."""
+        starts = [start for c, start in self._placed if c.pattern == pattern]
+        unchecked = None
+        try:
+            clips = scene.clips_from_project(note_ops.current_song(self, "the song's own clips"))
+            starts += [c.start_beat for c in clips if c.pattern == pattern]
+        except errors.NotePlaneUnavailable as exc:
+            unchecked = exc.message
+        if pending := [c.bar for c, _ in self.unconfirmed_clips() if c.pattern == pattern]:
+            note = f"A clip of it at bar {min(pending)} was never confirmed."
+            unchecked = note if unchecked is None else f"{unchecked} {note}"
+        return (min(starts) if starts else None), unchecked
 
-    def record_clip(self, clip: PlacedClip) -> None:
-        self._placed.append(clip)
+    def expect_clip(self, clip: PlacedClip, start: float) -> None:
+        """FL is about to record ``clip``: unknown from here until it is seen to play (``record_clip``)."""
+        if all((c.pattern, c.bar) != (clip.pattern, clip.bar) for c, _ in self.unconfirmed_clips()):
+            self._unconfirmed.append((clip, start, self.live.file.revision()))
+
+    def unexpect_clip(self, clip: PlacedClip) -> None:
+        """FL recorded nothing, so it added no ``clip``."""
+        self._unconfirmed = [entry for entry in self._unconfirmed if entry[0] is not clip]
+
+    def unconfirmed_clips(self) -> list[tuple[PlacedClip, float]]:
+        """The clips nobody can tell are there, each with its start in beats: a file FL saved since
+        says which of them are."""
+        if not self._unconfirmed:
+            return []
+        newer = note_ops.newer_save(self)
+        return [(clip, start) for clip, start, before in self._unconfirmed if newer in (None, before)]
+
+    def record_clip(self, clip: PlacedClip, start: float) -> None:
+        self._unconfirmed = [e for e in self._unconfirmed if (e[0].pattern, e[0].bar) != (clip.pattern, clip.bar)]
+        self._placed.append((clip, start))
 
     def record_audio_clip(self, clip: PlaylistClip) -> None:
         self._audio_clips.append(clip)
 
     def copy_pattern_notes(self, source: int, dest: int) -> None:
         """A pattern FL copied reads as the source's notes: record them for the copy."""
-        for (pattern, channel), notes in self.all_notes().items():
-            if pattern == source and notes:
+        try:
+            rolls = note_ops.all_notes(self, patterns={source})
+        except errors.NotePlaneUnavailable:
+            rolls = note_ops.readable_notes(self, source)
+            self.live.missed()  # FL copied notes nobody here can read
+        else:
+            self.live.empty.add(dest)  # every note of the copy is known
+        for (_, channel), notes in rolls.items():
+            if notes:
                 self.store.record_write(
                     Target(pattern=dest, channel=channel), [], notes, "replace", "live", 0,
-                    revision=note_ops.project_revision(self),
+                    revision=self.live.file.revision(),
                 )
+        self.seen = self.seen.copied(source, dest)
 
     def presets(self, channel: ChannelTarget) -> list[str]:
         return preset_ops.presets(self, controls.channel_index(self, channel))
@@ -609,31 +816,31 @@ class FLSession:
             return preset_ops.set_preset(self, channel, preset)
 
     def load_sound(self, channel: ChannelTarget, sound: str, kind: LoadKind) -> ChannelSound:
-        with self._write_guard("load_sound"):
+        with self._write_guard("load_sound", bridge=True):
             return loading.load_sound(self, channel, sound, kind)
 
     def load_audio(self, channel: ChannelTarget, name: str, audio: AudioBytes) -> ChannelSound:
         """Load an audio file's bytes (``name`` is its file name) into a sampler channel."""
-        with self._write_guard("load_sound"):
+        with self._write_guard("load_sound", bridge=True):
             return loading.load_audio(self, channel, name, audio)
 
     def add_channel(self, sound: str, audio: AudioBytes | None = None) -> ChannelSound:
         """Add a channel for a library sound, or for an audio file's bytes (``sound`` is its file name)."""
-        with self._write_guard("add_channel"):
+        with self._write_guard("add_channel", bridge=True):
             return loading.add_channel(self, sound, audio)
 
     def place_sound(self, sound: str, bars: list[int]) -> list[PlaylistClip]:
-        with self._write_guard("place_sound"):
+        with self._write_guard("place_sound", bridge=True):
             return loading.place_sound(self, sound, bars)
 
     def place_audio(self, name: str, audio: AudioBytes, bars: list[int]) -> list[PlaylistClip]:
         """Add an audio file's bytes (``name`` is its file name) to the playlist at each of ``bars``."""
-        with self._write_guard("place_sound"):
+        with self._write_guard("place_sound", bridge=True):
             return loading.place_audio(self, name, audio, bars)
 
     def audition(self, preset: str, output: Path, notes: list[Note] | None = None) -> Audition:
         """Play an instrument preset alone on the Audition channel and record it (preview.py)."""
-        with self._write_guard("audition"):
+        with self._write_guard("audition", bridge=True):
             return preview.audition(self, preset, notes, output)
 
     def sounds(
@@ -686,7 +893,8 @@ class FLSession:
         """Saved channel references as logical library names or unresolved basenames."""
         from fl_mcp.sample_files import project_refs
 
-        return project_refs(self._scene_project(), self._library())
+        self._ready_notes()
+        return project_refs(self.song("its samples"), self._library())
 
     def sound_file(self, sound: str) -> Path:
         """The file of a library sample or preset (a path from fl.sounds), for the run kernel
@@ -710,28 +918,8 @@ class FLSession:
 
     def check(self, start_bar: int = 1, bars: int = 2) -> CheckResult:
         """Play a short span and report which channels sounded (session/check.py)."""
-        with self._write_guard("check"):
-            return check_mod.check(self, start_bar, bars, clock=self._monotonic, sleep=self._sleep)
-
-    def undo(self, to: int | None = None) -> int:
-        """Take back fl's last change to the song, or every change after the mark ``to``
-        (``undo_mark``), through FL's own undo (history.py). Returns how many calls it took back."""
-        with self._write_guard("undo", record=False):
-            return self._history.undo(to)
-
-    def undo_mark(self) -> int:
-        """Where FL's undo history is now, for ``undo(to=...)``."""
-        return self._history.mark()
-
-    def _caches(self) -> _Caches:
-        return self.store.snapshot(), list(self._placed), list(self._audio_clips), note_ops.project_revision(self)
-
-    def _restore_caches(self, caches: _Caches, edited: bool) -> None:
-        """``edited``: the undone calls changed notes or clips, which are read from the song file."""
-        notes, self._placed, self._audio_clips, revision = caches
-        self.store.restore(notes)
-        if edited and self.fl_license is not FLLicense.TRIAL and note_ops.project_revision(self) != revision:
-            note_ops.save_undone(self)
+        with self._write_guard("check", edits=False):
+            return check_mod.check(self, start_bar, bars, sleep=self._sleep)
 
     # -- reads ----------------------------------------------------------------
 
@@ -757,7 +945,8 @@ class FLSession:
         A file read on purpose: FL cannot report its playlist's clips, so the song FL
         opened is the only record of them (an added clip's track is None when FL did not
         report it)."""
-        return self._playlist_from_rows(scene.read_clips(self._scene_project()))
+        self._ready_notes()
+        return self._playlist_from_rows(scene.clips_from_project(self.song()))
 
     def _playlist_from_rows(self, rows: list[scene.ClipRow]) -> list[PlaylistClip]:
         opened = [
@@ -776,10 +965,10 @@ class FLSession:
             saved.setdefault(key(clip), []).append(clip)
         added = [
             PlaylistClip(
-                track=c.track, start=(c.bar - 1) * controls.BEATS_PER_BAR, length=c.beats, pattern=c.pattern,
+                track=c.track, start=start, length=c.beats, pattern=c.pattern,
                 arrangement=None,
             )
-            for c in self._placed
+            for c, start in self._placed
         ]
         added.extend(self._audio_clips)
         # Each saved row accounts for one placement. Match known locations
@@ -793,7 +982,14 @@ class FLSession:
                     candidates.remove(row)
                     matched.add(i)
                     break
-        return opened + [clip for i, clip in enumerate(added) if i not in matched]
+        unconfirmed = [
+            PlaylistClip(
+                track=None, start=start, length=c.beats, pattern=c.pattern,
+                arrangement=None, confirmed=False,
+            )
+            for c, start in self.unconfirmed_clips()
+        ]
+        return opened + [clip for i, clip in enumerate(added) if i not in matched] + unconfirmed
 
     def patterns(self) -> list[PatternInfo]:
         """FL's patterns now, read live."""
@@ -809,9 +1005,9 @@ class FLSession:
         opened). What FL cannot report at all (the notes nobody wrote this session, the
         playlist's clips, the automation clips, the project's notes) comes from the song
         FL opened, with this session's edits; those reads are labelled where they happen."""
-        project = self._scene_project()
-        project_state = flp.read(project)
+        self._ready_notes()
         snap = self.snapshot()
+        project_state = note_ops.current_song(self, "its layout and notes")
         channels = state.named_channels(snap.channels)
         guide = self.project_guide([c.name for c in channels])
         clips = self._playlist_from_rows(scene.clips_from_project(project_state))
@@ -832,27 +1028,33 @@ class FLSession:
         self, patterns: list[int] | None = None, channel: int | None = None
     ) -> list[PianoRoll]:
         """Exact occupied rolls, grouped by pattern and channel for the kernel."""
-        self._scene_project()
+        self._ready_notes()
         rolls = note_ops.all_notes(self, patterns=None if patterns is None else set(patterns), channel=channel)
+        for pattern in [None] if patterns is None else patterns:
+            self.seen = self.seen.read(
+                pattern, channel, {(p, c): notes for (p, c), notes in rolls.items() if pattern in (None, p)}
+            )
         return [(p, c, notes) for (p, c), notes in sorted(rolls.items()) if notes]
 
-    def _scene_project(self) -> Path:
-        """The song's layout (playlist, notes nobody wrote this session) is read from the
-        project FL opened; without one the scene is unknown, never guessed."""
-        if self.project is None or not self.project.is_file():
-            log.warning("the scene needs the agent project file; none is configured")
-            raise errors.ToolError(
-                "invalid_argument",
-                "The song's layout cannot be read in this session.",
-                'Read a track\'s notes with run: fl.pattern().track("Bass").notes().',
-            )
-        return self.project
+    def need_song_file(self) -> None:
+        """A read that only the song's file can answer: a song without the Bridge gets it, as for
+        an edit, because only the Bridge can say which file is open."""
+        if self.project is None and self._file_name is None:
+            with self._write_guard("read_song", bridge=True, edits=False):
+                pass
 
-    def not_answering(self, op: str, timeout: float, unchanged: str) -> errors.ToolError:
-        """THE error for a live op FL did not take: frozen (#290) or not answering yet."""
-        if self.link.stopped_answering:
-            return errors.fl_stopped_answering(unchanged)
-        return errors.control_plane_unavailable(op, timeout)
+    def _ready_notes(self) -> None:
+        """Before notes are read: find the song's file, and see whether FL has changed since."""
+        self.need_song_file()
+        self.look()
+
+    def look(self) -> None:
+        """See whether FL has changed. An fl call that is running looked when it began."""
+        if self._write_lock.acquire(blocking=False):
+            try:
+                self.live.sync()
+            finally:
+                self._write_lock.release()
 
     def live_channels(self) -> list[Channel]:
         """FL's channels now, each with what the project's notes say it is for."""
@@ -860,6 +1062,20 @@ class FLSession:
 
     def project_guide(self, names: list[str]) -> flp.ProjectGuide:
         return state.project_guide(self, names)
+
+    def connect(self) -> DoctorReport:
+        """Put the Bridge in the open song when it lacks one, then report like ``doctor``."""
+        try:
+            spool.spool_roots()  # Refuse conflicting settings even before a PID is known.
+            attach.ensure_bridge(self, recycle_limit=state.DOCTOR_RECYCLE_SECONDS)
+        except InvalidPreferences as exc:
+            return state.invalid_preferences(exc)
+        except errors.ToolError as exc:
+            report = self.doctor()
+            if report.control_plane.connected and not report.note_plane.connected:
+                report.note_plane.detail, report.note_plane.fix = exc.message, exc.fix
+            return report
+        return self.doctor()
 
     def doctor(self) -> DoctorReport:
         return state.doctor(self, clock=self._clock)
@@ -873,28 +1089,6 @@ class FLSession:
 
     def _ensure_hello(self) -> HelloEvent | None:
         return self.link.hello()
-
-    def _reload_fl(self) -> None:
-        self._require_file_lane()
-        lifecycle.reload_fl(self.project, self.link)
-
-    def _require_file_lane(self) -> None:
-        """A lost controller cannot authorize a file rewrite or relaunch."""
-        if self.fl_license is not FLLicense.TRIAL and self.session_spool_root is None:
-            self._require_write_host("project file")
-        if self.fl_license is FLLicense.TRIAL:
-            raise errors.fl_trial_unsupported("this edit (it rewrites the saved song)")
-        if self.session_spool_root is not None:
-            raise errors.file_lane_requires_reload()
-
-    def _prepare_file_write(self) -> None:
-        """Save live FL state before a project-file mutation can reload it.
-
-        Saving after a .flp mutation is unsafe: FL's in-memory project can
-        overwrite that mutation.
-        """
-        self._require_file_lane()
-        controls.save_project(self)
 
     def _bridge_ping(self) -> bool:
         """The breaker's gate: one stateless spool round trip proving the
@@ -922,34 +1116,32 @@ class FLSession:
     def _require_write_host(self, action: str) -> None:
         # Observe the Bridge BEFORE the controller. A load between these two reads
         # invalidates the controller ID or the Bridge epoch at native dispatch.
-        heartbeat = freshest_heartbeat(clock=self._clock)
-        bridge = heartbeat_live(heartbeat)
-        if bridge:
-            assert heartbeat.project_epoch is not None
-            self.transport.bind_project(heartbeat.project_epoch)
+        heartbeat = self._report()
+        epoch = heartbeat.project_epoch if heartbeat_live(heartbeat) else None
+        if epoch is not None:
+            self.transport.bind_project(epoch)
         elif self.transport.project_epoch is not None:
-            raise errors.ToolError(
-                "note_plane_unavailable",
-                "I lost the connection to the open song.",
-                "Check which song is open and reconnect before editing.",
-            )
-        hello = self.link.confirm_host()
-        if heartbeat.pid == hello.fl_pid and not heartbeat.handshake_ok:
+            raise errors.lost_song()
+        hello = self.link.settled_host()
+        reported = heartbeat.pid == hello.fl_pid
+        if reported and heartbeat.another_release:
+            raise errors.bridge_from_another_release(action)
+        if reported and not heartbeat.handshake_ok:
             raise errors.ToolError(
                 "note_plane_unavailable",
                 f"FL MCP has not passed its check of this FL Studio, so '{action}' was not run.",
                 "Let FL Studio finish loading and retry. If it repeats, update FL Studio Agent "
                 "and report your FL Studio version.",
             )
-        if bridge and hello.fl_pid != heartbeat.pid:
-            raise errors.ToolError(
-                "note_plane_unavailable",
-                "The note and control connections point to different FL Studio windows.",
-                "Close extra FL Studio instances, then reconnect to the intended song.",
-            )
+        if epoch is not None:
+            self.confirm_song(epoch, hello)
+        if self._file_name is None:
+            self.learn_song_file()
 
     @contextmanager
-    def _write_guard(self, action: str, *, record: bool = True) -> Iterator[None]:
+    def _write_guard(self, action: str, *, bridge: bool = False, edits: bool = True) -> Iterator[None]:
+        """One write at a time, on the confirmed song. ``bridge``: the call needs the Bridge. A missing
+        one is added first. ``edits``: it changes the song for good, so not over a change the model has not read."""
         if not self._write_lock.acquire(blocking=False):
             with self._write_state_lock:
                 remaining_action = self._write_action or "another FL MCP write"
@@ -966,13 +1158,15 @@ class FLSession:
         with self._write_state_lock:
             self._write_action = action
         try:
-            # Check after any lock wait, before even the first undo probe.
+            if bridge or self.transport.project_epoch is not None:
+                attach.ensure_bridge(self)
+            # Check after any lock wait, before the first look at FL.
             self._require_write_host(action)
-            if record:
-                with self._history.record(action):
-                    yield
-            else:
-                yield
+            self.live.look()
+            if edits:
+                self.live.may_edit(f"{action} was not run.")
+            yield
+            self.live.ran()
         finally:
             with self._write_state_lock:
                 self._write_action = None

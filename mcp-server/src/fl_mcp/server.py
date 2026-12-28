@@ -62,6 +62,8 @@ WORKSPACE_ONLY_INSTRUCTIONS = (
     "A Python workspace with no FL Studio session: use the run tool; its description says what it has."
 )
 _PROJECT_SESSION = "origamiresearch.co/project_session"
+_SAVED_SONG = "origamiresearch.co/saved_song"
+_SONG_CHANGED = "origamiresearch.co/song_changed"
 
 
 @contextlib.asynccontextmanager
@@ -138,11 +140,13 @@ def run(code: str, ctx: Context) -> RunResult:
     meta = (request.params or {}).get("_meta") or {}
     if _PROJECT_SESSION in meta:
         expected = meta[_PROJECT_SESSION]
-        if code != "fl.save()" or not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected):
-            raise ToolError("invalid_argument", "Invalid save request.", "Reconnect and try saving again.")
-        saved = kernel.checkpoint(expected)
-        return _with_media(saved, meta={_PROJECT_SESSION: expected})
-    return _with_media(kernel.run(code))
+        ask = {"fl.save()": kernel.checkpoint, "fl.require_saved()": kernel.require_saved}.get(code)
+        if ask is None or not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected):
+            raise ToolError("invalid_argument", "Invalid request for the open song.", "Reconnect and try again.")
+        result, saved = ask(expected)
+        return _with_media(result, meta={_PROJECT_SESSION: expected, _SAVED_SONG: saved})
+    result = kernel.run(code)
+    return _with_media(result, meta=None if result.song_changed is None else {_SONG_CHANGED: result.song_changed})
 
 
 def run_description(
@@ -168,7 +172,7 @@ def tool_definitions() -> tuple[Any, ...]:
     return (run,)
 
 
-def _with_media(result: RunResult, *, meta: dict[str, str] | None = None) -> Any:
+def _with_media(result: RunResult, *, meta: dict[str, Any] | None = None) -> Any:
     """Send media as native MCP blocks, never base64 in the text."""
     if not result.shown and not result.clips and meta is None:
         return result

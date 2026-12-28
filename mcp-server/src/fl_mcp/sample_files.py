@@ -57,7 +57,7 @@ def write(path: Path, data: np.ndarray, rate: int, source: dict) -> Path:
     return path
 
 
-def project_refs(project: Path, library: sounds.Library | None = None) -> dict[int, str]:
+def project_refs(project: flp.FlpProject, library: sounds.Library | None = None) -> dict[int, str]:
     """Report public library names or unresolvable references. Never open a path from the FLP."""
     roots = {}
     if library is not None:
@@ -65,7 +65,7 @@ def project_refs(project: Path, library: sounds.Library | None = None) -> dict[i
         if library.user is not None:
             roots.update({p: f"{sounds.USER_DIR}/{name}/" for name, p in user_sounds.load_roots(library.user).items()})
     refs = {}
-    for channel in flp.read(project).channels:
+    for channel in project.channels:
         if not channel.sample_path:
             continue
         ref = channel.sample_path.replace("\\", "/")

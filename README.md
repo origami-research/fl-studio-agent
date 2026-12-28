@@ -11,7 +11,7 @@
 - **Find online effects** with `fl.search_sfx`. A search sends the name to Myinstants or Wikimedia Commons. Only selected recordings download. Sample banks keep source information for review. Check usage rights before sharing.
 - **Compose & arrange (`fl.pattern`, `fl.playlist.place`):** Write piano-roll notes and patterns, arrange pattern clips across the song, and drop audio clips or tempo-stretched loops straight onto the playlist.
 - **Build & mix (`fl.channels.add`, `fl.mixer`, `fl.pattern(...).automate`):** Add instrument and sampler channels, load presets and samples, route mixer tracks, set levels, panning, sends, and effect parameters, and record parameter automation.
-- **Split stems, listen & iterate (`fl.separate`, `fl.render`, `fl.undo`, `fl.draft`):** Split any audio into 4 stems — vocals, drums, bass, other — check live mixer meters (`fl.meters`), render mixes or individual stems to analyze in Python, and undo or test ideas safely inside a draft block.
+- **Split stems, listen & iterate (`fl.separate`, `fl.render`, `fl.listen`):** Split any audio into 4 stems — vocals, drums, bass, other — check live mixer meters (`fl.meters`), render mixes or individual stems to analyze in Python, and compare a render before and after an edit. Notes are replaced or cleared only while the song's file holds everything FL has, and your own Undo in FL works as usual.
 
 At [musicarena.io](https://musicarena.io/leaderboard), AI models use it to produce tracks in FL Studio, and people rank them by blind vote (explore the [Datasets & Audio-RLVR Gym](https://musicarena.io/data)).
 
@@ -68,8 +68,8 @@ It prompts for Administrator privileges if needed (approve under your own Window
 
 ### Start producing
 
-1. **Open `FLMCP Agent.flp` in FL Studio**: File > Open in `Documents/Image-Line/FL Studio/Projects` (macOS: `open "$HOME/Documents/Image-Line/FL Studio/Projects/FLMCP Agent.flp"`).
-   It carries the Bridge on its Master insert; in any other song there is no Bridge running, so notes and `render` are refused.
+1. **Open FL Studio** with any song, before or after your MCP client.
+   The Bridge is added to a free Master effect slot the first time your assistant edits the song. Your song is not saved or reopened.
 2. **Start (or restart) your MCP client** — **Claude Desktop**, **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Cursor**, **VS Code**, and **Windsurf** are configured automatically by `fl-mcp-install` (`--no-clients` skips that step), and **Conductor** automatically inherits your Claude Code (`~/.claude.json`) and Codex (`~/.codex/config.toml`) setup — or configure a client manually below, and ask for "a 4-bar chord loop in A minor".
 
 <details>
@@ -250,9 +250,9 @@ Run the doctor while FL Studio is open:
 uvx --python 3.12 --from fl-studio-agent fl-mcp-doctor
 ```
 
-It prints one JSON report of the control plane (controller script and MIDI ports), the note plane (the Bridge), and the agent project.
-Its `status` is `ok` only when all of them are connected, and `not_ready` otherwise, with a `fix` for each one that is not.
-The usual fixes: open `FLMCP Agent.flp` in FL Studio before your client starts the server (the doctor reports no running Bridge when another song is open, and rerunning `fl-mcp-install` when none is installed); after an upgrade rerun `uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install` and restart FL and your client (until then the server refuses a stale controller and says so); on Windows, keep loopMIDI running with both ports.
+It prints one JSON report of the control plane (controller script and MIDI ports), the note plane (the Bridge), and the open song's file.
+Its `status` is `ok` only when the first two are connected, and `not_ready` otherwise, with a `fix` for each one that is not. A song that was never saved has no file: it can be edited and heard, and notes the assistant did not write become readable once you save it in a licensed FL Studio (the trial scrambles the songs it saves).
+The usual fixes: run `fl-mcp-doctor --connect`, which also adds the Bridge to the open song; free one effect slot if Master is full; after an upgrade rerun `uvx --python 3.12 --from fl-studio-agent@latest fl-mcp-install` and restart FL and your client (until then the server refuses a stale controller and says so); on Windows, keep loopMIDI running with both ports.
 Using the FL Studio trial? Set `FLMCP_FL_LICENSE=trial` in the server's `env`, and answer **No** when FL asks to save `FLMCP Agent.flp`: the trial cannot reopen a song it saved. If it was saved, delete it and rerun `fl-mcp-install`, which creates it again.
 If something failed earlier, the report's `logs` names the folder of the engine's logs, each named by its start time and kept on your computer for 14 days. Reporting a bug? Attach the newest `server` log after checking it: it can name your files, channels and presets.
 `uvx --python 3.12 fl-studio-agent --version` prints the installed version.
@@ -261,7 +261,7 @@ If something failed earlier, the report's `logs` names the folder of the engine'
 ## Tools
 
 The server exposes one tool, `run`: Python in a persistent kernel bound to the live FL Studio session.
-Everything is code on the `fl` object: inspect the song (`fl.scene()`, `fl.channels`, `fl.mixer`, `fl.playlist`, `fl.patterns`), search and audition sounds (`fl.sounds`, `fl.audition`), add channels and load presets or samples (`fl.channels.add`, `Channel.load`), write notes, patterns, tempo-stretched audio clips, mixer routing, sends, effects and automation, split stems (`fl.separate`), read live meters (`fl.meters()`), render mixes or stems (`fl.render(...)`) to analyze with numpy, scipy, librosa and matplotlib, and revert or trial changes (`fl.undo()`, `fl.draft()`).
+Everything is code on the `fl` object: inspect the song (`fl.scene()`, `fl.channels`, `fl.mixer`, `fl.playlist`, `fl.patterns`), search and audition sounds (`fl.sounds`, `fl.audition`), add channels and load presets or samples (`fl.channels.add`, `Channel.load`), write notes, patterns, tempo-stretched audio clips, mixer routing, sends, effects and automation, split stems (`fl.separate`), read live meters (`fl.meters()`), render mixes or stems (`fl.render(...)`) to analyze with numpy, scipy, librosa and matplotlib, and compare them before and after an edit (`fl.listen`).
 Files and shell are plain Python in the same sandbox.
 The tool's description is the short manual: the kernel, a few facts about the session, one line per SDK area and the guides.
 In `run`, `help(fl.render)` gives any method's detail and `fl.guide("listening")` opens a guide (optional reference on techniques such as measuring a render, ducking under the kick and finding sounds); [docs/sdk-reference.md](docs/sdk-reference.md) is the same docstrings as one page.

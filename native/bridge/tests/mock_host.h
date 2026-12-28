@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstdint>
+#include <ctime>
 #include <vector>
 
 #include <string>
@@ -29,8 +30,17 @@ inline const bridge_core::ProjectEpoch kProject(kEpoch);
 
 inline std::string Mutation(int id) {
   const std::string number = std::to_string(id);
-  return "{\"proto\":3,\"project_epoch\":\"" + kEpoch + "\",\"request_id\":\"" +
-         std::string(32 - number.size(), '0') + number + "\",\"id\":" + number;
+  return "{\"proto\":7,\"project_epoch\":\"" + kEpoch + "\",\"request_id\":\"" +
+         std::string(32 - number.size(), '0') + number + "\",\"expires_at\":" + std::to_string(time(nullptr) + 60) + ",\"id\":" + number;
+}
+
+// What Bridge::GetName does when FL's controller script asks for command `id` and then runs it.
+inline bridge_core::PollOutcome InTurn(TFruityPlugHost *host, const std::vector<std::string> &roots, int id,
+                                       const bridge_core::ProjectEpoch &project = kProject, std::intptr_t host_tag = 0,
+                                       int ppq = bridge_core::kDefaultPPQ) {
+  bridge_core::ScriptEdit edit;
+  edit.Prepare(roots, id);
+  return edit.Run(host, host_tag, roots, project, ppq);
 }
 
 // One host->FL dispatcher call, in Convolver's argument order.
@@ -58,6 +68,8 @@ class MockHost : public fl_mock::FpcHost {
   // frees its buffer after the call.
   std::vector<std::string> loaded_names;
   int palette_count = 16;
+  // The bytes FL returns for the open song's file name; null when it returns none.
+  const char *project_file = nullptr;
   // Every call verbatim, so a test can assert the full argument shape and not
   // just the payload. The shape is Fruity Convolver's, read off FL 2026's own
   // shipping effect: x0=Self, x1=Sender (the plugin's HostTag, from [plug+8]),
@@ -70,6 +82,9 @@ class MockHost : public fl_mock::FpcHost {
     calls.push_back({sender, id, index, value});
     if (id == FHD_GetColorRGBValue && value == -1) {
       return palette_count;
+    }
+    if (id == FHD_GetProjectInfo && index == GPI_FileName) {
+      return reinterpret_cast<std::intptr_t>(project_file);
     }
     if (id == FHD_AddNotesToPR && value != 0) {
       const TNotesParams *p = reinterpret_cast<const TNotesParams *>(value);

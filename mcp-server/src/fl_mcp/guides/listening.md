@@ -36,9 +36,7 @@ For aligned stems, `low_overlap_at` locates the strongest joint low end, which c
 Both that and a report's `peak_at` are seconds into the recording, so an event at time t falls at beat t × tempo / 60 from the render's start.
 
 `fl.level_match` makes copies for comparing takes without the louder one getting an advantage.
-A pair of renders from before and inside `fl.draft()` can be compared after the draft has been undone.
-For example, a temporary fader move can be auditioned this way, then applied again if chosen.
-The draft has the same limits as `fl.undo`, so adding channels or effects inside it can prevent rollback.
+A temporary fader move can be auditioned this way: read the level, render, change it, render again, and set the level back.
 For songs with different arrangements, comparable passages or corresponding stems from `fl.separate` give a more specific comparison than two whole songs.
 `fl.match_reference` compares the share of energy in each band, so turning the whole reference up leaves the EQ unchanged.
 The result's `after_db` measures the remaining differences, including movement in neighboring bands.
@@ -70,10 +68,10 @@ dip = fl.duck(bass, kick, depth_db=4, attack_ms=5, release_ms=120)
 print(dip.before, dip.after, fl.compare(kick, dip.stem))
 
 # An earlier mix as the reference for one band of a temporary fader edit
-with fl.draft():
-    part = fl.channel("Bass")
-    part.set_levels(volume=part.volume * 0.8)
-    edit = fl.render("edit.wav", bars=4)
+part = fl.channel("Bass")
+part.set_levels(volume=part.volume * 0.8)
+edit = fl.render("edit.wav", bars=4)
+part.set_levels(volume=part.volume)  # `part` still has the level it was read with
 print(fl.listen(edit, before=wav))
 preview = fl.match_reference(edit, wav, max_db=3, bands=["bass"])
 print(fl.listen(preview.after, before=preview.before, reference=preview.reference))

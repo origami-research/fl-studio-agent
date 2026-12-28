@@ -9,6 +9,7 @@ so a cell that fails partway still reports the changes FL already has.
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -95,7 +96,6 @@ def test_each_kind_of_change_reads_as_one_plain_sentence():
     actions.called("render_wav", {}, RenderReceipt(path=Path("r.wav"), span=_song_span(34.2)))
     actions.called("render_wav", {}, RenderReceipt(path=Path("r.wav"), span=RENDER_SPAN))
     actions.called("save_project", {}, None)
-    actions.called("undo", {}, None)
     assert actions.sentences() == [
         "Set tempo to 122 BPM",
         "Wrote 64 notes to 808 Kick",
@@ -111,14 +111,13 @@ def test_each_kind_of_change_reads_as_one_plain_sentence():
         "Rendered 0:34",
         "Rendered 0:07 of pattern 1",
         "Saved the song",
-        "Undid the last action in FL",
     ]
 
 
 def test_a_render_says_which_bars_and_channels_it_heard():
     """A range, a solo and stems read differently from a full render, so the record of what
     the model listened to is exact."""
-    range_span = RenderSpan(source="song", start_bar=9, beats=8.0, tempo_bpm=120.0, seconds=4.0)
+    range_span = RenderSpan(source="song", start_bar=9, bars=2, beats=8.0, tempo_bpm=120.0, seconds=4.0)
     actions = log()
     actions.called("render_wav", {}, RenderReceipt(path=Path("b.wav"), span=range_span, solo=[4]))
     actions.called("render_wav", {}, RenderReceipt(path=Path("m.wav"), span=_song_span(34.0), mute=[0, 1]))
@@ -127,7 +126,7 @@ def test_a_render_says_which_bars_and_channels_it_heard():
     # Channels with no notes in the bars are not played; the sentence says how many.
     actions.called("render_stems", {}, StemsReceipt(stems=stems[:2], skipped=[2, 3, 4]))
     actions.called("render_stems", {}, StemsReceipt(stems=stems[:1], skipped=[4]))
-    first_bars = RenderSpan(source="song", beats=8.0, tempo_bpm=120.0, seconds=4.0)
+    first_bars = RenderSpan(source="song", bars=2, beats=8.0, tempo_bpm=120.0, seconds=4.0)
     actions.called("render_wav", {"bars": 2}, RenderReceipt(path=Path("i.wav"), span=first_bars))
     assert actions.sentences() == [
         "Rendered 0:04 of bars 9-10, solo FLEX Bass",
@@ -141,7 +140,7 @@ def test_a_render_says_which_bars_and_channels_it_heard():
 
 def test_a_render_that_recorded_silence_says_so():
     """A silent solo or stem is an answer the model must see before it measures the WAV."""
-    span = RenderSpan(source="song", start_bar=9, beats=8.0, tempo_bpm=120.0, seconds=4.0)
+    span = RenderSpan(source="song", start_bar=9, bars=2, beats=8.0, tempo_bpm=120.0, seconds=4.0)
     actions = log()
     actions.called("render_wav", {}, RenderReceipt(path=Path("b.wav"), span=span, solo=[4], silent=True))
     stems = [RenderReceipt(path=Path(f"s{i}.wav"), span=span, solo=[i], silent=i == 1) for i in range(3)]
@@ -153,7 +152,7 @@ def test_a_render_that_recorded_silence_says_so():
 
 
 def _song_span(seconds: float) -> RenderSpan:
-    return RenderSpan(source="song", beats=seconds * 2, tempo_bpm=120.0, seconds=seconds)
+    return RenderSpan(source="song", bars=max(1, math.ceil(seconds / 2)), beats=seconds * 2, tempo_bpm=120.0, seconds=seconds)
 
 
 def test_sentences_use_what_fl_returned_not_what_was_asked():
@@ -234,7 +233,7 @@ def test_clearing_a_pattern_names_each_track_fl_cleared_and_nothing_when_none_ha
 
 def test_only_changes_in_a_row_group_so_the_order_and_final_state_stay_true():
     """Review of #257: grouping across the whole call moved later changes ahead of a
-    clear, a different-mode write or an undo, and told the wrong final state."""
+    clear or a different-mode write, and told the wrong final state."""
     cleared = log()
     for channel in (0, 3, 2):
         note_write(cleared, channel, 16, "replace", total=16)
@@ -255,17 +254,6 @@ def test_only_changes_in_a_row_group_so_the_order_and_final_state_stay_true():
         "Replaced the notes on 808 Kick (16 notes)",
         "Wrote 4 notes to 808 Kick",
         "Wrote 4 notes to 808 Kick",
-    ]
-    undone = log()
-    for bpm in (100.0, 110.0):
-        undone.called("set_tempo", {"bpm": bpm}, bpm)
-    undone.called("undo", {}, None)
-    undone.called("set_tempo", {"bpm": 120.0}, 120.0)
-    assert undone.sentences() == [
-        "Set tempo to 100 BPM",
-        "Set tempo to 110 BPM",
-        "Undid the last action in FL",
-        "Set tempo to 120 BPM",
     ]
 
 
@@ -347,22 +335,20 @@ def test_an_effects_parameters_read_as_the_effect_they_are_on():
 
 
 def test_repeats_are_counted_and_the_list_is_bounded():
-    """Review of #257: `while True: fl.undo()` grew the list without bound (time in fl
+    """Review of #257: `while True: fl.save()` grew the list without bound (time in fl
     calls is not charged to the cell)."""
     actions = log()
-    for _ in range(5):
-        actions.called("undo", {}, None)
     for _ in range(3):
         actions.called("save_project", {}, None)
-    assert actions.sentences() == ["Undid 5 actions in FL", "Saved the song (3 times)"]
+    assert actions.sentences() == ["Saved the song (3 times)"]
 
     flood = log()
     for i in range(1000):
         flood.called("set_tempo", {"bpm": 100.0 + i}, 100.0 + i)
-        flood.called("undo", {}, None)
+        flood.called("save_project", {}, None)
     listed = flood.sentences()
     assert len(listed) == MAX_ACTIONS + 1 == 201
-    assert listed[:2] == ["Set tempo to 100 BPM", "Undid the last action in FL"]
+    assert listed[:2] == ["Set tempo to 100 BPM", "Saved the song"]
     assert listed[-1] == "and 1800 more actions"
 
 
@@ -482,19 +468,13 @@ def test_added_channel_is_visible_even_before_the_first_note() -> None:
     assert actions.sentences() == ["Added channel 7 (Air)"]
 
 
-def test_pattern_placement_separates_verified_bars_from_ambiguous_ones():
+def test_pattern_placement_lists_the_bars_placed():
     actions = log()
     actions.called("place", {"bars": [99]}, [])
     assert not actions.sentences()
-    clips = [
-        PlacedClip(pattern=2, name="Chorus", bar=bar, beats=4, track=track)
-        for bar, track in [(1, None), (5, 2), (9, None)]
-    ]
+    clips = [PlacedClip(pattern=2, name="Chorus", bar=bar, beats=4, track=track) for bar, track in [(1, None), (5, 2)]]
     actions.called("place", {"bars": [99]}, clips)
-    assert actions.sentences() == [
-        "Placed Chorus in the song at bar 5",
-        "FL did not confirm the placement of Chorus at bars 1, 9",
-    ]
+    assert actions.sentences() == ["Placed Chorus in the song at bars 1, 5"]
 
 
 @pytest.mark.parametrize("method", ["place_audio", "place_sound"])
