@@ -13,6 +13,11 @@ cat > harness/live/suite.py <<'SUITE'
 BUILDS = {"1.0": "1.0.0.10", "2.0": "2.0.0.20"}
 CASES = ("notes", "saving")
 DIGEST = "suite"
+
+
+def why_not_passed(result, controller_sha256, bridge_sha256):
+    rightly = result and result.get("first", (silent := ["silent", controller_sha256, bridge_sha256])) == silent
+    return [] if rightly and result["outcome"] == "passed" else ["did not pass"]
 SUITE
 touch docs/oss/history-removal-set.txt
 cat > scripts/oss/verify-public-mirror.sh <<'VERIFY'
@@ -131,6 +136,10 @@ record("record-other-wheel-on-machine", lambda r, m: m.update(wheel_sha256="0" *
 record("record-missing-case", lambda r, m: m["cases"].pop("saving"))
 record("record-failed-case", lambda r, m: m["cases"]["saving"].update(outcome="failed"))
 record("record-crashed-case", lambda r, m: m["cases"]["saving"].update(outcome="crashed"))
+record("started-again", lambda r, m: m["cases"]["saving"].update(first=["silent", packed[controller], tested["bridge_sha256"]]))
+record("record-two-started-again", lambda r, m: [
+    case.update(first=["silent", packed[controller], tested["bridge_sha256"]]) for case in m["cases"].values()])
+record("record-wrongly-started-again", lambda r, m: m["cases"]["saving"].update(first=["silent", "0" * 64, tested["bridge_sha256"]]))
 record("record-missing-fl", lambda r, m: r["machines"].pop("2.0"))
 record("record-other-fl", lambda r, m: m.update(fl_build="2.0.0.19"))
 record("record-machine-problem", lambda r, m: m.update(problem="FL never opened"))
@@ -241,6 +250,7 @@ rehearse() {
     unpinned) pin= ;;
     no-record) record=records/none ;;
     no-bridge) bridge=none.dll ;;
+    complete) record=records/started-again ;;
     untested-bridge) bridge=other.dll ;;
     record-*) record="records/$scenario" ;;
     released-other-bridge) bridge=other.dll record=records/other-good ;;

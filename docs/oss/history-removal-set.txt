@@ -28,4 +28,5 @@ mcp-server/tests/test_live_suite_digest.py
 mcp-server/tests/test_live_suite_doctor.py
 mcp-server/tests/test_live_suite_machines.py
 mcp-server/tests/test_live_suite_old_scripts.py
+mcp-server/tests/test_live_suite_silent_start.py
 mcp-server/tests/test_live_suite_song_watch.py

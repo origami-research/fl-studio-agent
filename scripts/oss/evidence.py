@@ -6,6 +6,10 @@ evidence.py RECORD COMMIT WHEEL BRIDGE
 wheel itself, so a case that crashed or never ran is a failure, and so is an engine file on either machine, the script in
 FL's own folder included, that is missing, changed or not in this wheel, whatever the record says.
 
+FL Studio sometimes starts and its controller script never answers. Only then, and only before the case did anything, may
+a case be started once more and pass, and only one case in all. Its result says that it took two attempts and keeps the
+crash as "first", with what was seen of FL. The suite's rule is applied to it here again.
+
 FL goes on running the controller script it loaded, whatever is put on the disk later. So each machine also records what
 the running script said it was: the wheel's at a normal start, an older one beside the wheel's file, and the wheel's again
 once that same FL had loaded it. A script names itself by SCRIPT_BUILD, the SHA-256 of its own bytes with those 64
@@ -19,7 +23,7 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from harness.live.suite import BUILDS, CASES, DIGEST
+from harness.live.suite import BUILDS, CASES, DIGEST, why_not_passed
 
 CONTROLLER = "fl_mcp/fl_scripts/device_FLMCP.py"  # the script FL itself runs, from its own settings folder
 COPIES = ("tool", "cases")  # the engine as install.ps1 leaves it, and as the cases start it
@@ -115,10 +119,15 @@ def problems(record, commit, wheel_file, bridge_file):
             have = packed(machine.get("installed", {}).get(copy, {}))
             found += [f"FL {fl}, {copy} copy: {what}" for what in differences(have, wheel_files)]
         for case in CASES:
-            result = machine["cases"].get(case, {"outcome": "not run", "detail": ""})
-            if result["outcome"] != "passed":
-                found.append(f"FL {fl}: {case} {result['outcome']}: {result['detail'][-300:]}")
+            found += [f"FL {fl}: {case} {why}" for why in why_not_passed(machine["cases"].get(case), wheel_files[CONTROLLER], bridge)]
+    if len(again := started_again(record)) > 1:
+        found.append(f"{len(again)} cases were started again and only one may be: {'; '.join(again)}")
     return found
+
+
+def started_again(record):
+    return [f"FL {fl}: {case}" for fl, machine in record["machines"].items() for case, result in machine["cases"].items()
+            if isinstance(result, dict) and "first" in result]
 
 
 def judge(record, commit, wheel_file, bridge_file):
@@ -126,6 +135,8 @@ def judge(record, commit, wheel_file, bridge_file):
     if found:
         sys.exit("NOT PROVEN in real FL Studio:\n" + "\n".join(f"- {x}" for x in found))
     print(f"passed in real FL Studio: {len(CASES)} of {len(CASES)} cases on each of FL {', '.join(BUILDS)}")
+    for case in started_again(record):
+        print(f"  {case} passed when started again. At first FL's controller never answered")
 
 
 if __name__ == "__main__":
