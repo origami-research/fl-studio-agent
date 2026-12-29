@@ -11,7 +11,7 @@ cp "$here"/{check_release.py,evidence.py,publish-public-mirror.sh} scripts/oss/
 # The real suite is not published, so the publisher is rehearsed against a small one.
 cat > harness/live/suite.py <<'SUITE'
 BUILDS = {"1.0": "1.0.0.10", "2.0": "2.0.0.20"}
-CASES = ("notes", "saving")
+CASES = ("saving", "notes", "old-controller-script-still-loaded")
 DIGEST = "suite"
 
 
@@ -62,7 +62,7 @@ done
 # Resolve shims such as pyenv before dropping the host PATH.
 ln -s "$(python3 -I -c 'import sys; print(sys.executable)')" bin/python3
 python3 -I - "$fake_sha" <<'PY'
-import copy, hashlib, json, sys, zipfile
+import hashlib, json, sys, zipfile
 from pathlib import Path
 
 files = Path("files")
@@ -98,14 +98,15 @@ runtime = dict(start=dict(seen, fl_pid=1, controller_id="a"), stale=dict(seen, f
                reload=dict(seen, fl_pid=2, controller_id="c"))
 installed = dict(packed, **{"fl-1.dist-info/RECORD": "e" * 64, "fl-1.dist-info/INSTALLER": "f" * 64})  # as uv leaves them
 good = dict(tested, suite_sha256="suite", source_commit=sys.argv[1], machines={
-    fl: dict(tested, fl_build=build, controller_sha256=packed[controller], controller_runtime=runtime, problem=None, installed=dict(tool=installed, cases=installed),
-             cases={case: dict(outcome="passed", detail="") for case in ("notes", "saving")})
+    fl: [dict(tested, fl_build=build, controller_sha256=packed[controller], problem=None, installed=dict(tool=installed, cases=installed),
+              cases={case: dict(outcome="passed", detail="") for case in share}, **ran)
+         for share, ran in ((("saving", "old-controller-script-still-loaded"), dict(controller_runtime=runtime)), (("notes",), {}))]
     for fl, build in (("1.0", "1.0.0.10"), ("2.0", "2.0.0.20"))})
 
 
 def record(name, change):
-    broken = copy.deepcopy(good)
-    change(broken, broken["machines"]["2.0"])
+    broken = json.loads(json.dumps(good))  # not a deep copy: that would keep one file list for every machine
+    change(broken, broken["machines"]["2.0"][0])
     Path("records", name).write_text(json.dumps(broken))
 
 
@@ -117,12 +118,12 @@ def same_wrong_file_everywhere(r, m):
     """The record agrees with itself. Only the wheel can say that it is wrong."""
     wrong = {"fl_mcp/__init__.py": "0" * 64}
     r["wheel_files"] = packed | wrong
-    for machine in r["machines"].values():
+    for machine in sum(r["machines"].values(), []):
         machine["installed"] = dict(tool=installed | wrong, cases=installed | wrong)
 
 
 def other_bridge(r, m):
-    for item in (r, *r["machines"].values()):
+    for item in (r, *sum(r["machines"].values(), [])):
         item["bridge_sha256"] = hashlib.sha256(b"untested\n").hexdigest()
 
 
@@ -141,6 +142,17 @@ record("record-two-started-again", lambda r, m: [
     case.update(first=["silent", packed[controller], tested["bridge_sha256"]]) for case in m["cases"].values()])
 record("record-wrongly-started-again", lambda r, m: m["cases"]["saving"].update(first=["silent", "0" * 64, tested["bridge_sha256"]]))
 record("record-missing-fl", lambda r, m: r["machines"].pop("2.0"))
+record("record-missing-machine", lambda r, m: r["machines"]["2.0"].pop())
+record("record-one-machine-twice", lambda r, m: r["machines"].update({"2.0": [m, m]}))
+record("record-machine-too-many", lambda r, m: r["machines"]["2.0"].append(m))
+record("record-machines-swapped", lambda r, m: r["machines"]["2.0"].reverse())
+record("record-case-on-both-machines", lambda r, m: m["cases"].update(notes=dict(outcome="passed", detail="")))
+record("record-missing-second-case", lambda r, m: m["cases"].pop("old-controller-script-still-loaded"))
+record("record-missing-case-on-the-second-machine", lambda r, m: r["machines"]["2.0"][1]["cases"].clear())
+record("record-other-fl-on-the-second-machine", lambda r, m: r["machines"]["2.0"][1].update(fl_build="1.0.0.10"))
+record("record-file-changed-on-the-second-machine", lambda r, m: r["machines"]["2.0"][1]["installed"]["tool"].update({"fl_mcp/__init__.py": "0" * 64}))
+record("record-one-started-again-on-each-machine", lambda r, m: [next(iter(x["cases"].values())).update(
+    first=["silent", packed[controller], tested["bridge_sha256"]]) for x in r["machines"]["2.0"]])
 record("record-other-fl", lambda r, m: m.update(fl_build="2.0.0.19"))
 record("record-machine-problem", lambda r, m: m.update(problem="FL never opened"))
 record("record-same-wrong-file-everywhere", same_wrong_file_everywhere)
