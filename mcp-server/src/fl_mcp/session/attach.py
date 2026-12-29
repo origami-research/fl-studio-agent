@@ -3,8 +3,10 @@
 FL adds an effect when it is asked to open a preset of it, in the process already
 running, in the first free Master slot, keeping unsaved work and showing no window
 (docs/research/bridge-attach-live-2026-12-26.md). A preset that arrives while a song
-is loading is ignored, so the controller must answer for the song first, and a preset
-that added nothing is sent again.
+is loading is ignored, so the controller must answer for the song first. The computer
+hands the preset over, and nothing says that FL has ignored one or can no longer take
+it. So it is sent once, and until FL shows the Bridge in that song or has closed,
+nobody edits (``still_adding``).
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from fl_mcp.core.shared_file import claim
 from fl_mcp.fl.paths import BRIDGE_NAME, app_data_root, bridge_binary_name, bridge_plugin_dir, matches_fl_app
 from fl_mcp.fl.process import fl_pids, open_in_fl, running_fl_app
 
+from . import editor
 from .detect import heartbeat_live
 from .routing import MIXER_SLOTS
 
@@ -31,8 +34,7 @@ log = logging.getLogger(__name__)
 
 # The Bridge stamps its heartbeat every second. An older one may be left from the song before.
 TICKING_SECONDS = 3.0
-SENDS = 3
-SEND_WAIT_SECONDS = 7.0  # it connected 1 to 2 s after a send on FL 26.1.5, 26.1.6 and 26.2.3
+SHOWN_WITHIN_SECONDS = 7.0  # it connected 1 to 2 s after it was sent on FL 26.1.5, 26.1.6 and 26.2.3
 POLL_SECONDS = 0.25
 MASTER = 0
 
@@ -63,8 +65,26 @@ def in_open_song(session: FLSession) -> bool:
     return any(BRIDGE_NAME in effects for effects in _mixer_effects(session).values())
 
 
-def ensure_bridge(session: FLSession, *, recycle_limit: float | None = None) -> None:
-    """Leave the open song with one Bridge in it, or raise with nothing added.
+def still_adding(session: FLSession, pid: int) -> bool:
+    """Whether FL can still add a Bridge that this engine or one before it handed over. FL's script cannot refuse
+    it, and no time that passes shows that it will not come. Two things do: the song it was sent to has it, or that
+    FL has closed. Another song says nothing, as it can have a Bridge of its own.
+    Raises when FL does not say what is in the song."""
+    if (sent := editor.BridgeSent.of(pid)) is None:
+        return False
+    hello = session.link.ask()
+    if hello is None or not session.link.is_bound(hello) or hello.controller_id != sent.song:
+        return True
+    if not in_open_song(session):
+        return True
+    return not sent.done(pid)
+
+
+def ensure_bridge(session: FLSession, *, edit: str | None = None, recycle_limit: float | None = None) -> bool:
+    """Leave the open song with one Bridge in it, or raise with nothing added. Whether this added it.
+
+    ``edit``: the change to the song it is needed for. When the model has not read the song as it is now, that change
+    will not be made, so nothing is added for it either.
 
     ``recycle_limit`` bounds the wait for a silent FL. An edit waits for FL to finish starting;
     a check that is asked again every few seconds does not.
@@ -74,7 +94,7 @@ def ensure_bridge(session: FLSession, *, recycle_limit: float | None = None) -> 
     refused with the restart advice.
     """
     if session._report().age <= TICKING_SECONDS:
-        return  # one is running in FL; whether it is usable is the caller's check
+        return False  # one is running in FL; whether it is usable is the caller's check
     # The same FL and song this session began with; another one raises here.
     hello = session.link.confirm_host(recycle_limit=recycle_limit)
     pid = hello.fl_pid
@@ -82,28 +102,31 @@ def ensure_bridge(session: FLSession, *, recycle_limit: float | None = None) -> 
         # A Bridge reports as it loads, so one that never did cannot be reached from here.
         if session._report().at is None:
             raise errors.bridge_not_reporting()
-        return
+        return False
     app = _attachment_app(pid)
     if not (bridge_plugin_dir(app) / bridge_binary_name()).is_file():
         raise errors.bridge_not_installed()
     if session.transport.project_epoch is not None:
         session.confirm_song(session.transport.project_epoch, hello)  # or the Bridge goes into another song
+    session.take_control("adding the Bridge")
     with _only_one_adder(session):
         # Another client may have added it while this one waited.
         effects = _mixer_effects(session)
-        if not any(BRIDGE_NAME in names for names in effects.values()):
+        if missing := not any(BRIDGE_NAME in names for names in effects.values()):
             if len(effects.get(MASTER, [])) >= MIXER_SLOTS:
                 raise errors.master_full()
-            session.live.sync()  # look first: adding the Bridge changes the song, and that change is fl's
+            session.live.look()  # first: afterwards a change made before cannot be told from the Bridge
+            if edit is not None:
+                session.live.may_edit(f"{edit} was not run.")
             session.live.adds_bridge()
             _add(session, app, pid)
-            session.live.ran()
     # The same song has a new Bridge, so its next write binds to that one.
     session.transport.release_project()
+    return missing
 
 
 def _attachment_app(pid: int) -> Path:
-    """Check the process before entering the add transaction and again for every send."""
+    """Check the process before entering the add transaction and again right before the send."""
     try:
         app = running_fl_app(pid)
         if matches_fl_app(app):
@@ -130,23 +153,27 @@ def _add(session: FLSession, app: Path, pid: int) -> None:
     preset.parent.mkdir(parents=True, exist_ok=True)
     if not preset.is_file() or preset.read_bytes() != PRESET:
         preset.write_bytes(PRESET)
-    for send in range(1, SENDS + 1):
-        _only_fl(pid)
-        if _attachment_app(pid) != app:
-            raise errors.bridge_not_added()
-        sent_at = int(session._clock())
+    _only_fl(pid)
+    if _attachment_app(pid) != app:
+        raise errors.bridge_not_added()
+    sent_at = int(session._clock())
+    song = session.link.controller_id  # the one that just said it has no Bridge
+    assert song is not None
+    sent = editor.BridgeSent(song=song)
+    sent.note(pid)
+    try:
         open_in_fl(app, preset)
-        for _ in range(int(SEND_WAIT_SECONDS / POLL_SECONDS)):
-            session._sleep(POLL_SECONDS)
-            if _connected_since(session, pid, sent_at):
-                log.info("added the Bridge to the open song (send %d)", send)
-                return
-        # Never send again unless FL answers that this one added nothing to this same song.
-        session.link.confirm_host()
-        if in_open_song(session):
-            return
-        log.warning("FL ignored the Bridge preset (send %d of %d)", send, SENDS)
-    raise errors.bridge_not_added()
+    except OSError as exc:  # the computer did not start what hands it over
+        sent.done(pid)
+        raise errors.bridge_not_added() from exc
+    session.sent += 1
+    for _ in range(int(SHOWN_WITHIN_SECONDS / POLL_SECONDS)):
+        session._sleep(POLL_SECONDS)
+        if _connected_since(session, pid, sent_at):
+            break
+    if still_adding(session, pid):
+        raise errors.bridge_not_shown()
+    log.info("added the Bridge to the open song")
 
 
 @contextmanager
@@ -155,7 +182,7 @@ def _only_one_adder(session: FLSession) -> Iterator[None]:
     path = app_data_root() / "bridge-attach.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("ab+") as lease:
-        for _ in range(int(SENDS * SEND_WAIT_SECONDS / POLL_SECONDS)):
+        for _ in range(int(SHOWN_WITHIN_SECONDS / POLL_SECONDS)):
             if claim(lease):
                 break
             session._sleep(POLL_SECONDS)

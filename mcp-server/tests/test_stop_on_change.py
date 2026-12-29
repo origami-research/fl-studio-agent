@@ -25,6 +25,7 @@ from fl_mcp.session import notes
 pytestmark = pytest.mark.usefixtures("known_install")
 
 REFUSED = "The song changed in FL Studio since fl last looked, and fl has no record of making that change."
+READ_FIRST = "The song is not as fl last showed it"
 
 
 @pytest.fixture
@@ -47,14 +48,14 @@ def change_by_hand(fl) -> None:
     fl.wire.by_hand += 1
 
 
-def ok(fl, code: str) -> None:
-    result = fl.host.run(code)
+def ok(fl, code: str, **options) -> None:
+    result = fl.host.run(code, **options)
     assert result.outcome == "ok", result.traceback
 
 
-def refused(fl, code: str) -> str:
-    result = fl.host.run(code)
-    assert result.outcome == "error" and REFUSED in result.traceback, result
+def refused(fl, code: str, why: str = REFUSED, **options) -> str:
+    result = fl.host.run(code, **options)
+    assert result.outcome == "error" and why in result.traceback, result
     return result.traceback
 
 
@@ -78,13 +79,14 @@ def test_code_that_catches_the_refusal_still_edits_nothing(fl):
     assert fl.wire.edits == [130], "reading the song in the same run let an edit through"
 
 
-def test_after_the_stop_only_a_new_run_that_reads_first_edits(fl):
+def test_after_the_stop_only_a_run_after_one_that_read_edits(fl):
     fl.wire.after_edit = lambda: change_by_hand(fl)
     refused(fl, "fl.set_tempo(130)\nfl.set_tempo(131)")
     fl.wire.after_edit = lambda: None
-    refused(fl, "fl.set_tempo(131)")
+    refused(fl, "fl.set_tempo(131)", READ_FIRST)
+    ok(fl, "fl.tempo")
     assert fl.wire.edits == [130]
-    ok(fl, "fl.tempo\nfl.set_tempo(132)")
+    ok(fl, "fl.set_tempo(132)")
     ok(fl, "fl.set_tempo(133)")  # nothing changed since
     assert fl.wire.edits == [130, 132, 133]
 
@@ -92,8 +94,9 @@ def test_after_the_stop_only_a_new_run_that_reads_first_edits(fl):
 def test_a_change_between_runs_has_to_be_read_first(fl):
     ok(fl, "fl.set_tempo(130)")
     change_by_hand(fl)
-    refused(fl, "fl.set_tempo(131)")
-    ok(fl, "fl.tempo\nfl.set_tempo(132)")
+    refused(fl, "fl.set_tempo(131)", READ_FIRST)
+    refused(fl, "fl.tempo\nfl.set_tempo(131)", READ_FIRST)  # written before its read was seen
+    ok(fl, "fl.set_tempo(132)")
     assert fl.wire.edits == [130, 132]
 
 
@@ -105,75 +108,77 @@ def test_where_the_notes_cannot_be_read_the_refusal_names_reads_that_let_the_nex
                          "mixer.trackCount": lambda _: 127}
     ok(fl, "fl.set_tempo(130)")
     change_by_hand(fl)
-    refused(fl, "fl.set_tempo(131)")
+    refused(fl, "fl.set_tempo(131)", READ_FIRST)
     scene = fl.host.run("fl.scene()")
     assert scene.outcome == "error" and "Nothing shows yet which file" in scene.traceback and read in scene.traceback, scene
-    refused(fl, "fl.set_tempo(131)")
-    ok(fl, f"print({read})\nfl.set_tempo(132)")
+    refused(fl, "fl.set_tempo(131)", READ_FIRST)
+    ok(fl, f"print({read})")
+    ok(fl, "fl.set_tempo(132)")
     assert fl.wire.edits == [130, 132]
 
 
+def _message(fl, name: str, *, after: str | None = None) -> dict[str, str]:
+    """The next message of an app's user has begun, and the one ``after`` which it comes is over."""
+    if after:
+        fl.host.end_hold(after)
+    ok(fl, "1 + 1", hold=name)
+    return {"hold": name}
+
+
 def test_a_change_during_a_message_of_an_apps_user_stops_its_edits_until_the_next_message(fl):
-    """The app saves the song before each message, and its model may answer one message in several runs."""
-    fl.host._one_song = True
-    fl.session.live.begin_message()
-    ok(fl, "fl.set_tempo(130)")
+    """An app's model may answer one message in several runs."""
+    first = _message(fl, "first")
+    ok(fl, "fl.set_tempo(130)", **first)
     change_by_hand(fl)
-    refused(fl, "fl.set_tempo(131)")
-    refused(fl, "fl.tempo\nfl.set_tempo(131)")
-    refused(fl, "fl.set_tempo(131)")
+    refused(fl, "fl.set_tempo(131)", **first)
+    refused(fl, "fl.tempo\nfl.set_tempo(131)", **first)
+    refused(fl, "fl.set_tempo(131)", **first)
     assert fl.wire.edits == [130], "a read in the same message let an edit through"
-    fl.session.live.begin_message()
-    refused(fl, "fl.set_tempo(131)")
-    ok(fl, "fl.tempo\nfl.set_tempo(132)")
-    ok(fl, "fl.set_tempo(133)")
+    second = _message(fl, "second", after="first")
+    refused(fl, "fl.set_tempo(131)", READ_FIRST, **second)
+    ok(fl, "fl.tempo", **second)
+    ok(fl, "fl.set_tempo(132)", **second)
+    ok(fl, "fl.set_tempo(133)", **second)
     assert fl.wire.edits == [130, 132, 133]
 
 
 # --- what the app is told after each run of its user's message
 
 
-def _in_message(fl) -> None:
-    fl.host._one_song = True
-    fl.session.link.confirm_host()  # as the app's save does
-    fl.session.live.look()
-    fl.session.live.begin_message()
-
-
 def test_an_app_is_told_after_every_run_whether_the_song_has_a_change_fl_did_not_make(fl):
-    _in_message(fl)
-    assert fl.host.run("fl.set_tempo(130)\nfl.set_tempo(131)").song_changed is False, "fl's own edits are not one"
-    assert fl.host.run("1 + 1").song_changed is False
+    message = _message(fl, "1")
+    assert fl.host.run("fl.set_tempo(130)\nfl.set_tempo(131)", **message).song_changed is False, "fl's own edits are not one"
+    assert fl.host.run("1 + 1", **message).song_changed is False
     change_by_hand(fl)
-    assert fl.host.run("1 + 1").song_changed is True, "a run that asks FL nothing hid the change"
-    assert fl.host.run("fl.tempo").song_changed is True, "reading the song hid the change"
-    _in_message(fl)
-    assert fl.host.run("fl.tempo").song_changed is False
+    assert fl.host.run("1 + 1", **message).song_changed is True, "a run that asks FL nothing hid the change"
+    assert fl.host.run("fl.tempo", **message).song_changed is True, "reading the song hid the change"
+    message = _message(fl, "2", after="1")
+    assert fl.host.run("fl.tempo", **message).song_changed is False
 
 
 def test_an_app_is_told_of_a_change_made_during_the_last_edit(fl):
-    _in_message(fl)
+    message = _message(fl, "1")
     fl.wire.after_edit = lambda: change_by_hand(fl)
-    result = fl.host.run("fl.set_tempo(130)")
+    result = fl.host.run("fl.set_tempo(130)", **message)
     assert (result.outcome, result.song_changed) == ("ok", True)
 
 
 def test_an_app_is_never_told_no_when_fl_could_not_say(fl, monkeypatch):
-    _in_message(fl)
+    message = _message(fl, "1")
     answer = fl.wire.handlers["state.undo_probe"]
 
     def silent(_):
         raise errors.control_plane_unavailable("state.undo_probe", 1.0)
 
     monkeypatch.setitem(fl.wire.handlers, "state.undo_probe", silent)
-    assert fl.host.run("1 + 1").song_changed is None
+    assert fl.host.run("1 + 1", **message).song_changed is None
     monkeypatch.setitem(fl.wire.handlers, "state.undo_probe", answer)
-    assert fl.host.run("1 + 1").song_changed is False, "FL answers again and its count did not grow"
+    assert fl.host.run("1 + 1", **message).song_changed is False, "FL answers again and its count did not grow"
     load_script_again(monkeypatch, fl.session)
-    assert fl.host.run("fl.tempo").song_changed is None, "FL's count began again, so a change may have gone unseen"
-    assert fl.host.run("fl.tempo").song_changed is None
-    _in_message(fl)
-    assert fl.host.run("fl.tempo").song_changed is False
+    assert fl.host.run("fl.tempo", **message).song_changed is None, "FL's count began again, so a change may have gone unseen"
+    assert fl.host.run("fl.tempo", **message).song_changed is None
+    message = _message(fl, "2", after="1")
+    assert fl.host.run("fl.tempo", **message).song_changed is False
 
 
 def test_without_an_app_nothing_is_said(fl):
@@ -186,6 +191,7 @@ def test_another_song_begins_its_own_count(fl):
     ok(fl, "fl.set_tempo(130)")
     fl.wire.hello = OTHER_SONG
     change_by_hand(fl)
+    ok(fl, "fl.tempo")
     ok(fl, "fl.set_tempo(131)")
     assert fl.wire.edits == [130, 131]
 

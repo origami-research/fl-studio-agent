@@ -49,7 +49,7 @@ from .detect import (
 )
 from .edits import Edit, SavedAs, run_edit
 from .link import LIVE_ANSWER_SECONDS
-from .live import CLEAN_SAVE_DELAYS, SAVE_READBACK_DELAYS, SLOW_SAVE_DELAYS
+from .live import SAVE_READBACK_DELAYS, SLOW_SAVE_DELAYS
 from .songfile import NEVER_SAVED, UNREPORTED, SongFile
 
 if TYPE_CHECKING:
@@ -153,7 +153,7 @@ def saved_roll(session: FLSession, target: Target) -> Roll:
     if session.fl_license is FLLicense.TRIAL:
         if not clean:
             raise errors.unsaved_in_trial(f"{what} were not replaced")
-    elif not (clean and _is_known(session)):
+    elif not clean:
         _save(session, SLOW_SAVE_DELAYS, f"So {what} were not replaced")
     so = f"So {what} were not replaced"
     saved, project = _known_file(session, what, so), session.song(what)
@@ -230,24 +230,27 @@ def _may_be_unsaved(why: str) -> errors.ToolError:
 
 
 def save_song(session: FLSession) -> None:
-    """Save the song, and see that FL wrote it to a file. FL may write none for a song nothing has changed,
-    which is as saved as it was."""
+    """Save the song, and see that FL wrote it to a file. A song nothing has changed is as saved as it can be. FL
+    can then make no save (evidence of issue #471), and nothing would show whether one is to come, so it is not asked."""
     session.learn_song_file()
-    clean = session.live.clean()
-    if _save(session, CLEAN_SAVE_DELAYS if clean else SLOW_SAVE_DELAYS):
-        return
-    if not (clean and session.live.clean()):
+    if session.live.clean():
+        _may_save(session)
+    elif not _save(session, SLOW_SAVE_DELAYS):
         raise _other_file(session, "It was asked to save, and wrote no file that fl could see")
 
 
-def _save(session: FLSession, delays: Sequence[float], so: str = "So it was not saved") -> bool:
-    """Have FL save the song. Whether FL was seen to write it, ``delays`` after it at the latest. An app keeps
-    copies of one file, so with one that file has to be the open one. With none, the save shows which file is."""
+def _may_save(session: FLSession, so: str = "So it was not saved") -> None:
+    """Raise when FL cannot save the song, or an app that keeps copies of one file means another than the open one."""
     controls.require_can_save(session)
     if session.host_file is not None and not _is_known(session):
         raise _other_file(session, so)
-    controls.save_project(session)
-    if not session.live.file.rewritten(delays):
+
+
+def _save(session: FLSession, delays: Sequence[float], so: str = "So it was not saved") -> bool:
+    """Have FL save the song, which has changes. Whether FL was seen to write it, ``delays`` after it at the latest.
+    With no app that keeps copies, the save shows which file is open."""
+    _may_save(session, so)
+    if not controls.save_project(session, delays):
         return False
     session.live.saved()
     return True

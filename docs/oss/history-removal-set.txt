@@ -24,6 +24,7 @@ docs/oss/private/
 # (now docs/private/sound-search-index-terms.md); the public note is docs/research/sound-search.md.
 docs/research/sound-search-2026-11-13.md
 # Tests of the private live suite: they import harness/, which is not published.
+mcp-server/tests/test_live_steps.py
 mcp-server/tests/test_live_suite_digest.py
 mcp-server/tests/test_live_suite_doctor.py
 mcp-server/tests/test_live_suite_machines.py

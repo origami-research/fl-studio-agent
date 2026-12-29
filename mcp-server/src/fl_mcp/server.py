@@ -40,7 +40,7 @@ from fl_mcp.contract import (
     fl_license_from_env,
     server_description,
 )
-from fl_mcp.errors import ToolError
+from fl_mcp.errors import Refusal, ToolError
 from fl_mcp.fl.paths import numba_cache_dir
 from fl_mcp.kernel.host import RUN_BUDGET_SECONDS, KernelHost, run_budget_from_env
 from fl_mcp.kernel.launch import Workspace
@@ -64,6 +64,10 @@ WORKSPACE_ONLY_INSTRUCTIONS = (
 _PROJECT_SESSION = "origamiresearch.co/project_session"
 _SAVED_SONG = "origamiresearch.co/saved_song"
 _SONG_CHANGED = "origamiresearch.co/song_changed"
+_HOLD = "origamiresearch.co/hold"
+_HOLD_END = "origamiresearch.co/hold_end"
+_EDITOR = "origamiresearch.co/editor"
+_REFUSED = "origamiresearch.co/refused"
 
 
 @contextlib.asynccontextmanager
@@ -111,7 +115,7 @@ def _tool_boundary(fn: Any) -> Any:
             return fn(*args, **kwargs)
         except ToolError as exc:
             log.warning("%s refused: %s: %s", fn.__name__, exc.category, exc.message)
-            return _tool_error_response(_tool_error_result(exc))
+            return _tool_error_response(_tool_error_result(exc), refused=exc.refused)
         except Exception as exc:
             log.exception("unexpected exception executing tool %s", fn.__name__)
             return _tool_error_response(
@@ -137,16 +141,33 @@ def run(code: str, ctx: Context) -> RunResult:
     # docs/38) and the OS, not Python filtering, confines it to its workspace.
     request = ctx.request_context
     kernel = request.lifespan_context["kernel"]
+    client = request.session.client_params
+    kernel.serve(client and client.client_info.name)
     meta = (request.params or {}).get("_meta") or {}
-    if _PROJECT_SESSION in meta:
-        expected = meta[_PROJECT_SESSION]
-        ask = {"fl.save()": kernel.checkpoint, "fl.require_saved()": kernel.require_saved}.get(code)
-        if ask is None or not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected):
-            raise ToolError("invalid_argument", "Invalid request for the open song.", "Reconnect and try again.")
-        result, saved = ask(expected)
-        return _with_media(result, meta={_PROJECT_SESSION: expected, _SAVED_SONG: saved})
-    result = kernel.run(code)
-    return _with_media(result, meta=None if result.song_changed is None else {_SONG_CHANGED: result.song_changed})
+    hold, song = meta.get(_HOLD), meta.get(_PROJECT_SESSION)
+    host_request = {"fl.save()": kernel.checkpoint, "fl.require_saved()": kernel.require_saved}.get(code)
+    if (
+        (_HOLD in meta and not (isinstance(hold, str) and hold.isprintable() and 0 < len(hold) <= 100))
+        or (_PROJECT_SESSION in meta and not (isinstance(song, str) and re.fullmatch("[0-9a-f]{64}", song)))
+        or (_HOLD_END in meta and not (meta[_HOLD_END] is True and hold is not None and code == ""))
+        or (host_request is not None and song is not None and hold is None)
+    ):
+        raise ToolError("invalid_argument", "Invalid request for the open song.", "Reconnect and try again.")
+    if _HOLD_END in meta:
+        result, editor = kernel.end_hold(hold)
+        return _with_media(result, meta={_EDITOR: editor.model_dump()} | _told(result))
+    # Once the hold is open, the same text is the model's own code.
+    if host_request is not None and song is not None and not kernel.is_open(hold):
+        result, saved = host_request(song, hold)
+        return _with_media(result, meta={_PROJECT_SESSION: song, _SAVED_SONG: saved})
+    result = kernel.run(code, hold=hold, song=song)
+    return _with_media(result, meta=_told(result) or None)
+
+
+def _told(result: RunResult) -> dict[str, Any]:
+    """What the app is told that the model is not."""
+    return {name: value for name, value in ((_SONG_CHANGED, result.song_changed), (_REFUSED, result.refused))
+            if value is not None}
 
 
 def run_description(
@@ -189,6 +210,7 @@ def _with_media(result: RunResult, *, meta: dict[str, Any] | None = None) -> Any
             ),
         ],
         structured_content=result.model_dump(mode="json"),
+        is_error=result.refused is not None,
         meta=meta,
     )
 
@@ -203,11 +225,12 @@ def _tool_error_result(exc: ToolError) -> ToolErrorResult:
     )
 
 
-def _tool_error_response(error: ToolErrorResult) -> CallToolResult:
+def _tool_error_response(error: ToolErrorResult, *, refused: Refusal | None = None) -> CallToolResult:
     """Deliver an anticipated engine failure through MCP's isError channel."""
     return CallToolResult(
         content=[TextContent(type="text", text=error.model_dump_json())],
         is_error=True,
+        meta=None if refused is None else {_REFUSED: refused},
     )
 
 

@@ -195,7 +195,9 @@ def test_only_the_bars_asked_for_are_heard(loop_mode, song, playing):
     """Issue #501: bar 1 was heard on a timer that ran past its end, so a kick on the first
     beat of bar 2 counted. A clap on bar 1's last sixteenth still does."""
     peaks = {1: hit(384), 4: hit(360)}  # Kick on bar 2, Snare on the last sixteenth of bar 1
-    first = by_name(seeded(playing(peaks, loop_mode=loop_mode), song).check(1, 1))
+    session = seeded(playing(peaks, loop_mode=loop_mode), song)
+    first = by_name(session.check(1, 1))
+    session.hand_back()  # as at the end of a run
     assert (first["Kick"].sounded, first["Snare"].sounded) == (False, True)
     second = by_name(seeded(playing(peaks, loop_mode=loop_mode), song).check(2, 1))
     assert second["Kick"].sounded is True

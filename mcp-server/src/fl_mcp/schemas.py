@@ -549,6 +549,14 @@ class BridgeInstall(BaseModel):
     installed_for: str | None = None  # the FL build recorded at install
 
 
+class EditorReport(BaseModel):
+    """Which engine edits the open FL Studio. The user, or another program, always can."""
+
+    # idle: FL has shown that nothing an engine sent can still change the song. unknown: it has not.
+    state: Literal["idle", "writing", "stopping", "unknown"]
+    writer: Literal["desktop", "assistant"] | None = Field(default=None, exclude_if=lambda writer: writer is None)
+
+
 class DoctorReport(BaseModel):
     # Control and notes (the Bridge included) are both required: one that is not connected
     # means the engine is not ready, never that it works partly. The song's file is not: a
@@ -561,6 +569,8 @@ class DoctorReport(BaseModel):
     fl_license: Literal["trial"] | None = None
     # Local continuity over a single FL load. This is not a path or a save receipt.
     project_session: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    # None: no copy of the engine is editing. The user, or another program, still can be.
+    editor: EditorReport = EditorReport(state="unknown")
     control_plane: PlaneStatus
     note_plane: PlaneStatus
     project_file: PlaneStatus
@@ -743,6 +753,7 @@ class HelloEvent(BaseModel):
     fl_version: tuple[StrictInt, StrictInt, StrictInt, StrictInt] | None = None
     fl_pid: StrictInt | None = Field(default=None, gt=0)
     controller_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    hold: str | None = None  # the number of the hold whose edits FL runs now (session/editor.py)
     loaded_for: float | None = Field(default=None, ge=0)  # seconds since FL loaded the script
     ppq: int
     tempo: float | None = None

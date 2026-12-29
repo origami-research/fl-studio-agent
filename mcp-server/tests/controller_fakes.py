@@ -121,13 +121,18 @@ class FakeFL:
                 isPlaying=lambda: fl.playing,
             ),
             "arrangement": SimpleNamespace(currentTime=lambda snap: fl.pos if fl.loop_mode else 0, addAutoTimeMarker=add_marker),
-            "patterns": SimpleNamespace(jumpToPattern=lambda n: setattr(fl, "pattern", n)),
+            "patterns": SimpleNamespace(
+                jumpToPattern=lambda n: setattr(fl, "pattern", n), patternNumber=lambda: fl.pattern,
+                getPatternLength=lambda _: fl.lap * 4 // PPQ,
+            ),
             "general": SimpleNamespace(
                 processRECEvent=fl.rec_event, getRecPPQ=lambda: PPQ, getChangedFlag=lambda: 0,
                 getUndoHistoryPos=lambda: fl.steps, getUndoHistoryCount=lambda: fl.steps, getUndoHistoryLast=lambda: 0,
             ),
             "device": SimpleNamespace(getLinkedValue=lambda event: fl.values.get(event, 1.0)),
-            "channels": SimpleNamespace(getRecEventId=lambda ch, useGlobal: ch << 16),
+            "channels": SimpleNamespace(
+                getRecEventId=lambda ch, useGlobal: ch << 16, channelCount=lambda *_: 1, getGridBit=lambda *_: 0,
+            ),
             "mixer": SimpleNamespace(
                 getTrackPeaks=fl.peak, getCurrentTempo=lambda: round(fl.tempo_bpm * 1000),
                 getTrackPluginId=lambda track, slot: ((track << 6) + slot) << 16, trackCount=lambda: 3,

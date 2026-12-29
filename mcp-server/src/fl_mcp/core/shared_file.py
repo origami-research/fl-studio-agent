@@ -92,6 +92,10 @@ def write_object(path: Path, value: dict[str, Any]) -> None:
     write_text(path, json.dumps(value, indent=2) + "\n")
 
 
+def remove(path: Path) -> None:
+    _while_busy(path, lambda: path.unlink(missing_ok=True))
+
+
 def claim(lease: BinaryIO) -> bool:
     """Hold a stable sibling file until close. The shared file itself is replaced."""
     try:

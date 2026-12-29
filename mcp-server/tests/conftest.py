@@ -16,7 +16,7 @@ from fl_mcp import logs, profile, sounds, user_sounds
 from fl_mcp.core.carriers import spool
 from fl_mcp.fl import install, paths, sound_packs, sound_search
 from fl_mcp.fl.steps import InstallStep
-from fl_mcp.session import attach, notes, state
+from fl_mcp.session import attach, editor, notes, state
 from fl_mcp.session import link as link_mod
 from fl_mcp.store import Store
 
@@ -118,6 +118,8 @@ def no_real_fl_opened(request, tmp_path_factory, monkeypatch):
     monkeypatch.setattr(attach, "open_in_fl", refuse)
     monkeypatch.setattr(attach, "app_data_root", lambda: tmp_path_factory.getbasetemp() / "attach")
     monkeypatch.setattr(notes, "app_data_root", lambda: tmp_path_factory.getbasetemp() / "notes")
+    editing = tmp_path_factory.mktemp("editing")  # one FL's process ID stands for a different FL in every test
+    monkeypatch.setattr(editor, "app_data_root", lambda: editing)
 
 
 @pytest.fixture(autouse=True)

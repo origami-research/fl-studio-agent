@@ -46,10 +46,14 @@ except ImportError:
 SCRIPT_VER = "0.2.15"
 # The sha256 of this file with these 64 characters as zeros: which script FL has in memory.
 # Regenerate with `python -m fl_mcp.controller_version`.
-SCRIPT_BUILD = "e93874e3555344eda387a0c19274b6a5890b1e10f5cb114288159a855f89a2a5"
+SCRIPT_BUILD = "0dd6fe85b64213bf7ea08d4a8b428905aaf63861c5fbb12f2cdd40be197408a0"
 # Address one loaded song in one controller lifetime, even on PID reuse.
 # This is a routing label on the shared wire, never a credential.
 _INSTANCE = os.urandom(16).hex()
+# The hold whose edits FL runs now, by the number its engine gave it; None: no engine may edit. Every other edit is
+# refused here, on FL's main thread, also one that was sent before the hold changed and only runs after it.
+_hold = None
+NOT_THE_EDITOR = "this engine is not the one that edits FL Studio now"
 _LOADED = time.monotonic()  # when FL loaded this script, which opening a song does not do again
 
 # ---------------------------------------------------------------------------
@@ -368,6 +372,9 @@ def _patterns():
 _edits = 0
 _outside = 0  # those of them made outside this script's turns: by hand, or by the Bridge
 _seen = None  # FL's undo history at the last look
+_flag = None  # FL's changed flag then
+_steps = None  # the selected pattern and its steps, as last read
+_redrawn = False  # whether FL has drawn a pattern again since
 _clean = False  # whether FL said, at the last look, that a file holds everything
 _unflagged = None  # the Bridge's count of saves when this script last made a change of UNFLAGGED
 _bridge_at = (-1, -1)  # the mixer track and slot the Bridge was last found in
@@ -394,18 +401,34 @@ def _ask_saves():
         return None
 
 
-def _look(own=False):
-    """Count a change of FL's undo history since the last look: one by hand, unless this script just made it. An undo and a new
-    edit made between two looks can leave the history as it was, so a count that did not move proves
-    nothing: no overwrite may rest on it alone."""
-    global _edits, _outside, _seen, _clean, _unflagged
-    seen, flag = _history(), general.getChangedFlag()
+def _read_steps():
+    """The selected pattern and which steps of its channels are set."""
+    number = patterns.patternNumber()
+    length = patterns.getPatternLength(number)
+    return number, [[channels.getGridBit(c, s, GLOBAL) for s in range(length)] for c in range(channels.channelCount(GLOBAL))]
+
+
+def _look(own=False, closely=True):
+    """Count a change since the last look: one by hand, unless this script just made it. FL's undo history shows
+    it, or its changed flag going up. A step set through ``channels.setGridBit``, as the pads of some keyboards
+    do, adds nothing to the history, and in a song with unsaved changes nothing to the flag (live), so the steps
+    themselves are read: on a close look, and once FL has drawn a pattern again. Selecting a pattern raises the flag
+    too (live) and is no change. An undo and a new edit made between two looks, or such a step in a pattern
+    that was left before a look, can leave all as it was, so a count that did not move proves nothing:
+    no overwrite may rest on it alone."""
+    global _edits, _outside, _seen, _flag, _steps, _redrawn, _clean, _unflagged
+    seen, flag, steps = _history(), general.getChangedFlag(), _steps
     if _unflagged is not None and _ask_saves() != _unflagged:
         _unflagged = None
     _clean = type(flag) is int and flag == 0 and _unflagged is None  # False, 0.0 and None are not FL saying so
-    if _seen is not None and seen != _seen:
-        _edits, _outside = _edits + 1, _outside + (not own)
-    _seen = seen
+    if closely or _redrawn or _steps is None or (seen, flag) != (_seen, _flag):
+        steps, _redrawn = _read_steps(), False
+    if _seen is not None and _steps is not None:
+        selected = steps[0] != _steps[0]
+        raised = _flag == 0 and type(flag) is int and flag != 0
+        if seen != _seen or (steps != _steps and not selected) or (raised and (own or not selected)):
+            _edits, _outside = _edits + 1, _outside + (not own)
+    _seen, _flag, _steps = seen, flag, steps
 
 
 def _own(change, op=None):
@@ -460,8 +483,9 @@ def _saved(outside, saves, path, size, modified):
 
 def _save(saves):
     """`ctl.save` - have FL save the open song, unless it saved since the engine looked: a Save As would make
-    this one write another file. -> whether FL was asked."""
-    if _ask_saves() != saves:
+    this one write another file. FL does it later, in a turn of its own, and only the Bridge shows that it has
+    (session/controls.py still_saving), so a song without one is not saved. -> whether FL was asked."""
+    if saves is None or _ask_saves() != saves:
         return False
     # 1 is the pressed value [ASSUMED - live-verify]
     transport.globalTransport(midi.FPT_Save, 1, midi.PME_System, midi.GT_All)
@@ -532,6 +556,22 @@ def _set_mutes(args, kwargs):
     for index, value in args[0]:
         channels.muteChannel(index, value, GLOBAL)
     return [[index, bool(channels.isChannelMuted(index, GLOBAL))] for index, _ in args[0]]
+
+
+def _set_hold(args, kwargs):
+    """`ctl.hold` - [the number now, the next one or None]: from here on only edits with the next number run. The
+    engine that asks has first made sure that no other is alive with the number now (session/editor.py), and a
+    request that came late finds another number and changes nothing. A job runs on between requests, so it has to
+    end first."""
+    global _hold
+    if kwargs or len(args) != 2:
+        raise ValueError("hold requires the number now and the next one")
+    if args[0] != _hold:
+        raise ValueError("another engine has taken over")
+    if _jobs["current"] is not None:
+        raise RuntimeError("FL is still playing or recording for the last one")
+    _hold = args[1]
+    return True
 
 
 def _plugin_params(args, kwargs):
@@ -758,7 +798,9 @@ def _take_landed():
     """Whether what changed since the last look is the one step FL makes when a take stops. FL 26.1.6 makes it
     in the turn that stops the take, 26.2.3 after it (live). Any other change, or one more, is by hand."""
     job = _jobs["current"]
-    if job is None or job["owed"] is None or _history() == _seen:
+    if job is not None and _history() == _seen:
+        return job["spec"]["mode"] == "record"  # FL can mark the song changed while it records
+    if job is None or job["owed"] is None:
         return False
     owed, job["owed"] = job["owed"], None
     return (_undo_position(), general.getUndoHistoryLast()) == (owed, 0)
@@ -775,7 +817,7 @@ def _job_tick():
             _job_step(job)
         except Exception as exc:
             _fail(job, "%s: %s" % (type(exc).__name__, exc))
-    _look(own=True)
+    _look(own=True, closely=False)
 
 
 def _playhead(job):
@@ -934,10 +976,12 @@ COMPOSITE_OPS = {
     "ctl.set_mutes": lambda args, kwargs: _own(lambda: _set_mutes(args, kwargs)),
     "ctl.record": _start_job,
     "ctl.job": _job_status,
+    "ctl.hold": _set_hold,
     "ctl.cancel": _cancel_job,
     "ctl.hello": lambda args, kwargs: _hello_fields(),
 }
 COMPOSITE_NAMESPACES = ("state.", "ctl.")
+QUESTIONS = ("ctl.hello", "ctl.job", "ctl.hold")  # with every state.: what an engine may ask without the hold
 
 
 # ---------------------------------------------------------------------------
@@ -998,6 +1042,7 @@ def _dispatch(message, arrived=None, ticks=0):
     op = message.get("op", "")
     args = message.get("args", [])
     kwargs = message.get("kwargs", {})
+    hold = None
 
     # A failed or incomplete load has no write recipient. Never accept a
     # broadcast save, even if it happened to arrive at the intended PID.
@@ -1006,18 +1051,21 @@ def _dispatch(message, arrived=None, ticks=0):
     if op == "ctl.bound":
         # Old controllers don't know this operation and cannot execute its
         # payload. Other current controllers must not answer for the recipient.
-        if not isinstance(args, list) or len(args) != 3 or args[0] != _INSTANCE:
+        if not isinstance(args, list) or len(args) != 4 or args[0] != _INSTANCE:
             return None
-        _, op, args = args
+        _, hold, op, args = args
         if not isinstance(op, str) or not isinstance(args, list):
             return {"id": req_id, "ok": False, "err": "invalid bound request"}
-        # Keep the original envelope so a deferred retry rechecks the recipient.
+        # Keep the original envelope so a deferred retry rechecks the recipient and the hold.
 
     if op == "ping":
         return {"id": req_id, "ok": True, "ret": "pong"}
 
+    may_edit = hold is not None and hold == _hold
     composite = COMPOSITE_OPS.get(op)
     if composite is not None:
+        if not (may_edit or op in QUESTIONS or op.startswith("state.")):
+            return {"id": req_id, "ok": False, "err": NOT_THE_EDITOR}
         try:
             return {"id": req_id, "ok": True, "ret": composite(args, kwargs)}
         except Exception as exc:
@@ -1028,9 +1076,12 @@ def _dispatch(message, arrived=None, ticks=0):
     fn = _resolve_fn(op)
     if fn is None or not callable(fn):
         return {"id": req_id, "ok": False, "err": f"unknown op {op!r}"}
+    reads = READS.match(op)
+    if not (may_edit or reads):
+        return {"id": req_id, "ok": False, "err": NOT_THE_EDITOR}
     owner = _INSTANCE
     try:
-        ret = fn(*args, **kwargs) if READS.match(op) else _own(lambda: fn(*args, **kwargs), op)
+        ret = fn(*args, **kwargs) if reads else _own(lambda: fn(*args, **kwargs), op)
     except RuntimeError as exc:
         # A nested error can quote the guard after an edit already took effect.
         if owner == _INSTANCE and ticks < DEFER_MAX_TICKS and is_unsafe_guard(str(exc)):
@@ -1080,6 +1131,7 @@ def _hello_fields():
         "fl_version": [ui.getVersion(mode) for mode in range(4)],
         "fl_pid": os.getpid(),
         "controller_id": _INSTANCE,
+        "hold": _hold,
         "loaded_for": round(time.monotonic() - _LOADED, 3),
         "ppq": general.getRecPPQ(),
         "tempo": mixer.getCurrentTempo(),
@@ -1158,7 +1210,7 @@ def OnIdle():
     step the job."""
     try:
         if general is not None:
-            _look(own=_take_landed())
+            _look(own=_take_landed(), closely=False)
     finally:
         _serve_inbox()
         _retry_deferred_ops()
@@ -1167,8 +1219,8 @@ def OnIdle():
 
 def OnProjectLoad(status):
     """Retire the previous song before any queued work can reach the next."""
-    global _INSTANCE, _reassembler, _edits, _outside, _seen
-    _INSTANCE = None
+    global _INSTANCE, _reassembler, _edits, _outside, _seen, _hold
+    _INSTANCE = _hold = None  # no request for the last song reaches this one, so its hold ends too
     _edits, _outside, _seen = 0, 0, None  # the counts are of one song, and each of its controller IDs begins them at 0
     _inbox.clear()
     _reassembler = Reassembler()
@@ -1183,8 +1235,15 @@ def OnProjectLoad(status):
         _send_event("hello", _hello_fields())
 
 
-# No OnDirtyChannel, OnDirtyMixerTrack or OnRefresh: FL calls them for every change it shows, which
-# while automation plays a mixer track's volume is every few milliseconds, and a SysEx event for each
+def OnRefresh(flags):
+    """FL drew something again. This only leaves a mark for the next look: FL calls it for every change it shows, which
+    while automation plays a mixer track's volume is every few milliseconds, so nothing may be sent or read here."""
+    global _redrawn
+    if flags & midi.HW_Dirty_Patterns:
+        _redrawn = True
+
+
+# No OnDirtyChannel or OnDirtyMixerTrack, and nothing sent from OnRefresh: a SysEx event for each call
 # (which the engine never read) went out while FL played.
 # After the first 16-bar take of a mixer-volume automation FL stopped answering for good
 # (fl-mcp-03, 2026-11-10; docs/research/live-pumping-2026-11-10.md).

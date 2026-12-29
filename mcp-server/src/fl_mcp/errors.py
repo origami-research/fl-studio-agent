@@ -52,6 +52,10 @@ ErrorCategory = Literal[
 ]
 
 
+# Why an edit was turned away before it was sent, for the app that hosts the engine (server.py).
+Refusal = Literal["editor_busy", "editor_unknown", "song_changed"]
+
+
 class ToolError(Exception):
     """A tool failure with everything the model needs to react correctly."""
 
@@ -63,8 +67,10 @@ class ToolError(Exception):
         *,
         retryable: bool = False,
         candidates: list[str] | None = None,
+        refused: Refusal | None = None,
     ) -> None:
         super().__init__(message)
+        self.refused = refused
         self.category = category
         self.message = message
         self.fix = fix
@@ -153,7 +159,18 @@ def song_changed(so: str) -> ToolError:
         f"{so} The song changed in FL Studio since fl last looked, and fl has no record of making that change. fl "
         "cannot tell what changed. Changes fl made earlier may still be in the song.",
         "Stop editing and tell the user. Do not repeat this edit or reverse earlier ones: to take a change back, the "
-        "user presses Undo in FL Studio. For the next edit the user asks for, read the song again first, in a new run.",
+        "user presses Undo in FL Studio. For the next edit the user asks for, read the song again first.",
+        refused="song_changed",
+    )
+
+
+def read_first(so: str) -> ToolError:
+    """The song is not as this client last saw it, so what it asked for may rest on what it saw then."""
+    return ToolError(
+        "operation_unsafe",
+        f"{so} The song is not as fl last showed it: it was changed in FL Studio since, or is another song.",
+        "Read what the edit builds on in this run, print it, and edit in the next run.",
+        refused="song_changed",
     )
 
 
@@ -207,6 +224,7 @@ def another_song() -> ToolError:
         "FL Studio opened another song, or loaded this one again, during this run. Nothing was "
         "changed in the song that is open now.",
         "Check that the open song is the right one, then run again. The next run works on the open song.",
+        refused="song_changed",
     )
 
 
@@ -243,6 +261,38 @@ def control_plane_busy(op: str, timeout: float) -> ToolError:
         "FL Studio stayed busy and did not take this action, so nothing changed.",
         "Retry it in a few seconds.",
         retryable=True,
+    )
+
+
+def editor_busy(writer: str | None, action: str) -> ToolError:
+    """Another copy of the engine holds this FL Studio (session/editor.py)."""
+    who = {"desktop": "The FL Studio Agent app", "assistant": "Another assistant"}.get(writer or "", "Another app")
+    return ToolError(
+        "concurrent_write",
+        f"{who} is editing in this FL Studio, so {action} was not run. Nothing was sent to FL.",
+        "Stop and tell the user. They can let it finish, or stop it there, and then ask again. Do not wait or retry.",
+        refused="editor_busy",
+    )
+
+
+REOPEN = "If this stays, they save the song, close FL Studio and open the song again."
+
+
+def editor_unknown(action: str) -> ToolError:
+    """FL has not shown that what an engine before this one sent can no longer change the song."""
+    return ToolError(
+        "concurrent_write",
+        f"FL Studio did not confirm that the app that edited before is done, so {action} was not run.",
+        f"Stop and tell the user. If FL Studio is playing, recording or shows a dialog, that has to end first. {REOPEN}",
+        refused="editor_unknown",
+    )
+
+
+def message_over(action: str) -> ToolError:
+    return ToolError(
+        "operation_unsafe",
+        f"The app has ended this message, so {action} was not run. Nothing was sent to FL.",
+        "Stop. Edits can go on when the user sends the next message.",
     )
 
 
@@ -438,6 +488,29 @@ def bridge_not_reporting() -> ToolError:
         "note_plane_unavailable",
         "The FL MCP plugin in this song is not answering, so nothing was changed.",
         RESTART_FL,
+    )
+
+
+def bridge_not_shown() -> ToolError:
+    """FL was handed the Bridge and has not shown it. It is never sent twice, as FL could still take both."""
+    return ToolError(
+        "note_plane_unavailable",
+        "FL Studio was asked to add the FL MCP plugin to the open song and has not shown it yet. It could still add it, "
+        "so fl changes nothing until it does.",
+        f"Stop and tell the user. If FL Studio shows a dialog, they answer it and ask again. {REOPEN}",
+        refused="editor_unknown",
+    )
+
+
+def save_not_made() -> ToolError:
+    """FL was asked to save, and its Bridge has not seen that save end (session/controls.py still_saving)."""
+    return ToolError(
+        "concurrent_write",
+        "FL Studio was asked to save the open song and has not shown that it did. It could still save, so fl changes "
+        "nothing until then and does not ask again.",
+        "Stop and tell the user. If FL Studio shows a dialog, they answer it. If this stays, they save the song in FL "
+        "Studio, or close FL Studio and open the song again.",
+        refused="editor_unknown",
     )
 
 

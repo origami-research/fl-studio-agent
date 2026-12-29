@@ -16,7 +16,7 @@ Answer: yes. FL adds an effect when its own executable (Windows) or application 
 
 ## Limits
 
-- FL ignores the request while it loads a song. The engine waits for the controller to answer, sends it, reads the mixer back and sends it again only if the Bridge is not there.
+- FL ignores the request while it loads a song. The engine waits for the controller to answer, sends it once and reads the mixer back. Nothing shows that FL has ignored one, so it is never sent again.
 - Every request adds another Bridge. The engine therefore reads the mixer first and holds one lock shared by all its processes.
 - With all 10 Master slots in use, 26.1.6 showed an error dialog and 26.2.3 put the effect elsewhere. The engine reads the slots first and refuses.
 - The Bridge goes into the first free slot. Master effects after it, such as a limiter in slot 9, are not heard in what the engine records.

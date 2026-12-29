@@ -56,7 +56,7 @@ Each text field of a result is cut at 1,000,000 characters with a note, so a hug
 | --- | --- | --- |
 | `ok` | The cell finished; `result` is the trailing expression's repr. | kept |
 | `error` | The cell raised, `SystemExit` included; read `traceback`. | kept |
-| `interrupted` | The run reached its 600 s budget and the cell was stopped between `fl` calls. | kept |
+| `interrupted` | The run reached its 600 s budget, or the app ended its message, and the cell was stopped between `fl` calls. | kept |
 | `kernel_lost` | The process exited (`os._exit`, a crash) or ignored the interrupt for 5 s and was killed. | gone; the next run boots a fresh kernel |
 
 An interrupt cannot break a blocking C call such as `time.sleep` or a subprocess wait, so those end in a kill and `kernel_lost`.

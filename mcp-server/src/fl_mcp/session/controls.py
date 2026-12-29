@@ -38,7 +38,7 @@ from fl_mcp.schemas import (
     StemsReceipt,
 )
 
-from . import playback
+from . import editor, playback
 from .audition import Rack, audition
 from .detect import heartbeat_live
 from .link import LIVE_ANSWER_SECONDS
@@ -113,21 +113,56 @@ def require_can_save(session: FLSession) -> None:
         raise session.link.not_answering("ctl.save", LIVE_ANSWER_SECONDS, "nothing was saved")
 
 
-def save_project(session: FLSession) -> None:
-    """Save the live project to its .flp via FL's FPT_Save transport command.
+# A save that ended so was turned down before FL's save command ran. After any other error it may still come.
+_NOT_ASKED = ("operation_unsafe", "fl_trial_unsupported", "unsupported_fl_build")
+
+
+def still_saving(session: FLSession, pid: int, delays: Sequence[float] = (0.0,)) -> bool:
+    """Whether FL can still make a save that this engine or one before it asked for, ``delays`` from now at the
+    latest. Until the Bridge has seen that save end, or that FL has closed, FL is not asked again and nobody else
+    edits."""
+    for delay in delays:
+        if delay:
+            session._sleep(delay)
+        if (asked := editor.SaveAsked.of(pid)) is None:
+            return False
+        said = session._report()
+        if said.pid == pid and asked.is_made(said) and asked.done(pid):
+            return False
+    return True
+
+
+def save_project(session: FLSession, delays: Sequence[float]) -> bool:
+    """Save the live project to its .flp via FL's FPT_Save transport command. Whether FL was seen to have made the
+    save, ``delays`` after it at the latest.
 
     Live-verified 2026-09-02: live tempo 145 in RAM then save_project made the
     on-disk .flp reparse to 145 (was 130). FL's globalTransport return for
     FPT_Save is a non-flag internal int that varies per call, so it is NOT
     surfaced - success is by-effect. ``require_can_save`` comes first.
     """
-    if session.link.call("ctl.save", [session.live.file.saves], timeout=LIVE_ANSWER_SECONDS) is False:
+    file, pid = session.live.file, session.link.controlled_pid()
+    if file.saves is None or pid is None:  # nothing would show when FL has made the save
+        raise errors.bridge_not_reporting()
+    if still_saving(session, pid):
+        raise errors.save_not_made()
+    save = file.save_asked()
+    save.note(pid)
+    try:
+        asked = session.link.call("ctl.save", [file.saves], timeout=LIVE_ANSWER_SECONDS)
+    except errors.ToolError as exc:
+        if exc.refused or exc.category in _NOT_ASKED:
+            save.done(pid)
+        raise
+    if asked is False:
+        save.done(pid)
         raise errors.ToolError(
             "operation_unsafe",
             "The song was saved in FL Studio just now, perhaps as another file. Nothing was saved over it.",
             "Run it again.",
             retryable=True,
         )
+    return not still_saving(session, pid, delays)
 
 
 def _live_read(session: FLSession, op: str, args: list) -> object:

@@ -88,8 +88,9 @@ from .detect import (
     bridge_report,
     heartbeat_live,
 )
+from .editor import Editor
 from .link import LIVE_ANSWER_SECONDS, ControlCarrier, ControlLink
-from .live import Live, OpenFile
+from .live import SLOW_SAVE_DELAYS, Live, OpenFile
 from .notes import NoteWriter
 from .songfile import UNREPORTED, SongFile
 
@@ -157,6 +158,7 @@ class FLSession:
     link: ControlLink
     breaker: BridgeBreaker
     plugin_param_models: tuple[PluginParamModel, ...]
+    sent = 0  # how many calls that can change FL were let through to it
 
     def __init__(
         self,
@@ -191,6 +193,7 @@ class FLSession:
         self._configured_license = fl_license
         self.platform = platform
         self._write_lock = threading.Lock()
+        self.editor = Editor()
         # A session has one Bridge transport.  Its staged send/await API must
         # stay one transaction at this boundary: the optional audio worker is
         # a second client of that transport, not an independent connection.
@@ -209,9 +212,10 @@ class FLSession:
         self._audio_endpoint: AudioEndpoint | None = None
         self._audio_bridge_pid: int | None = None
 
-    def _start_song(self, project: Path | None) -> None:
+    def _start_song(self, project: Path | None, *, unread: bool = False) -> None:
         """Everything the session knows about one song, empty: at the start and when it follows
-        FL to another song. ``project`` is that song's file, or None when it is not known."""
+        FL to another song. ``project`` is that song's file, or None when it is not known. ``unread``: the model
+        has seen another song."""
         self.project = project
         self.seen = Seen()
         # Why ``project`` is None while it is, and the file name and Bridge that answer came from.
@@ -229,7 +233,8 @@ class FLSession:
         self._audio_clips: list[PlaylistClip] = []
         self._mixer_track_total: int | None = None
         file = OpenFile(lambda: self.project, self._report, self._sleep)
-        self.live = Live(self.link, self.store, file, follow=self.learn_song_file, renamed=self._renamed)
+        self.live = Live(self.link, self.store, file, follow=self.learn_song_file, renamed=self._renamed,
+                         editor=self.editor, unread=unread)
         # Channel mutes a solo or mute render could not confirm it set back, by index and
         # name: the next one sets them back first (audition.py, #309).
         self.unrestored_mutes: dict[tuple[int, str], bool] = {}
@@ -323,7 +328,7 @@ class FLSession:
             self.link.reconnect()
             self.transport.release_project()
             self.store.restore({})
-            self._start_song(None)
+            self._start_song(None, unread=self.live.shown)
             # The new song's Bridge first reports within a second or two of loading.
             for _ in range(int(attach.TICKING_SECONDS / attach.POLL_SECONDS)):
                 if self._reported_song() is not None:
@@ -336,11 +341,11 @@ class FLSession:
     def _song_changed_once_loaded(self) -> bool | None:
         """``song_changed``, asked until FL says. FL is silent while it loads a song, and so is the Bridge.
         Beside a ticking Bridge it is the ports that are silent, and waiting longer would not help."""
-        started = self._clock()
+        started = self._monotonic()
         while True:
             loading = not self.link.stopped_answering and self.ticking_song() is None
             changed = self.song_changed()
-            waited = self._clock() - started
+            waited = self._monotonic() - started
             if changed is not None or waited >= (LOADING_SECONDS if loading else LIVE_ANSWER_SECONDS):
                 return changed
             self._sleep(attach.POLL_SECONDS)
@@ -387,6 +392,16 @@ class FLSession:
                 })
         self.song_file, self._file_name = found, name
         self._file_epoch, self._file_saves = heartbeat.project_epoch, saves
+
+    def is_song(self, key: str) -> bool:
+        """Whether the open song is the one that Doctor gave this key for."""
+        try:
+            heartbeat = self._report()
+            self.link.confirm_host()
+        except errors.ToolError as exc:
+            log.info("the open song could not be identified: %s", exc.message)
+            return False
+        return heartbeat_live(heartbeat) and self.link.project_session(heartbeat.pid, heartbeat.project_epoch) == key
 
     def is_host_file(self) -> bool:
         """Whether the song's file is the one this session's app means, however each spells it."""
@@ -436,6 +451,7 @@ class FLSession:
             self._audio_stream_thread.join(timeout=_AUDIO_STREAM_RESPONSE_TIMEOUT_SECONDS + 1)
         self._stop_audio_stream()
         self.link.close()
+        self.editor.release()
 
     def _run_audio_stream_lifecycle(self) -> None:
         while not self._audio_stream_stop.wait(_AUDIO_STREAM_POLL_SECONDS):
@@ -1067,7 +1083,10 @@ class FLSession:
         """Put the Bridge in the open song when it lacks one, then report like ``doctor``."""
         try:
             spool.spool_roots()  # Refuse conflicting settings even before a PID is known.
-            attach.ensure_bridge(self, recycle_limit=state.DOCTOR_RECYCLE_SECONDS)
+            try:
+                attach.ensure_bridge(self, recycle_limit=state.DOCTOR_RECYCLE_SECONDS)
+            finally:
+                self.hand_back()
         except InvalidPreferences as exc:
             return state.invalid_preferences(exc)
         except errors.ToolError as exc:
@@ -1089,6 +1108,43 @@ class FLSession:
 
     def _ensure_hello(self) -> HelloEvent | None:
         return self.link.hello()
+
+    def take_control(self, action: str) -> None:
+        """Before anything that changes FL: have it run this engine's edits and no other's, or raise with nothing
+        changed."""
+        self.editor.take(self.link.controlled_pid() or self.link.settled_host().fl_pid, action)
+        goes_on = self.link.holds(self.editor.number)
+        hello = None if goes_on else self.link.settled_host()
+        if hello is not None:
+            self.editor.take(hello.fl_pid, action)
+        if (pid := self.link.controlled_pid()) is None or attach.still_adding(self, pid):  # this engine's own too
+            raise errors.bridge_not_shown()
+        # Its own last save can take a while in a large song. Another's is not waited for.
+        if controls.still_saving(self, pid, SLOW_SAVE_DELAYS if goes_on else (0.0,)):
+            raise errors.save_not_made()
+        if hello is None:
+            return
+        try:
+            self.link.set_hold(hello.hold, self.editor.number)
+        except errors.ToolError as exc:
+            raise errors.editor_unknown(action) from exc
+
+    def hand_back(self) -> bool | None:
+        """Let another engine edit. The answer is ``Live.changed_in_message``'s. FL runs no more edits of this one
+        once it says so. When it does not, the number it still has tells the next engine and Doctor to ask it."""
+        changed = None
+        try:
+            if self.link.hold is not None and (said := self.link.ask()) is not None and self.link.is_bound(said):
+                if (pid := self.link.controlled_pid()) is not None:
+                    controls.still_saving(self, pid, SLOW_SAVE_DELAYS)  # only this song's Bridge can show it
+                changed = self.live.changed_in_message()
+                self.link.set_hold(self.link.hold, None)
+        except errors.ToolError as exc:
+            log.warning("FL did not confirm that the edits are over: %s", exc.message)
+        finally:
+            self.link.hold = None
+            self.editor.release()
+        return changed
 
     def _bridge_ping(self) -> bool:
         """The breaker's gate: one stateless spool round trip proving the
@@ -1140,8 +1196,9 @@ class FLSession:
 
     @contextmanager
     def _write_guard(self, action: str, *, bridge: bool = False, edits: bool = True) -> Iterator[None]:
-        """One write at a time, on the confirmed song. ``bridge``: the call needs the Bridge. A missing
-        one is added first. ``edits``: it changes the song for good, so not over a change the model has not read."""
+        """One write at a time, by the one engine with the hold, on the confirmed song. ``bridge``: the call needs the
+        Bridge. A missing one is added first. ``edits``: it changes the song for good, so not over a change the
+        model has not read."""
         if not self._write_lock.acquire(blocking=False):
             with self._write_state_lock:
                 remaining_action = self._write_action or "another FL MCP write"
@@ -1158,13 +1215,16 @@ class FLSession:
         with self._write_state_lock:
             self._write_action = action
         try:
+            added = False
             if bridge or self.transport.project_epoch is not None:
-                attach.ensure_bridge(self)
+                added = attach.ensure_bridge(self, edit=action if edits else None)
             # Check after any lock wait, before the first look at FL.
             self._require_write_host(action)
+            self.take_control(action)
             self.live.look()
             if edits:
-                self.live.may_edit(f"{action} was not run.")
+                self.live.may_edit(f"{'fl added its Bridge to the song. ' if added else ''}{action} was not run.")
+            self.sent += 1
             yield
             self.live.ran()
         finally:

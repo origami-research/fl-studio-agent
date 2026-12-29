@@ -8,25 +8,31 @@ read by, not to delete by: notes are overwritten only while FL's changed flag is
 song is its file (``clean``), and that file is known to be the open one (``OpenFile``). FL checks the
 first again as it overwrites (session/notes.py ``saved_roll``).
 
-A change fl has no record of making also stops its edits (``may_edit``): for the rest of the run that
-found it, and after that until a new run has read the song. With an app it is the rest of the user's
-message, which the model can answer in several runs.
+Another copy of the engine edits through the same controller, which counts its changes as fl's. Only the one with
+the hold may edit (session/editor.py), so what was counted while this one did not have it is not its own.
+
+A change fl has no record of making also stops its edits (``may_edit``): for the rest of the run that found it, and
+after that until a run has read the song and ended. The code of that run was written before the model could see what
+it reads. With an app that names its messages, a change during one stops the edits until the next one.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fl_mcp import errors
 from fl_mcp.store import ProjectRevision, file_revision
 
+from .editor import SaveAsked
+
 if TYPE_CHECKING:
     from fl_mcp.core.heartbeat import Heartbeat
     from fl_mcp.store import Store
 
+    from .editor import Editor
     from .link import ControlLink
 
 log = logging.getLogger(__name__)
@@ -35,8 +41,6 @@ log = logging.getLogger(__name__)
 SAVE_READBACK_DELAYS = (0.0, 0.02, 0.03, *[0.05] * 12)
 # What needs FL's changes in the file has nothing else to go by, so it waits for a large song's save.
 SLOW_SAVE_DELAYS = (*SAVE_READBACK_DELAYS, *[0.25] * 20)
-# A song nothing has changed: FL may write no file for it, and the file already holds everything.
-CLEAN_SAVE_DELAYS = (*SAVE_READBACK_DELAYS, *[0.25] * 2)
 REPORT_DELAYS = (0.0, *[0.05] * 40)
 
 
@@ -104,32 +108,31 @@ class OpenFile:
         log.warning("the Bridge did not report the file of the open song")
         return True
 
+    def save_asked(self) -> SaveAsked:
+        """What shows later that FL has made the save it is about to be asked for."""
+        assert self.saves is not None
+        number, count = self.saves
+        return SaveAsked(
+            saves=(number, count), file=None if self.path is None else str(self.path), stamp=self._stamp)
+
     def is_open(self) -> bool:
         """Whether the song's file is the one FL has open, and is still as FL read or wrote it."""
         revision = self.revision()
         return self.path is not None and self.path == self._project() and (
             revision is not None and revision[2:] == self._stamp)
 
-    def rewritten(self, delays: Sequence[float]) -> bool:
-        """Whether FL has written the song to a file since the last look, or does within ``delays``. The report of
-        another song's Bridge says nothing of it."""
-        for delay in delays:
-            if delay:
-                self._sleep(delay)
-            report = self._report()
-            of_this_song = None not in (report.saves, self.saves) and report.saves[0] == self.saves[0]
-            if of_this_song and report.song_file and (report.song_file, report.song_stamp) != (self.path, self._stamp):
-                return True
-        return False
-
 
 class Live:
     def __init__(
         self, link: ControlLink, store: Store, file: OpenFile, follow: Callable[[], None],
-        renamed: dict[tuple[int | None, int], int | None],
+        renamed: dict[tuple[int | None, int], int | None], editor: Editor, *, unread: bool = False,
     ) -> None:
         """``follow`` takes the file FL is now seen to have open as the song's. ``renamed``: by FL process and
-        Bridge, how many saves of FL's may lack the name this session last gave a pattern there (``renames``)."""
+        Bridge, how many saves of FL's may lack the name this session last gave a pattern there (``renames``).
+        ``unread``: the model has seen another song and not this one."""
+        self._editor = editor
+        self._turn: str | None = None  # the unbroken hold this engine had at fl's last look
+        self._counted = 0  # FL's count then
         self._link = link
         self._store = store
         self.file = file
@@ -146,7 +149,10 @@ class Live:
         self._script: str | None = None  # the load of FL's controller script that counted; each begins again
         self._steps: tuple[int, ...] = ()  # FL's undo history then, which goes on when the script is loaded again
         self._looked = False  # whether this run, or the app's message it is part of, has looked at FL
-        self._unread = False  # a change by hand that nothing has read the song since
+        self._unread = unread  # the song is not as the model last saw it
+        self._read_since = False  # a run has read it since: the next one may edit
+        self._shown_by: str | None = None  # the load of the script when the model last saw the song; None: it has not
+        self._begins = False  # a run has begun, and has not looked at FL yet
         self._stopped = False  # it came in the middle of that
         self._gap = False  # FL's counts began again during the app's message: a change could have gone unseen
 
@@ -205,6 +211,7 @@ class Live:
         if self._by_hand(script, seen):
             self.forget()
         self._count(script, seen)
+        self._shown_by = script
 
     def _ask(self) -> tuple[str | None, dict[str, Any]]:
         """What FL says now, and the load of its script that says it: no other one answers the question."""
@@ -222,18 +229,26 @@ class Live:
 
     def _by_hand(self, script: str | None, seen: dict[str, Any]) -> bool:
         """Whether there is a change since the last look that fl has no record of making."""
+        ours = self._turn is not None and self._turn == self._editor.number
         if script == self._script:
-            return seen["outside"] > self.outside
+            return seen["outside"] > self.outside or (not ours and seen["edits"] != self._counted)
         # A new load counts from 0. What came before its first look shows in FL's history alone, and an undo and a
         # new edit since then only in the count.
-        return seen["outside"] > 0 or tuple(seen[k] for k in HISTORY) != self._steps
+        return seen["outside"] > 0 or (not ours and seen["edits"] > 0) or tuple(seen[k] for k in HISTORY) != self._steps
 
     def _count(self, script: str | None, seen: dict[str, Any]) -> None:
-        if self._compares and self._by_hand(script, seen):
-            self._unread = True
-            self._stopped = self._stopped or self._looked
+        # A new load of the script cannot be compared with what the model saw under another one. In the middle of a
+        # run FL's history can say more, and FL does load it again by itself.
+        begins, self._begins = self._begins, False
+        changed = self._compares and (self._by_hand(script, seen) or (begins and self._shown_by not in (None, script)))
+        # With nothing to compare, a change since the model saw the song could be there and not be told. So it has to
+        # read the song again, but nothing says that there was one, which would stop the edits.
+        if changed or (self.shown and not self._compares):
+            self._unread, self._read_since = True, False
+        self._stopped = self._stopped or (changed and self._looked)
         self._gap = self._gap or not self._compares or script != self._script
         self._edits, self.outside = seen["edits"], seen["outside"]
+        self._counted, self._turn = seen["edits"], self._editor.number
         self._script, self._steps = script, tuple(seen[k] for k in HISTORY)
         self._compares = self._looked = True
 
@@ -253,26 +268,42 @@ class Live:
         return True if self._stopped else None if self._gap else False
 
     def begin_run(self, *, in_message: bool = False) -> None:
-        """A run's first fl call: what changed before it can be read in it, what changes from here on cannot.
-        ``in_message``: the run is part of a message of an app's user, which began earlier."""
+        """A run's first fl call. ``in_message``: it is part of a message of an app's user, which began earlier."""
         if not in_message:
             self._looked = self._stopped = False
+        if self._read_since and not self._stopped:
+            self._unread = False
+        self._read_since, self._begins = False, True
         if self._compares:
             self.sync()
 
+    def will_read(self) -> None:
+        """The model is about to read the song: look at it first, so that a change after the read can be told."""
+        if not self._compares:
+            self.sync()
+
     def was_read(self) -> None:
-        """The model has read the song."""
-        self._unread = self._stopped
+        """The model gets to see the song when this run ends. What it read before FL answered a look cannot be
+        compared with the song later, so another read has to come before an edit."""
+        if self._compares:
+            self._read_since, self._shown_by = True, self._script
+        else:
+            self._unread = True
 
     @property
     def changed(self) -> bool:
-        """Whether the song has a change fl did not make, and the model has not read it since in a new run."""
+        """Whether the song is not as the model last saw it."""
         return self._unread
+
+    @property
+    def shown(self) -> bool:
+        """Whether the model has seen anything of this song, or of one before it."""
+        return self._unread or self._shown_by is not None
 
     def may_edit(self, so: str) -> None:
         """Raise when it does not. ``so``: what was therefore not done."""
         if self.changed:
-            raise errors.song_changed(so)
+            raise errors.song_changed(so) if self._stopped else errors.read_first(so)
 
     def renames(self) -> None:
         """fl is about to name a pattern, which FL's changed flag does not show. The controller script knows until
@@ -281,7 +312,8 @@ class Live:
             self._renamed[self._link.controlled_pid(), self.file.saves[0]] = None
 
     def adds_bridge(self) -> None:
-        """The computer hands FL the Bridge, so FL counts that change as made by hand."""
+        """The computer hands FL the Bridge, so FL counts that change as made by hand. How often it does is not known,
+        so one the user makes meanwhile looks the same."""
         self._compares = False
 
     def missed(self) -> None:

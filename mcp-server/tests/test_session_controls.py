@@ -213,6 +213,7 @@ def _verified_live_render(monkeypatch, tmp_path, stop):
     monkeypatch.setattr(controls.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(controls.audio, "wav_format", lambda path: (100, 44100))
     monkeypatch.setattr(controls.audio, "integrated_lufs", lambda path: -12.0)
+    session.take_control("render_wav")
     return session, control
 
 
@@ -320,6 +321,7 @@ def test_save_project_uses_the_control_lane(monkeypatch, tmp_path):
             return super().send_request(op, args, kwargs, timeout)
 
     control = TimeoutRecordingControl(hello=HELLO, handlers={"ctl.save": rewrites(tmp_path / "song.flp")})
+    control.changed = True
     session, _ = make_session(control=control, project=tmp_path / "song.flp")
 
     assert session.save_project() is None
@@ -340,6 +342,7 @@ def test_save_project_retries_a_busy_control_wire(monkeypatch, tmp_path):
         rewrites(tmp_path / "song.flp")(args)
 
     control = FakeControl(hello=HELLO, handlers={"ctl.save": save})
+    control.changed = True
     session, _ = make_session(control=control, project=tmp_path / "song.flp")
 
     assert session.save_project() is None

@@ -16,6 +16,7 @@ from fl_mcp.kernel import wire
 from fl_mcp.kernel.host import KernelHost
 from fl_mcp.kernel.launch import PosixLauncher, Workspace
 from fl_mcp.schemas import ChannelRef, ChannelSound, PatternInfo
+from fl_mcp.session.editor import Editor
 from fl_mcp.session.link import HELLO_FRESH_SECONDS, ControlResponse
 
 
@@ -47,9 +48,9 @@ def test_hello_skips_a_redundant_question_after_recent_sysex_and_resets_on_failu
     assert control.frames == ["ctl.hello", "ctl.bound", "ctl.hello"]
 
     # Any failed request clears freshness so the very next hello() asks immediately.
-    control.handlers["bad.op"] = lambda args: ControlResponse(id=9, ok=False, err="boom")
+    control.handlers["state.bad"] = lambda args: ControlResponse(id=9, ok=False, err="boom")
     with pytest.raises(errors.ToolError):
-        session.link.call("bad.op")
+        session.link.call("state.bad")
     assert session.link.hello() == HELLO
     assert control.frames == ["ctl.hello", "ctl.bound", "ctl.hello", "ctl.bound", "ctl.hello"]
 
@@ -129,7 +130,12 @@ def test_persistent_kernel_writer_handles_burst_rpcs_and_local_audio_end_to_end(
     received_audio: list[bytes] = []
 
     class _BurstSession:
-        live = SimpleNamespace(begin_run=lambda **_: None, was_read=lambda: None)
+        live = SimpleNamespace(begin_run=lambda **_: None, will_read=lambda: None, was_read=lambda: None)
+        editor = Editor()
+        sent = 0
+
+        def hand_back(self) -> None:
+            return None
 
         def ticking_song(self) -> None:
             return None

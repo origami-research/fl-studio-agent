@@ -485,10 +485,16 @@ def _flaky(failures: list[ControlResponse | Exception], answer: object) -> Any:
     return handler
 
 
+def _is_the_editor(link: ControlLink, control: FakeControl) -> None:
+    control.editing[HELLO.controller_id] = link.hold = "this engine"
+
+
 def _link(handlers: dict[str, Any]) -> tuple[ControlLink, FakeControl, FakeClock]:
     clock = FakeClock()
     control = FakeControl(hello=HELLO, handlers=handlers)
-    return linked(control, factory=lambda: control, clock=clock, sleep=clock.sleep), control, clock
+    link = linked(control, factory=lambda: control, clock=clock, sleep=clock.sleep)
+    _is_the_editor(link, control)
+    return link, control, clock
 
 
 def test_an_unsafe_refusal_is_retried_with_backoff_until_fl_takes_it():
@@ -703,6 +709,7 @@ def test_cold_dispatch_under_combined_faults(monkeypatch, op):
             wire.hello = events[initial]
             wire.handlers["state.snapshot"] = lambda _: {}
             link = linked(wire, lambda: pytest.fail("unexpected recycle"), clock=clock, sleep=clock.sleep)
+            _is_the_editor(link, wire)
             try:
                 if op == "ctl.save":
                     link.confirm_host()
@@ -840,6 +847,7 @@ def test_trace_retains_bounded_steps_and_cannot_modify_the_session(monkeypatch):
     wire = VirtualPorts(clock, None, HELLO, HELLO)
     wire.handlers["private"] = lambda _: "secret"
     link = linked(wire, lambda: wire, clock=clock, sleep=clock.sleep)
+    _is_the_editor(link, wire)
     monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413, 414])
     assert link.hello() == HELLO
     assert [(s["phase"], s["result"]) for s in link.diagnostics()] == [

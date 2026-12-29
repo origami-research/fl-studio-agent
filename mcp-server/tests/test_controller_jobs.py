@@ -296,12 +296,21 @@ def test_a_cancelled_job_leaves_fl_stopped_and_not_recording(monkeypatch):
     assert flmcp._cancel_job([], {}) is None, "nothing left to cancel"
 
 
-def test_the_controller_does_not_answer_fls_per_change_callbacks():
+def test_the_controller_does_not_answer_fls_per_change_callbacks(monkeypatch):
     """FL calls OnRefresh and OnDirtyMixerTrack for every change it shows, every few
     milliseconds while automation plays a mixer volume; a SysEx event for each, which the
-    engine never read, went out until FL stopped answering for good (fl-mcp-03, 2026-11-10)."""
-    for callback in ("OnRefresh", "OnDirtyChannel", "OnDirtyMixerTrack"):
+    engine never read, went out until FL stopped answering for good (fl-mcp-03, 2026-11-10).
+    OnRefresh only marks that a pattern was drawn again: it calls nothing in FL."""
+    for callback in ("OnDirtyChannel", "OnDirtyMixerTrack"):
         assert not hasattr(flmcp, callback), callback
+    for name in ("general", "patterns", "channels", "mixer", "transport", "device"):
+        monkeypatch.setattr(flmcp, name, None, raising=False)
+    monkeypatch.setattr(flmcp, "midi", SimpleNamespace(HW_Dirty_Patterns=1024), raising=False)
+    monkeypatch.setattr(flmcp, "_redrawn", False)
+    flmcp.OnRefresh(4 | 256)  # a mixer volume on the move
+    assert not flmcp._redrawn
+    flmcp.OnRefresh(1024 | 256)
+    assert flmcp._redrawn
 
 
 def test_a_recording_reports_its_widest_step_between_ticks_per_span(monkeypatch):

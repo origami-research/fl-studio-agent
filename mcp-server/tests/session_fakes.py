@@ -154,7 +154,10 @@ class FakeControl:
         self.closed = False
         self.bridge: FakeSpool | None = None  # the Bridge in the song FL has open
         self.saves = 0  # of that song, since FL opened it
+        self.changed = False  # whether it has something its file lacks
         self.song: Path | None = None  # its file
+        self.editing: dict[str | None, str | None] = {}  # by load of the script: the hold whose edits it runs
+        self.asked_with: str | None = None  # the hold of the request it now answers
 
     def close(self) -> None:
         self.closed = True
@@ -179,12 +182,21 @@ class FakeControl:
     ) -> ControlResponse:
         self.frames.append(op)
         if op == "ctl.hello" and op not in self.handlers:
-            return ControlResponse(id=0, ok=True, ret=self.await_hello().model_dump(mode="json"))
+            hello = self.await_hello()
+            now = {"hold": self.editing.get(hello.controller_id)}
+            return ControlResponse(id=0, ok=True, ret=hello.model_dump(mode="json") | now)
         if op == "ctl.bound":
             assert args
             if self.hello is None or args[0] != self.hello.controller_id:
                 raise errors.control_plane_unavailable(op, timeout)
-            _, op, args = args
+            song, self.asked_with, op, args = args
+            if op == "ctl.hold":
+                return self._set_hold(song, args)
+            if self.asked_with is None or self.asked_with != self.editing.get(song):
+                from fl_mcp.fl_scripts import device_FLMCP as flmcp
+
+                if not (op in (*flmcp.QUESTIONS, "ping") or op.startswith("state.") or flmcp.READS.match(op)):
+                    return ControlResponse(id=0, ok=False, err=flmcp.NOT_THE_EDITOR)
         if op == "state.mixer" and op not in self.handlers:  # the open song holds the Bridge (attach.py's one read)
             return ControlResponse(id=len(self.calls), ok=True, ret=[{"idx": 0, "effects": [[8, "FL MCP Bridge"]]}])
         if op != "state.undo_probe":  # read around every write; not one of the calls under test
@@ -214,6 +226,14 @@ class FakeControl:
             return ret
         return ControlResponse(id=len(self.calls), ok=True, ret=ret)
 
+    def _set_hold(self, song: str, args: list[Any]) -> ControlResponse:
+        if "ctl.hold" in self.handlers and not (answer := self.handlers["ctl.hold"](args)).ok:
+            return answer
+        if args[0] != self.editing.get(song):
+            return ControlResponse(id=0, ok=False, err="another engine has taken over")
+        self.editing[song] = args[1]
+        return ControlResponse(id=0, ok=True, ret=True)
+
     def _save(self, args: list[Any]) -> ControlResponse:
         """What a test scripts, as ``rewrites`` does; else a save that had nothing to write. FL counts one it made."""
         if "ctl.save" in self.handlers:
@@ -225,7 +245,7 @@ class FakeControl:
     def saved(self, save: Callable[[], Any]) -> Any:
         """FL saves the song, asked or by hand, and its Bridge sees that and which file FL wrote."""
         answer = save()
-        self.saves += 1
+        self.saves, self.changed = self.saves + 1, False
         self.report()
         return answer
 
@@ -236,7 +256,7 @@ class FakeControl:
     def _undo_state(self) -> dict[str, Any]:
         """FL's undo history as a test scripts it; one that never moves when it does not."""
         quiet = {"history_pos": 0, "history_count": 0, "history_last": 0, "history_hint": "", "edits": 0,
-                 "outside": 0, "clean": True, "saves": [1, self.saves]}
+                 "outside": 0, "clean": not self.changed, "saves": [1, self.saves]}
         return quiet | self.handlers.get("state.undo_probe", lambda args: {})([])
 
     def _resolve(self, op: str) -> Callable[..., Any]:
@@ -260,6 +280,8 @@ class FakeControl:
 
         with (
             patch.object(flmcp, "_find_bridge", lambda: (0, 8)),
+            patch.object(flmcp, "_INSTANCE", "this song"),
+            patch.object(flmcp, "_hold", self.asked_with),  # ``send_request`` has compared it
             patch.object(flmcp, "_own", lambda change: change()),
             patch.object(flmcp, "_look", lambda: None),
             patch.object(flmcp, "_outside", self._undo_state()["outside"]),
@@ -270,7 +292,8 @@ class FakeControl:
             patch.object(flmcp, "channels", _Module(self, "channels"), create=True),
             patch.object(flmcp, "arrangement", _Module(self, "arrangement"), create=True),
         ):
-            answer = flmcp._dispatch({"id": len(self.calls), "op": op, "args": args})
+            bound = ["this song", self.asked_with, op, args]
+            answer = flmcp._dispatch({"id": len(self.calls), "op": "ctl.bound", "args": bound})
         return ControlResponse(id=answer["id"], ok=answer["ok"], ret=answer.get("ret"), err=answer.get("err"))
 
     def _composite(self, op: str, args: list[Any]) -> ControlResponse:
@@ -446,9 +469,11 @@ def load_script_again(monkeypatch, session: FLSession) -> None:
 
 
 def next_run(session: FLSession) -> None:
-    """The model starts a run and looks a pattern or a channel up in it, as nearly every run begins."""
+    """The model looks the song up in one run and starts the next, whose edits may rest on what it saw."""
     session.live.begin_run()
+    session.live.will_read()
     session.live.was_read()
+    session.live.begin_run()
 
 
 def make_session(
@@ -515,10 +540,10 @@ def bridge_ticks(clock: Callable[[], float] = lambda: NOW) -> None:
             path.write_text(path.read_text("utf-8").replace(f"unix_time={stamp}", f"unix_time={new}"), "utf-8")
 
 
-def report_song(name: str, saves: tuple[int, int] = (1, 0), file: Path | None = None) -> None:
+def report_song(name: str, saves: tuple[int, int] | None = (1, 0), file: Path | None = None) -> None:
     """The Bridge's next heartbeat: the open song's name, the saves this Bridge has seen, and the file FL just read
-    the song from or wrote it to. None: it saw none."""
-    said = f"project_file={name}\nsaves={saves[0]} {saves[1]}\n"
+    the song from or wrote it to. None: it saw none, or for ``saves``, FL is writing a file."""
+    said = f"project_file={name}\n" + ("" if saves is None else f"saves={saves[0]} {saves[1]}\n")
     if file is not None:
         said += f"song_file={file}\nsong_size={file.stat().st_size}\nsong_modified_ns={file.stat().st_mtime_ns}\n"
     for path in [beat for root in spool_mod.spool_roots() for beat in root.glob(f"*/{detect_mod.BRIDGE_HEARTBEAT_FILE}")]:

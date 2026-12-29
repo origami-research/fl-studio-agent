@@ -46,6 +46,7 @@ from fl_mcp.schemas import (
     WriteResult,
 )
 from fl_mcp.session import FLSession, state
+from fl_mcp.session.editor import Editor
 from fl_mcp.session.link import ControlLink
 from fl_mcp.session.songfile import NEVER_SAVED, UNTITLED
 from fl_mcp.store import Store
@@ -68,7 +69,9 @@ class FakeControl:
         if op == "ctl.hello":
             return ControlResponse(id=0, ok=True, ret=HELLO.model_dump(mode="json"))
         if op == "ctl.bound":
-            op, args = args[1:]
+            op, args = args[2:]
+            if op == "ctl.hold":
+                return ControlResponse(id=0, ok=True, ret=True)
         self.ops.append(op)
         if self.fail_with is not None:
             return ControlResponse(id=len(self.ops), ok=False, err=self.fail_with)
@@ -84,7 +87,7 @@ class CommonTime(FakeControl):
 
     def send_request(self, op, args=None, kwargs=None, timeout=2.0) -> ControlResponse:
         if op == "ctl.bound":
-            op, args = args[1:]
+            op, args = args[2:]
         answer = {"general.getRecPPQ": lambda _: FAKE_PPQ, **bars(FAKE_PPQ)}.get(op)
         if answer is None:
             return super().send_request(op, args, kwargs, timeout)
@@ -111,10 +114,11 @@ class FakeSession(FLSession):
     def __init__(self, *, store: Store, channels=(), control=None, tempo: float | None = 120.0):
         self.link = ControlLink(lambda: control, unproved, sleep=lambda seconds: None)
         self.link.control = control
+        self.editor = Editor()  # in control of nothing: this session has no FL
         self.store = store
         # nobody but the fake changes its song
         self.live = SimpleNamespace(whole=True, empty=set(), file=SimpleNamespace(revision=lambda: None, is_open=lambda: True),
-                                    begin_run=lambda **_: None, was_read=lambda: None)
+                                    begin_run=lambda **_: None, will_read=lambda: None, was_read=lambda: None)
         self.project = None  # as in a song nobody has saved
         self.song_file, self._file_name = NEVER_SAVED, UNTITLED
         self._tempo = tempo

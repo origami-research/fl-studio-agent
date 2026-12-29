@@ -88,13 +88,13 @@ def test_trace_preserves_first_outcome_and_never_prints_project_data(monkeypatch
             raise errors.control_plane_unavailable("private-project.flp", 1)
         return 123456
 
-    control = FakeControl(hello=HELLO, handlers={"private-op": read})
+    control = FakeControl(hello=HELLO, handlers={"mixer.getCurrentTempo": read})
 
     class TraceSession(_Session):
         link = linked(control, lambda: control)
 
         def tempo(self):
-            return self.link.call("private-op", ["private sample"])
+            return self.link.call("mixer.getCurrentTempo", ["private sample"])
 
         def doctor(self):
             calls.append("doctor")

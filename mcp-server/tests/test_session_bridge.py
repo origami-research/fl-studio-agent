@@ -306,9 +306,16 @@ def test_write_binds_epoch_before_controller_confirmation(bridge_env):
 
 
 def test_ping_gates_only_the_first_use(monkeypatch, tmp_path, bridge_env):
-    project = project_flp(monkeypatch, tmp_path)
+    project = project_flp(monkeypatch, tmp_path, ppq=96, file_notes=0)
     spool = FakeSpool(responses=WRITES_OK)
-    session, _ = make_session(control=selected_channel_control(0), transport=spool, project=project)
+    control = selected_channel_control(0)
+
+    def save(_):
+        added = [op for op, _ in spool.sent].count("add_notes") * len(NOTES)
+        rewrite(project_flp(monkeypatch, tmp_path, ppq=96, file_notes=added))
+
+    control.handlers["ctl.save"] = save
+    session, _ = make_session(control=control, transport=spool, project=project)
 
     session.write_notes(TARGET, NOTES, "merge")
     session.write_notes(TARGET, NOTES, "merge")
@@ -357,7 +364,8 @@ def test_a_write_with_no_notes_clears_on_replace_and_touches_nothing_on_merge(
     """Track.write([], mode="replace") is how the SDK empties a track."""
     project = project_flp(monkeypatch, tmp_path, file_notes=0)
     spool = score_spool()
-    session, _ = make_session(control=selected_channel_control(0), transport=spool, project=project)
+    control = fl_saves_to(selected_channel_control(0), project)
+    session, _ = make_session(control=control, transport=spool, project=project)
 
     assert session.write_notes(TARGET, [], "replace").total == 0
     assert session.write_notes(TARGET, [], "merge").total == 0
@@ -813,11 +821,10 @@ def test_a_bridge_that_cannot_take_notes_refuses_and_leaves_fl_alone(
         now[0] = read_heartbeat(bridge_env, clock=lambda: now[0]).at
         session.breaker.record_hard_failure("add_notes command 7 unacked; FL not running")
     processes: list[object] = []
-    monkeypatch.setattr(os, "kill", lambda pid, sig: processes.append((pid, sig)) if sig else None)
-    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: processes.append(args))
-    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: processes.append(args))
-
-    with caplog.at_level("WARNING"), pytest.raises(errors.ToolError) as refused:
+    with monkeypatch.context() as spied, caplog.at_level("WARNING"), pytest.raises(errors.ToolError) as refused:
+        spied.setattr(os, "kill", lambda pid, sig: processes.append((pid, sig)) if sig else None)
+        spied.setattr(subprocess, "run", lambda *args, **kwargs: processes.append(args))
+        spied.setattr(subprocess, "Popen", lambda *args, **kwargs: processes.append(args))
         session.write_notes(TARGET, notes, "replace")
 
     assert refused.value.category == "note_plane_unavailable"
@@ -1009,7 +1016,7 @@ def test_bridge_rewrite_saves_live_readback_for_replace_and_merge(
     monkeypatch.setattr(flp, "read", lambda path: fake_project(ppq=96, notes=post_save[len(saves)]))
     monkeypatch.setattr(
         notes_mod.controls, "save_project",
-        lambda session: session.link.control.saved(lambda: (saves.append(1), rewrite(session.project))),
+        lambda session, delays: session.link.control.saved(lambda: (saves.append(1), rewrite(session.project))),
     )
     spool = FakeSpool(responses=WRITES_OK)
     (tmp_path / "agent.flp").write_bytes(b"FLhd")
@@ -1057,7 +1064,7 @@ def test_bridge_waits_for_fl_to_replace_the_file_before_recording_the_edit(
             project.write_bytes(state)
             rewrite(project)
         if state == b"complete":
-            control.report()
+            control.saved(lambda: None)
 
     spool = FakeSpool(responses=WRITES_OK)
     session, _ = make_session(control=control, transport=spool, project=project, sleep=advance)

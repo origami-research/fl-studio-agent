@@ -18,6 +18,7 @@ from fl_mcp.schemas import BRIDGE_PROTO, PlacedClip, Target
 from fl_mcp.session import attach
 from fl_mcp.session import detect as detect_mod
 from fl_mcp.session import link as link_mod
+from fl_mcp.session.facade import FLSession
 from fl_mcp.session.link import SETTLED_SECONDS
 
 pytestmark = pytest.mark.usefixtures("known_install")
@@ -68,6 +69,16 @@ def ok(fl, code: str) -> str | None:
     return result.result
 
 
+def not_before_a_read(fl) -> None:
+    """The model wrote its next run for the song it saw last. That run is refused, and so is one that also reads, which
+    was written before its reads were seen. The one after it may edit."""
+    edits = fl.wire.edits
+    for code in ("fl.set_tempo(99)", "fl.tempo\nfl.set_tempo(99)"):
+        result = fl.host.run(code)
+        assert result.outcome == "error" and "The song is not as fl last showed it" in result.traceback, result
+    assert fl.wire.edits == edits
+
+
 def test_the_next_run_edits_the_song_that_is_open_now(fl):
     ok(fl, "fl.set_tempo(130)")
     fl.session.record_clip(PlacedClip(pattern=1, name="P", bar=1, beats=4, track=1), 0)
@@ -79,6 +90,7 @@ def test_the_next_run_edits_the_song_that_is_open_now(fl):
     assert fl.session.project == first and fl.session._placed and fl.store.snapshot()
 
     fl.wire.hello = OTHER_SONG
+    not_before_a_read(fl)
     assert ok(fl, "fl.set_tempo(140)") == "140.0"
     assert fl.wire.edits == [130, 131, 140]
     # Nothing known about the first song describes this one.
@@ -99,6 +111,7 @@ def test_a_song_opened_during_a_run_gets_none_of_that_runs_edits(fl):
     assert result.stdout.count("opened another song") == 3, result
     assert fl.wire.edits == [130]
     fl.wire.after_edit = lambda: None
+    ok(fl, "fl.tempo")
     assert ok(fl, "fl.set_tempo(160)") == "160.0"
 
 
@@ -113,6 +126,7 @@ def test_a_song_opened_in_an_fl_too_busy_to_answer_at_once_is_followed(fl, monke
 
     monkeypatch.setattr(fl.wire, "send_request", slow)
     fl.wire.hello = OTHER_SONG
+    ok(fl, "fl.tempo")
     assert ok(fl, "fl.set_tempo(140)") == "140.0"
 
 
@@ -136,6 +150,7 @@ def test_a_restarted_fl_is_followed(fl, songs, monkeypatch):
     songs.epoch = None
     only_the_other_fl_runs(fl, monkeypatch, songs.now + 3)
     songs.sleep(5)
+    not_before_a_read(fl)
     assert ok(fl, "fl.set_tempo(140)") == "140.0"
 
 
@@ -161,6 +176,7 @@ def test_an_fl_started_while_the_bound_one_ran_is_refused_until_every_fl_is_clos
     assert fl.wire.edits == [130]
     monkeypatch.setattr(link_mod, "process_started", lambda pid: songs.now)  # the user opened one song again
     songs.sleep(5)
+    ok(fl, "fl.tempo")
     assert ok(fl, "fl.set_tempo(150)") == "150.0" and fl.wire.edits == [130, 150]
 
 
@@ -187,6 +203,7 @@ def test_a_song_that_never_finishes_loading_is_not_followed(fl, songs):
     assert fl.host.run("fl.set_tempo(140)").outcome == "error"
     assert fl.wire.edits == [130]
     fl.wire.hello = OTHER_SONG
+    ok(fl, "fl.tempo")
     assert ok(fl, "fl.set_tempo(140)") == "140.0"
 
 
@@ -194,12 +211,13 @@ def test_a_session_bound_to_a_saved_song_never_follows(fl, monkeypatch):
     """Desktop's checkpoint: the user chose one song, and it was saved for safety."""
     ok(fl, "fl.set_tempo(130)")
     fl.session.project.touch()
-    monkeypatch.setattr(fl.session, "save_project", lambda: None)
+    monkeypatch.setattr(FLSession, "save_project", lambda _: None)
     monkeypatch.setattr(fl.session, "require_saved", lambda: None)
     monkeypatch.setattr(fl.session, "doctor", lambda: SimpleNamespace(project_session="saved"))
-    assert fl.host.checkpoint("saved")[0].outcome == "ok"
+    assert fl.host.checkpoint("saved", "a message")[0].outcome == "ok"
     fl.wire.hello = OTHER_SONG
-    assert fl.host.run("fl.set_tempo(140)").outcome == "error"
+    for code in ("fl.tempo", "fl.set_tempo(140)"):
+        assert fl.host.run(code, hold="a message").outcome == "error"
     assert fl.wire.edits == [130]
 
 
@@ -260,7 +278,8 @@ class Songs:
 def songs(fl, tmp_path, monkeypatch):
     monkeypatch.setattr(spool_mod, "spool_roots", lambda: [tmp_path])
     songs = Songs(fl, mailbox(tmp_path) / detect_mod.BRIDGE_HEARTBEAT_FILE)
-    fl.session._clock, fl.session._sleep = lambda: songs.now, songs.sleep
+    fl.session._clock = fl.session._monotonic = lambda: songs.now
+    fl.session._sleep = songs.sleep
     return songs
 
 
@@ -293,6 +312,7 @@ def test_a_song_opened_before_the_runs_first_call_is_not_edited(fl, songs, monke
     )
     assert result.stdout.count("refused") == 2 and fl.wire.edits == edits, result
     songs.sleep(60)
+    ok(fl, "fl.tempo")
     assert ok(fl, "fl.set_tempo(150)") == "150.0"
     assert fl.wire.edits == [*edits, 150]
 
@@ -359,6 +379,7 @@ def test_a_reloaded_script_leaves_the_song_and_the_next_runs_work_on_it(fl, song
     fl.session.record_clip(PlacedClip(pattern=1, name="P", bar=1, beats=4, track=1), 0)
     fl.wire.hello = RELOADED
 
+    not_before_a_read(fl)
     assert ok(fl, "fl.set_tempo(140)") == "140.0"
     assert ok(fl, "fl.set_tempo(150)") == "150.0"
     # The reloaded script counts changes afresh, so nobody can say whether the notes were edited.
@@ -374,6 +395,7 @@ def test_a_song_nothing_proved_is_not_edited_after_another_load(fl, songs):
     result = fl.host.run("fl.set_tempo(140)")
     assert result.outcome == "error" and fl.wire.edits == [130], result
     songs.sleep(60)
+    ok(fl, "fl.tempo")
     assert ok(fl, "fl.set_tempo(150)") == "150.0"
 
 
@@ -421,6 +443,7 @@ def test_a_run_waits_for_fl_to_finish_loading(fl, songs, monkeypatch, silent, se
     ok(fl, "fl.set_tempo(130)")
     loads_again(fl, songs, monkeypatch, seconds, silent)
     songs.sleep(asked_after)
+    ok(fl, "fl.tempo")
     assert ok(fl, "fl.set_tempo(140)") == "140.0"
     assert ok(fl, "fl.set_tempo(150)") == "150.0"
     assert fl.wire.edits == [130, 140, 150]
@@ -442,13 +465,23 @@ def test_a_silent_fl_is_waited_for_only_while_it_may_be_loading(fl, songs, monke
     assert songs.now - began <= 9
 
 
+@pytest.mark.parametrize("shift", [3600, -3600])
+def test_setting_the_computers_clock_neither_cuts_nor_stretches_that_wait(fl, songs, monkeypatch, shift):
+    ok(fl, "fl.set_tempo(130)")
+    loads_again(fl, songs, monkeypatch, 10_000)
+    songs.epoch, began = None, songs.now
+    fl.session._clock = lambda: songs.now + (shift if songs.now > began + 2 else 0)
+    assert fl.session._song_changed_once_loaded() is None
+    assert 30 <= songs.now - began <= 35
+
+
 def bound_only(fl, monkeypatch, songs, when=lambda op: None) -> None:
     """As in FL, a request for a load of the script that is gone is dropped. ``when`` sees each one arrive."""
     answer = fl.wire.send_request
 
     def send(op, args=None, kwargs=None, timeout=2.0):
         if op == "ctl.bound":
-            when(args[1])
+            when(args[2])
             if args[0] != fl.wire.hello.controller_id:
                 songs.sleep(timeout)
                 raise control_plane_unavailable(op, timeout)
@@ -623,6 +656,7 @@ def test_a_song_reopened_beside_the_last_heartbeat_is_refused_once(fl, songs, ne
     assert result.stdout == "refused\nrefused\n" and fl.wire.edits == [130], result
     songs.epoch = "b" * 32  # the reopened song's Bridge
     songs.sleep(60)
+    ok(fl, "fl.tempo")
     assert ok(fl, "fl.set_tempo(150)") == "150.0"
     assert ok(fl, "fl.set_tempo(160)") == "160.0"
     assert fl.wire.edits == [130, 150, 160] and not fl.store.snapshot()

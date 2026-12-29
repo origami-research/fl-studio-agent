@@ -158,7 +158,7 @@ def box(tmp_path, monkeypatch):
     kernel = KernelHost(session, Workspace.create(tmp_path / "kernel"), PosixLauncher(), os.environ)
     ctx = SimpleNamespace(
         request_context=SimpleNamespace(
-            params=None,
+            params=None, session=SimpleNamespace(client_params=None),
             lifespan_context={"fl": sdk.connect(session), "session": session, "kernel": kernel}
         )
     )

@@ -382,7 +382,9 @@ def host(session, tmp_path):
 
 
 def _ctx(**context: object) -> SimpleNamespace:
-    return SimpleNamespace(request_context=SimpleNamespace(params=None, lifespan_context=dict(context)))
+    return SimpleNamespace(request_context=SimpleNamespace(
+        params=None, session=SimpleNamespace(client_params=None), lifespan_context=dict(context),
+    ))
 
 
 def run(host: KernelHost, code: str):

@@ -49,10 +49,12 @@ def song(tmp_path) -> Path:
 
 
 def _wire(song: Path | None = None, **update):
-    return FakeControl(
+    control = FakeControl(
         hello=HELLO.model_copy(update=update),
         handlers=({"ctl.save": rewrites(song)} if song else {}) | {"mixer.getCurrentTempo": lambda _: 122000, "mixer.setCurrentTempo": lambda _: True},
     )
+    control.changed = song is not None
+    return control
 
 
 @pytest.mark.parametrize("isolated", [False, True], ids=["direct", "broker"])
@@ -221,6 +223,7 @@ def test_a_lost_save_response_is_not_sent_again(song):
         raise errors.control_plane_unavailable("ctl.save", 2)
 
     control = FakeControl(hello=HELLO, handlers={"ctl.save": timeout})
+    control.changed = True
     session, _ = make_session(control=control, project=song)
     with pytest.raises(errors.ToolError) as refusal:
         session.save_project()
@@ -241,11 +244,12 @@ def test_ordinary_hello_cannot_authorize_a_raw_save():
 def test_controller_replacement_during_save_never_receives_the_mutation(song):
     class Restarting(FakeControl):
         def send_request(self, op, args=None, kwargs=None, timeout=2.0):
-            if op == "ctl.bound" and args[1] == "ctl.save":
+            if op == "ctl.bound" and args[2] == "ctl.save":
                 self.hello = HELLO.model_copy(update={"controller_id": "2" * 32})
             return super().send_request(op, args, kwargs, timeout)
 
     control = Restarting(hello=HELLO)
+    control.changed = True
     session, _ = make_session(control=control, project=song)
     with pytest.raises(errors.ToolError) as refused:
         session.save_project()

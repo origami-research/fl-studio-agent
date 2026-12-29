@@ -69,8 +69,8 @@ song from or writes it to, and reports its path, size and time with its own numb
 the open song as it is now. While they differ, or the Bridge saw no file, or the file is no longer as FL left it, both
 calls, every overwrite and every read of notes from the file are refused. In a song the host opened FL is not asked to
 save then either. In any other song a save the model asked for shows the file, and fl follows FL to it.
-`ctl.save(saves)` saves only while FL has made no other save since the engine looked, in that same turn, and returns
-whether it did. See ENGINE-OPEN-FILE and ENGINE-SAVES in [design-decisions.md](design-decisions.md).
+`ctl.save(saves)` saves only while the song's Bridge counts saves and FL has made no other since the engine looked, in that
+same turn, and returns whether it did. FL makes the save later. The engine, not the script, remembers that it asked, because FL can load the script again meanwhile. See ENGINE-OPEN-FILE and ENGINE-SAVES in [design-decisions.md](design-decisions.md).
 
 ## Structure
 

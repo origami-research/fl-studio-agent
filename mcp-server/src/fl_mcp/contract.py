@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 from fl_mcp import __version__
 from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION, controller_script_bytes
+from fl_mcp.errors import Refusal
 from fl_mcp.kernel.display import AudioClip, ShownImage, describe
 from fl_mcp.schemas import MIXER_HEADING, mixer_line, rounded
 
@@ -99,7 +100,8 @@ ShownImages = Annotated[
 
 
 # ok: the cell finished. error: it raised (traceback). interrupted: the run reached its
-# budget (fl calls included) and the cell was stopped between fl calls, the kernel kept its state. kernel_lost: the kernel
+# budget (fl calls included), or the app stopped it, and the cell was stopped between fl calls, the kernel kept its
+# state. kernel_lost: the kernel
 # process died or was killed, its state is gone and the next run starts fresh.
 RunOutcome = Literal["ok", "error", "interrupted", "kernel_lost"]
 
@@ -120,6 +122,7 @@ class RunResult(BaseModel):
     _shown: list[ShownImage] = PrivateAttr(default_factory=list)
     _dropped: int = PrivateAttr(default=0)
     _song_changed: bool | None = PrivateAttr(default=None)
+    _refused: Refusal | None = PrivateAttr(default=None)
 
     @property
     def shown(self) -> list[ShownImage]:
@@ -136,8 +139,18 @@ class RunResult(BaseModel):
     @property
     def song_changed(self) -> bool | None:
         """For the app that hosts the engine, never the model: whether the song has a change fl did not make since
-        the app's checkpoint. None: there was none, or FL did not say."""
+        the app's hold began. None: it has none, or FL did not say."""
         return self._song_changed
+
+    @property
+    def refused(self) -> Refusal | None:
+        """Why an edit was turned away, when that ended the code and nothing of it reached FL."""
+        return self._refused
+
+    def with_refused(self, refused: Refusal | None) -> RunResult:
+        result = self.model_copy()
+        result._refused = refused
+        return result
 
     def with_song_changed(self, changed: bool | None) -> RunResult:
         result = self.model_copy()

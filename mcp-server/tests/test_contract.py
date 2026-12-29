@@ -100,7 +100,12 @@ def test_tool_error_reaches_an_mcp_client_as_parseable_is_error(monkeypatch):
     """An anticipated engine failure remains structured after the MCP boundary."""
 
     class FailingKernel:
-        def run(self, code):
+        checkpoint = require_saved = None
+
+        def serve(self, app):
+            pass
+
+        def run(self, code, *, hold, song):
             raise ToolError("operation_unsafe", "FL is busy", "retry", retryable=True)
 
     @contextlib.asynccontextmanager
@@ -131,7 +136,12 @@ def test_unexpected_tool_error_reaches_an_mcp_client_as_structured_internal_erro
     """The SDK must never replace an engine exception with plain-text isError content."""
 
     class FailingKernel:
-        def run(self, code):
+        checkpoint = require_saved = None
+
+        def serve(self, app):
+            pass
+
+        def run(self, code, *, hold, song):
             raise RuntimeError("run exploded")
 
     @contextlib.asynccontextmanager

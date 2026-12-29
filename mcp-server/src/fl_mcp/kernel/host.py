@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import IO, Any
 
@@ -31,8 +31,9 @@ from fl_mcp.errors import ToolError
 from fl_mcp.kernel import wire
 from fl_mcp.kernel.launch import KernelProcess, Launcher, Workspace
 from fl_mcp.kernel.probe import loopback_listener
-from fl_mcp.schemas import SavedSong
+from fl_mcp.schemas import EditorReport, SavedSong
 from fl_mcp.session import FLSession
+from fl_mcp.session.state import editor_report
 
 log = logging.getLogger(__name__)
 
@@ -99,6 +100,10 @@ class _Exited:
     """The kernel closed its end of the wire: the process is gone or going."""
 
 
+class _Stop:
+    """The app has ended the message this run is part of."""
+
+
 class _Garbled:
     def __init__(self, detail: str) -> None:
         self.detail = detail
@@ -109,7 +114,7 @@ class _Kernel:
 
     def __init__(self, process: KernelProcess) -> None:
         self.process = process
-        self.messages: queue.Queue[wire.Ready | wire.Call | wire.Done | _Exited | _Garbled] = queue.Queue()
+        self.messages: queue.Queue[wire.Ready | wire.Call | wire.Done | _Exited | _Garbled | _Stop] = queue.Queue()
         self.stderr_tail: collections.deque[str] = collections.deque(maxlen=_STDERR_TAIL_LINES)
         self._writes: queue.SimpleQueue[tuple[bytes, threading.Event] | None] = queue.SimpleQueue()
         threading.Thread(target=self._read_wire, args=(process.stdout,), daemon=True).start()
@@ -150,7 +155,7 @@ class _Kernel:
                 log.warning("kernel %d: further stderr is not logged", self.process.pid)
             logged += 1
 
-    def next(self, timeout: float) -> wire.Ready | wire.Call | wire.Done | _Exited | _Garbled | None:
+    def next(self, timeout: float) -> wire.Ready | wire.Call | wire.Done | _Exited | _Garbled | _Stop | None:
         try:
             return self.messages.get(timeout=max(timeout, 0.0))
         except queue.Empty:
@@ -191,6 +196,8 @@ class _Cell:
         self.budget = run_budget
         self.song = song
         self.reached_fl = False
+        self.sent = session.sent if session is not None else 0
+        self.refused: errors.Refusal | None = None  # why an edit was turned away
         self.actions = ActionLog(session.track_name if session is not None else None)
 
 
@@ -221,7 +228,11 @@ class KernelHost:
         self._starting: _Kernel | None = None  # a start in progress, which close() kills
         self._start_failure: ToolError | None = None  # why start() could not, for the first run
         self._closed = False
-        self._one_song = False  # Desktop saved this song to protect it: never follow FL to another
+        self._hold: str | None = None  # of an app that edits over several runs. They all work on one song
+        self._song: str | None = None  # Doctor's key for that song, if the app gave it
+        self._current: str | None = None  # the hold of the request that is being served
+        self._ended: set[str] = set()  # holds that are over for good
+        self._ending = False  # the open one is being ended: its run stops
         self._lock = threading.Lock()  # MCP runs sync tools on worker threads
 
     def start(self) -> None:
@@ -243,25 +254,70 @@ class KernelHost:
             if self._closed:  # close() ran while it started and may not have seen it
                 self._kernel.kill()
 
-    def checkpoint(self, expected: str) -> tuple[RunResult, SavedSong]:
-        """Desktop's save, and the file it is in. It runs on the trusted host. A cell can rebind fl or forge stdout."""
-        with self._lock:
-            self._one_song = True
-            session = self._expected_song(expected)
-            session.save_project()
-            saved = session.require_saved()
-            self._expected_song(expected)
-            session.live.begin_message()
-            return RunResult(outcome="ok", stdout="", actions=["Saved the song"]), saved
+    def serve(self, app: str | None) -> None:
+        """The app that asks, by the name it gave, for other apps that find it editing."""
+        if self._session is not None:
+            self._session.editor.writer = "desktop" if app == "fl-copilot-desktop" else "assistant"
 
-    def require_saved(self, expected: str) -> tuple[RunResult, SavedSong]:
+    def is_open(self, hold: str) -> bool:
+        return self._hold == hold
+
+    def checkpoint(self, expected: str, hold: str) -> tuple[RunResult, SavedSong]:
+        """Desktop's save, which opens the hold of its message, and the file it is in. It runs on the trusted host.
+        A cell can rebind fl or forge stdout."""
+        return self._first_request(expected, hold, "saving the song", ["Saved the song"], FLSession.save_project)
+
+    def require_saved(self, expected: str, hold: str) -> tuple[RunResult, SavedSong]:
         """Desktop asks, before it puts back a saved copy, whether that would lose unsaved work, and of which
-        file. Only reads."""
+        file. Nobody edits from this answer until the hold ends."""
+        return self._first_request(expected, hold, "checking the song", [], lambda _: None)
+
+    def _first_request(
+        self, expected: str, hold: str, action: str, actions: list[str], do: Callable[[FLSession], None]
+    ) -> tuple[RunResult, SavedSong]:
         with self._lock:
-            session = self._expected_song(expected)
-            saved = session.require_saved()
-            self._expected_song(expected)
-            return RunResult(outcome="ok", stdout="", actions=[]), saved
+            try:
+                self._admit(hold, action)
+                session = self._expected_song(expected)
+                session.take_control(action)
+                do(session)
+                saved = session.require_saved()
+                self._expected_song(expected)
+                self._open(session, hold, expected)
+                return RunResult(outcome="ok", stdout="", actions=actions), saved
+            finally:
+                self._current = None
+                if self._session is not None and self._hold is None:
+                    self._session.hand_back()
+
+    def end_hold(self, hold: str) -> tuple[RunResult, EditorReport]:
+        """The app's message is over, finished or stopped, and no later request with its name runs. One that is still
+        going stops after its fl call. The report says ``idle`` once FL has shown that nothing sent can still land.
+        Asking again is harmless."""
+        session = self._session
+        done = RunResult(outcome="ok", stdout="", actions=[])
+        self._ended.add(hold)
+        if session is None:
+            return done, EditorReport(state="unknown")
+        if hold not in (self._hold, self._current):
+            if not self._lock.acquire(blocking=False):  # another message has begun
+                return done, EditorReport(state="unknown")
+            try:
+                return done, editor_report(session)
+            finally:
+                self._lock.release()
+        self._ending = True
+        try:
+            session.editor.stopping()
+            if (kernel := self._kernel) is not None:
+                kernel.messages.put(_Stop())
+            with self._lock:
+                if self._hold == hold:
+                    self._hold = None
+                    done = done.with_song_changed(session.hand_back())
+                return done, editor_report(session)
+        finally:
+            self._ending = False
 
     def _expected_song(self, expected: str) -> FLSession:
         """The session, on the song Desktop means."""
@@ -274,10 +330,13 @@ class KernelHost:
             "operation_unsafe",
             "Could not verify the open FL Studio song.",
             "Check which song is open, then reconnect.",
+            refused=None if session is None or session.link.hold else "song_changed",  # with one, FL was asked to act
         )
 
-    def run(self, code: str) -> RunResult:
+    def run(self, code: str, *, hold: str | None = None, song: str | None = None) -> RunResult:
         """Run one cell within the run budget. Raises kernel_unavailable if no kernel can start.
+        ``hold``: an app's name for a stretch of runs in which nobody else may edit, from the first run with it until
+        ``end_hold``. Without one, that is this run. ``song``: Doctor's key for the song the app means.
 
         Whatever the outcome, the result's actions are the fl calls FL confirmed
         while the cell ran, recorded here as the server served them: the kernel
@@ -285,11 +344,12 @@ class KernelHost:
         """
         run_budget = RunBudget.starting_now(self._run_budget)
         # The run is for the song open now, not the one open once the kernel and FL are ready.
-        song = self._session.ticking_song() if self._session is not None else None
+        open_song = self._session.ticking_song() if self._session is not None else None
         waited = "waiting for the kernel (another call, or its start) used"
         if not self._lock.acquire(timeout=self._run_budget):
             raise budget.did_not_run(run_budget, waited)
         try:
+            self._admit(hold, "this code")
             note = self._drop_dead_kernel()
             if self._kernel is None:
                 failure, self._start_failure = self._start_failure, None
@@ -300,7 +360,9 @@ class KernelHost:
             if self._kernel is None or run_budget.left() <= 0:  # a cell sent now would be interrupted at once
                 raise budget.did_not_run(run_budget, waited)
             kernel = self._kernel
-            cell = _Cell(self._session, run_budget, song)
+            cell = _Cell(self._session, run_budget, open_song)
+            if self._session is not None and (song is not None or hold is not None):
+                self._begin(self._session, cell, hold, song)
             try:
                 result = self._run_cell(kernel, code, cell)
             except BaseException:
@@ -312,9 +374,48 @@ class KernelHost:
             result = result.model_copy(
                 update={"stdout": note + result.stdout, "actions": cell.actions.sentences()}
             )
-            return result.with_song_changed(self._session.live.changed_in_message()) if self._one_song else result
+            if self._session is None:
+                return result
+            if result.outcome == "error" and self._session.sent == cell.sent:
+                result = result.with_refused(cell.refused)
+            return result.with_song_changed(self._session.live.changed_in_message()) if self._hold else result
         finally:
+            self._current = None
+            if self._session is not None and self._hold is None:
+                self._session.hand_back()
             self._lock.release()
+
+    def _admit(self, hold: str | None, action: str) -> None:
+        """Whether a request may begin, inside the lock."""
+        self._current = hold  # first: an end that comes now sees either this or, here, that it is over
+        if self._ending or hold in self._ended:
+            raise errors.message_over(action)
+        if self._hold not in (None, hold):
+            raise errors.editor_busy(self._session.editor.writer if self._session else None, action)
+
+    def _reach(self, session: FLSession, cell: _Cell) -> None:
+        """This run's first use of FL."""
+        if self._hold is None:
+            session.follow_song(cell.song)
+        session.live.begin_run(in_message=self._hold is not None)
+        cell.reached_fl = True
+
+    def _begin(self, session: FLSession, cell: _Cell, hold: str | None, song: str | None) -> None:
+        """Before the code runs: be on the app's song, and open its hold if this is the first request with it."""
+        if song is not None and not (self._hold is not None and song == self._song):
+            self._reach(session, cell)
+            if not session.is_song(song):
+                raise errors.another_song()
+        if hold is not None and self._hold is None:
+            if not cell.reached_fl:
+                self._reach(session, cell)
+            session.take_control("this code")
+            session.live.look()
+            self._open(session, hold, song)
+
+    def _open(self, session: FLSession, hold: str, song: str | None) -> None:
+        session.live.begin_message()
+        self._hold, self._song = hold, song
 
     def close(self) -> None:
         """Kill the kernel without waiting for a running cell: shutdown must not hang on one."""
@@ -388,6 +489,10 @@ class KernelHost:
         # The interrupt is sent only while no fl call is being served, so it lands
         # between fl calls; past the budget the server refuses every further call.
         result = self._await_done(kernel, cell, cell.budget.deadline)
+        why = (
+            "was stopped by the app" if self._ending
+            else f"reached its {cell.budget.seconds:g} s budget (time in fl calls included)"
+        )
         if result is not None:
             return result
         if not kernel.send(wire.Interrupt(), self._write_timeout):
@@ -396,17 +501,16 @@ class KernelHost:
         if result is None:
             return self._lost(
                 kernel,
-                f"ran past the run's {cell.budget.seconds:g} s budget and did not stop within "
-                f"{self._interrupt_grace:g} s of an interrupt, so it was killed",
+                f"did not stop within {self._interrupt_grace:g} s of an interrupt, so it was killed. The run {why}",
             )
         if result.outcome != "error":
             return result
         return result.model_copy(
             update={
                 "outcome": "interrupted",
-                "traceback": f"The run reached its {cell.budget.seconds:g} s budget (time in fl calls "
-                "included), so the cell was interrupted between fl calls; the kernel and its variables "
-                "are intact, and actions lists what FL did. Continue in the next run.\n"
+                "traceback": f"The run {why}, so the cell was interrupted between fl calls; the kernel and its "
+                "variables are intact, and actions lists what FL did. "
+                + ("" if self._ending else "Continue in the next run.") + "\n"
                 + (result.traceback or ""),
             }
         )
@@ -423,6 +527,9 @@ class KernelHost:
             if isinstance(message, wire.Call):
                 if not kernel.send(self._serve_call(message, cell), self._write_timeout):
                     return self._stalled(kernel)
+            elif isinstance(message, _Stop):
+                if self._ending and until == cell.budget.deadline:  # else it came for an earlier run, or again
+                    return None
             elif isinstance(message, _Garbled):
                 return self._lost(kernel, f"{message.detail}, so it was killed")
             else:
@@ -454,6 +561,7 @@ class KernelHost:
         try:
             value = self._dispatch(call, cell)
         except ToolError as exc:
+            cell.refused = cell.refused or exc.refused
             log.info(
                 "fl.%s refused after %.1f s: %s: %s",
                 call.method, time.monotonic() - started, exc.category, exc.message,
@@ -473,6 +581,8 @@ class KernelHost:
         return wire.Reply(id=call.id, value=value)
 
     def _dispatch(self, call: wire.Call, cell: _Cell) -> Any:
+        if self._ending:
+            raise errors.message_over(f"fl.{call.method}")
         if cell.budget.left() <= 0:  # the cell is being interrupted: FL does nothing more for it
             raise budget.spent(cell.budget)
         if self._session is None:
@@ -483,11 +593,8 @@ class KernelHost:
                 "Use plain Python here; FL calls need the engine's FL session.",
             )
         if not cell.reached_fl:
-            if not self._one_song:
-                self._session.follow_song(cell.song)
-            self._session.live.begin_run(in_message=self._one_song)
-            cell.reached_fl = True
-        elif not self._one_song:
+            self._reach(self._session, cell)
+        elif self._hold is None:
             self._session.stay_in_song()
         kwargs = wire.decode_call(
             call,
@@ -495,16 +602,19 @@ class KernelHost:
         )
         if call.method in _SERVER_WRITES:
             kwargs["output"] = self.workspace.output_path(kwargs["output"], _SERVER_WRITES[call.method])
+        if call.method in _SONG_READS:
+            self._session.live.will_read()
         serve = functools.partial(getattr(self._session, call.method), **kwargs)
         with budget.serving(cell.budget):  # a call that plays in real time refuses what would not fit
             try:
                 value = serve()
             except ToolError as exc:
-                if exc.category not in _LOST_SONG or self._one_song:
+                if exc.category not in _LOST_SONG or self._hold is not None:
                     raise
                 # FL drops what it was asked just before it loads its script again. An edit is never sent twice.
                 if not self._session.stay_in_song() or call.method not in _SONG_READS:
                     raise
+                self._session.live.will_read()
                 value = serve()
         if call.method in _SONG_READS:
             self._session.live.was_read()

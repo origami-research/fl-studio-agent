@@ -313,6 +313,7 @@ def test_doctor_reports_probe_failures_instead_of_raising(tmp_path):
     assert "control link exploded" in report.control_plane.fix and report.control_plane.fault == "probe_failed"
     assert report.project_file.connected is False
     assert "missing.flp" in report.project_file.detail
+    assert report.editor.state == "unknown"
 
 
 def test_doctor_all_connected(tmp_path, monkeypatch):

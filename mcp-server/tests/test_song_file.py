@@ -55,6 +55,7 @@ def fl(tmp_path, monkeypatch):
     monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [HELLO.fl_pid])
     selected = {"channel": 0, "pattern": 1}
     untouched: set[int] = set()  # patterns nothing was ever put in
+    opened: list[Path | None] = [None]  # what the Bridge saw FL read the open song from
     control = FakeControl(hello=HELLO, handlers={
         "state.snapshot": lambda _: snapshot_answer(TEMPLATE_CHANNELS),
         "channels.selectedChannel": lambda _: selected["channel"],
@@ -74,7 +75,8 @@ def fl(tmp_path, monkeypatch):
         if file is not None:
             seen = file.stat()
             named += f"song_file={file}\nsong_size={seen.st_size}\nsong_modified_ns={seen.st_mtime_ns}\n"
-        control.saves = saves
+        control.saves, opened[0] = saves, file
+        control.song = file
         (mailbox(tmp_path) / BRIDGE_HEARTBEAT_FILE).write_text(
             bridge_identity(epoch=epoch) + f"unix_time={int(NOW) - age}\nproto={BRIDGE_PROTO}\nabi=ok\n"
             f"render_rate=1\n{named}", encoding="utf-8", newline="\n",
@@ -90,6 +92,7 @@ def fl(tmp_path, monkeypatch):
     def session(fl_license: FLLicense = FLLicense.TRIAL):
         session, store = make_session(control=control, transport=spool, fl_license=fl_license)
         session.link._control_factory = lambda: control
+        control.song = opened[0]
         return session, store
 
     return SimpleNamespace(open=song, save=save, session=session, control=control, spool=spool, projects=projects,
@@ -385,7 +388,7 @@ def test_saving_a_song_with_no_name_never_opens_fls_save_window(fl):
 
 def test_a_song_lookup_fl_did_not_answer_is_made_again_by_the_next_save(fl, monkeypatch):
     mine = fl.save("My song")
-    fl.control.handlers["ctl.save"] = rewrites(mine)
+    fl.control.handlers["ctl.save"], fl.control.changed = rewrites(mine), True
     fl.open("My song", file=mine)
     session, _ = fl.session(FLLicense.LICENSED)
 
@@ -407,7 +410,7 @@ def test_a_save_waits_until_fl_says_which_song_is_open(fl):
         session.save_project()
     assert refused.value.retryable and not saves(fl)
     mine = fl.save("My song")
-    fl.control.handlers["ctl.save"] = rewrites(mine)
+    fl.control.handlers["ctl.save"], fl.control.changed = rewrites(mine), True
     fl.open("My song", file=mine)
     session.follow_song(None)
     session.save_project()

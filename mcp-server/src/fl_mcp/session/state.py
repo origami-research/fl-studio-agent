@@ -30,6 +30,7 @@ from fl_mcp.schemas import (
     BridgeInstall,
     Channel,
     DoctorReport,
+    EditorReport,
     MixerEffect,
     MixerSend,
     MixerTrack,
@@ -38,7 +39,7 @@ from fl_mcp.schemas import (
     SessionState,
 )
 
-from . import attach, controls
+from . import attach, controls, editor
 from .detect import (
     BRIDGE_HEARTBEAT_FRESH_SECONDS,
     Heartbeat,
@@ -169,6 +170,35 @@ def snapshot(session: FLSession) -> SessionState:
         return SessionState.from_wire(snap)
     except (KeyError, TypeError, ValueError) as exc:
         raise errors.fl_api_error("state.snapshot", f"malformed snapshot payload ({exc!r})") from exc
+
+
+def editor_report(session: FLSession) -> EditorReport:
+    """Which engine edits the FL Studio of this session. ``idle`` is FL's own word that it runs no more edits of any,
+    or that FL has closed. An engine that ended without a word leaves its number in FL: it is taken back here, which
+    changes nothing in the song."""
+    unknown, idle = EditorReport(state="unknown"), EditorReport(state="idle")
+    try:
+        pid, running = session.link.controlled_pid(), known_fl_pids()
+        if running is not None and pid not in running:
+            return unknown if pid is None and running else idle
+        if pid is None:
+            return unknown
+        if (holder := editor.now(pid)) is not None:
+            return holder
+        said = session.link.ask()
+        if said is None or said.script_build != CONTROLLER_BUILD or said.fl_pid != pid:
+            return unknown
+        # Who has that number had the lock before FL had the number, so a free lock now says that it has let go.
+        if (holder := editor.now(pid)) is not None:
+            return holder
+        session.link.set_hold(said.hold, None)  # refused when an engine has begun since FL gave that number
+        # Last, so that they tell also of an engine that began and ended in the meantime.
+        if attach.still_adding(session, pid) or controls.still_saving(session, pid):
+            return unknown
+    except Exception as exc:  # noqa: BLE001 - a probe that fails says nothing, and nothing is not idle
+        log.warning("FL did not say whether every edit is over: %r", exc)
+        return unknown
+    return idle
 
 
 def invalid_preferences(exc: InvalidPreferences) -> DoctorReport:
@@ -304,6 +334,7 @@ def doctor(session: FLSession, *, clock: Callable[[], float] = time.time) -> Doc
         fl_build=build,
         fl_license="trial" if not conflict and session.link.trial_observed else None,
         project_session=project_session,
+        editor=editor_report(session),
         control_plane=control_plane,
         note_plane=note_plane,
         project_file=project_file,

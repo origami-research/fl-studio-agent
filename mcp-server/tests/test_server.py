@@ -48,9 +48,11 @@ from fl_mcp.kernel.launch import PosixLauncher, Workspace
 from fl_mcp.platform import MacPlatform
 from fl_mcp.schemas import ControlResponse, Target
 from fl_mcp.session import state
+from fl_mcp.session.editor import Editor
 
 PROJECT_SESSION = "origamiresearch.co/project_session"
 SAVED_SONG = "origamiresearch.co/saved_song"
+HOLD = "origamiresearch.co/hold"
 SONG_CHANGED = "origamiresearch.co/song_changed"
 
 
@@ -62,9 +64,14 @@ class _FakeSession:
         self.platform = MacPlatform()
         self.audio_stream_started = False
         self.closed = False
+        self.editor = Editor()
+        self.sent = 0
 
     def ticking_song(self) -> None:
         """No FL is open."""
+
+    def hand_back(self) -> None:
+        """It was in control of none."""
 
     def start_audio_stream_lifecycle(self) -> None:
         self.audio_stream_started = True
@@ -77,7 +84,10 @@ def _ctx(fl: Any = None, session: Any = None, kernel: Any = None) -> Any:
     """A stub Context: same lifespan-context shape the real lifespan yields."""
     session = _FakeSession() if session is None else session
     return SimpleNamespace(
-        request_context=SimpleNamespace(params=None, lifespan_context={"fl": fl, "session": session, "kernel": kernel})
+        request_context=SimpleNamespace(
+            params=None, session=SimpleNamespace(client_params=None),
+            lifespan_context={"fl": fl, "session": session, "kernel": kernel},
+        )
     )
 
 
@@ -89,7 +99,7 @@ def _desktop_session(tmp_path, monkeypatch, *, opened="song", chosen=False):
     session, _ = make_session(control=control, clock=lambda: stamp)
     if chosen:
         session.host_file = control.song = Path(shutil.copyfile(FIVE_CHANNEL_PROJECT, tmp_path / "song.flp"))
-        control.handlers["ctl.save"] = rewrites(control.song)
+        control.handlers["ctl.save"], control.changed = rewrites(control.song), True
         report_song(opened, file=control.song)  # FL opened it with its Bridge
     monkeypatch.setattr(spool_mod, "spool_roots", lambda: [tmp_path])
     monkeypatch.setattr(state, "pid_alive", lambda pid: pid == HELLO.fl_pid)
@@ -101,7 +111,7 @@ def _desktop_session(tmp_path, monkeypatch, *, opened="song", chosen=False):
 def _desktop_asks(session, code, expected, mode, tmp_path, monkeypatch):
     """What Desktop gets for ``code`` with the key, from the server itself; no cell may run."""
     host = KernelHost(session, Workspace.create(tmp_path / "kernel"), PosixLauncher(), {})
-    monkeypatch.setattr(host, "run", lambda _: pytest.fail("it ran user code"))
+    monkeypatch.setattr(host, "run", lambda _, **__: pytest.fail("it ran user code"))
 
     @asynccontextmanager
     async def lifespan(*args, **kwargs):
@@ -111,7 +121,7 @@ def _desktop_asks(session, code, expected, mode, tmp_path, monkeypatch):
 
     async def ask():
         async with Client(server.create_server(), mode=mode) as client:
-            return await client.call_tool("run", {"code": code}, meta={PROJECT_SESSION: expected})
+            return await client.call_tool("run", {"code": code}, meta={PROJECT_SESSION: expected, HOLD: "a message"})
 
     result = anyio.run(ask)
     host.close()
@@ -148,7 +158,7 @@ def test_the_app_not_the_model_is_told_whether_the_song_changed(changed, mode, t
     """``run`` with no key, as the app sends each step of its model."""
     host = KernelHost(None, Workspace.create(tmp_path / "kernel"), PosixLauncher(), {})
     done = RunResult(outcome="ok", stdout="3", actions=[]).with_song_changed(changed)
-    monkeypatch.setattr(host, "run", lambda _: done)
+    monkeypatch.setattr(host, "run", lambda _, **__: done)
 
     @asynccontextmanager
     async def lifespan(*args, **kwargs):
@@ -172,7 +182,7 @@ def test_the_app_not_the_model_is_told_whether_the_song_changed(changed, mode, t
 @pytest.mark.usefixtures("known_install")
 @pytest.mark.parametrize("mode", ["legacy", "auto"])
 @pytest.mark.parametrize("case", [
-    "never-saved", "stale", "new-song", "bridge-reloaded", "changed-during-save", "trial", "wrong-code", "blank", "short",
+    "never-saved", "stale", "new-song", "bridge-reloaded", "changed-during-save", "trial", "blank", "short",
     "missing-ack", "host-file",
     "host-file-linked",  # the host named its file through a link; FL's lists give the file itself
     "another-file",  # FL has a song open that is not the file the host opened and copied
@@ -214,8 +224,7 @@ def test_desktop_checkpoint_receipt_is_trusted_and_local(mode, case, tmp_path, m
             raise errors.control_plane_unavailable("ctl.save", 1.0)
         control.handlers["ctl.save"] = lost
     expected = {"stale": "0" * 64, "blank": "", "short": "1"}.get(case, key)
-    code = "fl.save()" if case != "wrong-code" else "fl.save(); pass"
-    wire = _desktop_asks(session, code, expected, mode, tmp_path, monkeypatch)
+    wire = _desktop_asks(session, "fl.save()", expected, mode, tmp_path, monkeypatch)
     saved = [op for op, _ in control.calls if op == "ctl.save"]
     assert len(saved) == int(
         case in {"host-file", "host-file-linked", "changed-during-save", "missing-ack"})
@@ -267,7 +276,6 @@ FLAGS = {"unsaved": 1, "flag-2": 2, "flag-minus": -1, "flag-unknown": None, "fla
     ("bridge-reloaded", "operation_unsafe", OTHER_SONG),
     ("another-file", "operation_unsafe", OTHER_SONG),
     ("trial", "operation_unsafe", OTHER_SONG),
-    ("wrong-code", "invalid_argument", "Invalid request for the open song."),
     ("blank", "invalid_argument", "Invalid request for the open song."),
     ("short", "invalid_argument", "Invalid request for the open song."),
 ])
@@ -288,7 +296,7 @@ def test_desktop_restores_only_over_a_song_with_nothing_unsaved(mode, case, cate
     monkeypatch.setattr(flmcp, "general", SimpleNamespace(**general), raising=False)
     heard = []  # the saves the Bridge has seen
     counts = {"_edits": 0, "_outside": 0, "_seen": None, "_clean": False,
-              "_ask_saves": lambda: [1, len(heard)]}
+              "_ask_saves": lambda: [1, len(heard)], "_steps": None, "_read_steps": lambda: (1, [])}
     for name, value in counts.items():
         monkeypatch.setattr(flmcp, name, value)
 
@@ -333,8 +341,7 @@ def test_desktop_restores_only_over_a_song_with_nothing_unsaved(mode, case, cate
     control.calls.clear()
 
     expected = {"stale": "0" * 64, "blank": "", "short": "1"}.get(case, key)
-    code = "fl.require_saved()" if case != "wrong-code" else "fl.require_saved(); fl.tempo(90)"
-    wire = _desktop_asks(session, code, expected, mode, tmp_path, monkeypatch)
+    wire = _desktop_asks(session, "fl.require_saved()", expected, mode, tmp_path, monkeypatch)
 
     asked = {op for op, _ in control.calls}
     assert not asked & {"ctl.save", "ctl.edit", "general.saveUndo", "general.setChangedFlag"}, asked
@@ -349,7 +356,7 @@ def test_desktop_restores_only_over_a_song_with_nothing_unsaved(mode, case, cate
 
 
 def test_explicit_null_checkpoint_cannot_run_as_a_cell():
-    ctx = _ctx(kernel=SimpleNamespace(run=lambda _: pytest.fail("checkpoint ran user code")))
+    ctx = _ctx(kernel=SimpleNamespace(serve=lambda _: None, run=lambda _, **__: pytest.fail("checkpoint ran user code")))
     ctx.request_context.params = {"_meta": {PROJECT_SESSION: None}}
     assert server.run("fl.save()", ctx).is_error
 

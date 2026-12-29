@@ -208,6 +208,7 @@ def run_edit(t: Transport, edit, on_turn) -> tuple[edits.Edit, FakeControl]:
     control = FakeControl(hello=HELLO, handlers={"ctl.edit": lambda args: on_turn(args[0])})
     session, _ = make_session(control=control, transport=t)
     op, args = edit
+    session.take_control(op)
     return edits.run_edit(session, op, args, timeout=1.0), control
 
 

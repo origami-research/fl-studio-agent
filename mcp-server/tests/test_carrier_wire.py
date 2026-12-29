@@ -200,8 +200,10 @@ def test_save_through_real_codec_and_controller(monkeypatch, tmp_path, host_wire
     monkeypatch.setattr(script, "transport", types.SimpleNamespace(globalTransport=save))
     monkeypatch.setattr(script, "general", types.SimpleNamespace(
         getRecPPQ=lambda: 96, getUndoHistoryPos=lambda: 0,
-        getUndoHistoryCount=lambda: 0, getUndoHistoryLast=lambda: 0, getUndoLevelHint=lambda: events.append("probe") or "", getChangedFlag=lambda: 0,
+        getUndoHistoryCount=lambda: 0, getUndoHistoryLast=lambda: 0, getUndoLevelHint=lambda: events.append("probe") or "",
+        getChangedFlag=lambda: int(not heard),
     ))
+    monkeypatch.setattr(script, "_read_steps", lambda: (1, []))
 
     def send(frame):
         script.OnSysEx(types.SimpleNamespace(sysex=bytes(frame)))
@@ -252,6 +254,7 @@ def test_save_through_real_codec_and_controller(monkeypatch, tmp_path, host_wire
             assert refused.value.category == ("operation_unsafe" if another_song else "unsupported_fl_build")
             assert events == []
         if change == "loaded":
+            session.editor.release()  # that engine has ended
             fresh, _ = make_session(control=control, session_spool_root=root, project=song)
             fresh.save_project()
             assert events == SAVED
@@ -696,6 +699,7 @@ def test_bound_mutation_with_lost_reply_is_never_replayed(monkeypatch, host_wire
     """Real codec and OnIdle, both direct and through the loopback broker."""
     control, _, outgoing, _ = host_wire
     monkeypatch.setattr(script, "_INSTANCE", "c" * 32)
+    monkeypatch.setattr(script, "_hold", "e" * 32)
     monkeypatch.setattr(script, "_inbox", [])
     monkeypatch.setattr(script, "_deferred_ops", [])
     monkeypatch.setattr(script, "_now", lambda: 0.0)  # a busy computer must not expire the request
@@ -721,9 +725,10 @@ def test_bound_mutation_with_lost_reply_is_never_replayed(monkeypatch, host_wire
         getChangedFlag=lambda: 0,
     ))
     monkeypatch.setattr(script, "_ask_saves", lambda: None)
+    monkeypatch.setattr(script, "_read_steps", lambda: (1, []))
     monkeypatch.setattr(outgoing, "send_message", send)
     with pytest.raises(errors.ToolError) as refusal:
-        control.send_request("ctl.bound", ["c" * 32, "mixer.setCurrentTempo", []], timeout=0.1)
+        control.send_request("ctl.bound", ["c" * 32, "e" * 32, "mixer.setCurrentTempo", []], timeout=0.1)
     assert refusal.value.category == "control_plane_unavailable"
     assert not refusal.value.retryable and "Check the song" in refusal.value.fix
     script.OnIdle()

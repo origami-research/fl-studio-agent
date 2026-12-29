@@ -369,7 +369,7 @@ def test_lost_or_invalid_broker_reply_never_authorizes_a_retry(monkeypatch, tmp_
         monkeypatch.setattr(sock.reader, "readline", Mock(side_effect=payload))
     monkeypatch.setattr(control, "_connect", lambda: (sock, sock.reader))
     with pytest.raises(ToolError) as refused:
-        control.send_request("ctl.bound", ["a" * 32, "general.undoUp", []])
+        control.send_request("ctl.bound", ["a" * 32, "e" * 32, "general.undoUp", []])
     assert sock.closed and len(sock.sent) == 1
     assert refused.value.category == "control_plane_unavailable"
     assert not refused.value.retryable and "Check the song" in refused.value.fix

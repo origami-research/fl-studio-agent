@@ -44,6 +44,7 @@ log = logging.getLogger(__name__)
 
 # A fast "is the controller there right now" probe - not a startup wait.
 HELLO_PROBE_SECONDS = 0.2
+NOT_THE_EDITOR = "this engine is not the one that edits FL Studio now"  # the controller script's words
 
 # Hot-plug self-heal (live-measured 2026-08-29: FL binds appearing ports in
 # ~2s): how long to wait for hello after recycling, and how often a silent,
@@ -195,6 +196,8 @@ class ControlLink:
         self._running_at = float("-inf")  # when this link last saw the bound FL running, by ``wall``
         self.trial_observed = False
         self._last_ok_at: float = float("-inf")
+        self.hold: str | None = None  # the number this engine's edits carry (session/editor.py)
+        self._hold_in: str | None = None  # the load of the controller script that was given it
         self.stopped_answering = False
 
     def wire(self) -> ControlCarrier:
@@ -345,6 +348,17 @@ class ControlLink:
         if any((started := process_started(other)) is None or started <= last_sign for other in running):
             raise errors.session_fl_closed()
         return True
+
+    def holds(self, number: str | None) -> bool:
+        """Whether FL runs the edits with this number: this load of its script was given it."""
+        return number is not None and (self.hold, self._hold_in) == (number, self._controller_id)
+
+    def set_hold(self, before: str | None, after: str | None) -> None:
+        """From FL's answer on, it runs only edits with the number ``after``. Raises when FL does not say so, or no
+        longer has ``before``: another engine has taken over."""
+        if self.call("ctl.hold", [before, after]) is not True:
+            raise errors.fl_api_error("ctl.hold", "did not confirm it")
+        self.hold, self._hold_in = after, self._controller_id
 
     @property
     def controller_id(self) -> str | None:
@@ -726,7 +740,7 @@ class ControlLink:
                 # restart between the read-only check and the actual write.
                 if self._controller_id is not None and op != "ping":
                     response = self._exchange(
-                        "ctl.bound", args=[self._controller_id, op, args or []], timeout=timeout,
+                        "ctl.bound", args=[self._controller_id, self.hold, op, args or []], timeout=timeout,
                     )
                 else:
                     response = self._exchange(op, args=args, timeout=timeout)
@@ -738,6 +752,8 @@ class ControlLink:
             else:
                 if response.ok:
                     self._record_ok()
+                elif response.err == NOT_THE_EDITOR:  # refused before it did anything
+                    raise errors.editor_unknown(op)
                 else:
                     self._record_error()
                 transient = not response.ok and errors.is_operation_unsafe(response.err or "")

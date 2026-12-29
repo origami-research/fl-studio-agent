@@ -38,6 +38,7 @@ from fl_mcp import errors, flp
 from fl_mcp.contract import FLLicense
 from fl_mcp.fl_scripts import device_FLMCP as flmcp
 from fl_mcp.schemas import ControlResponse, Note, SpoolResponse, Target
+from fl_mcp.session import controls
 from fl_mcp.sounds import Library
 
 LICENSED, TRIAL = FLLicense.LICENSED, FLLicense.TRIAL
@@ -57,7 +58,8 @@ class OpenSong(FakeSpool):
         self.live: dict[Roll, list] = {(1, 0): [Note(key=60, start=0, length=1)], (1, 1): [Note(key=61, start=0, length=1)]}
         self.before: list[dict[Roll, list]] = []  # one state for each step of FL's undo history
         self.changed = 1
-        self.writes_unchanged = True  # whether a save asked of FL writes the file when nothing has changed
+        self.renamed = False  # a pattern, since the last save: FL writes it, and its changed flag does not show it
+        self.saves_late = False  # FL has yet to make the save it was asked for
         self.just_before = None  # what the user does before FL's next edit turn
         self.name = project.stem  # as FL tells it to the Bridge
         self.pattern_name = "Pattern 1"
@@ -67,16 +69,16 @@ class OpenSong(FakeSpool):
 
     # -- the user, at FL
 
-    def draw(self) -> None:
-        self._step({**self.live, (1, 0): [*self.live[1, 0], Note(key=MINE, start=2, length=1)]})
+    def draw(self, start: float = 2) -> None:
+        self._step({**self.live, (1, 0): [*self.live[1, 0], Note(key=MINE, start=start, length=1)]})
 
     def undo(self) -> None:
         self.live, self.changed = self.before.pop(), 1
 
     def undo_then_draw(self) -> None:
-        """The history is as long as it was, so FL's counters do not show it."""
+        """The history is as long as it was and the note starts between two steps, so nothing FL tells the script shows it."""
         self.undo()
-        self.draw()
+        self.draw(start=2.125)
 
     def save(self) -> None:
         if not self.project.exists():
@@ -85,7 +87,7 @@ class OpenSong(FakeSpool):
             flpkit.write_notes(self.project, notes, channel=channel, pattern=pattern, mode="replace")
         stamp = max(time.time_ns(), self.project.stat().st_mtime_ns + 1_000)  # distinct on a coarse clock
         os.utime(self.project, ns=(stamp, stamp))
-        self.changed = 0
+        self.changed, self.renamed = 0, False
         self._tell(self.heard + 1, self.project)
 
     @property
@@ -105,7 +107,7 @@ class OpenSong(FakeSpool):
 
     def idle(self) -> None:
         """FL's own turn, many a second, in which the script looks at it."""
-        flmcp._look()
+        flmcp._look(closely=False)
 
     def opened(self, project: Path, *, reported: bool = True) -> None:
         """FL opens this song, which has the Bridge in it. That Bridge has a number no other had (native
@@ -172,18 +174,20 @@ def fl(monkeypatch, tmp_path):
                 getUndoHistoryLast=lambda: 0, getUndoLevelHint=lambda: "", getChangedFlag=lambda: song.changed),
             "patterns": SimpleNamespace(
                 jumpToPattern=lambda number: selected.update(pattern=number), patternNumber=lambda: selected["pattern"],
-                setPatternName=lambda _, name: vars(song).update(pattern_name=name),  # FL's changed flag stays as it was
+                setPatternName=lambda _, name: vars(song).update(pattern_name=name, renamed=True),
                 getPatternName=lambda _: song.pattern_name, getPatternLength=lambda _: 16),
             "channels": SimpleNamespace(
                 selectOneChannel=lambda channel, _: selected.update(channel=channel),
                 selectedChannel=lambda *_: selected["channel"], channelCount=lambda *_: len(TEMPLATE_CHANNELS),
                 isChannelSelected=lambda channel, *_: channel == selected["channel"],
+                getGridBit=lambda channel, step, _: int(any(
+                    n.start * 4 == step for n in song.live.get((selected["pattern"], channel), []))),
                 getChannelName=lambda channel, _: TEMPLATE_CHANNELS[channel]),
             "plugins": SimpleNamespace(getName=song.get_name),
-            "midi": SimpleNamespace(FPT_Save=92, PME_System=2, GT_All=16),
+            "midi": SimpleNamespace(FPT_Save=92, PME_System=2, GT_All=16, HW_Dirty_Patterns=1024),
             "transport": SimpleNamespace(
-                globalTransport=lambda *_: song.save() if song.changed or song.writes_unchanged else None),
-            "_find_bridge": song.find, "_edits": 0, "_outside": 0, "_seen": None, "_clean": False, "_unflagged": None,
+                globalTransport=lambda *_: None if song.saves_late or not (song.changed or song.renamed) else song.save()),
+            "_find_bridge": song.find, "_hold": None, "_edits": 0, "_outside": 0, "_seen": None, "_steps": None, "_redrawn": False, "_clean": False, "_unflagged": None,
         }
         for name, module in modules.items():
             monkeypatch.setattr(flmcp, name, module, raising=False)
@@ -195,7 +199,7 @@ def fl(monkeypatch, tmp_path):
                 if op in ("ctl.edit", "ctl.save") and song.just_before is not None:
                     act, song.just_before = song.just_before, None
                     act()
-                said = flmcp._dispatch({"id": 1, "op": "ctl.bound", "args": [flmcp._INSTANCE, op, args]})
+                said = flmcp._dispatch({"id": 1, "op": "ctl.bound", "args": [flmcp._INSTANCE, control.asked_with, op, args]})
                 return ControlResponse(id=1, ok=said["ok"], ret=said.get("ret"), err=said.get("err"))
             return answer
 
@@ -203,7 +207,7 @@ def fl(monkeypatch, tmp_path):
             "state.snapshot": lambda _: snapshot_answer(TEMPLATE_CHANNELS),
             "patterns.patternMax": lambda _: 1,
             "patterns.isPatternDefault": lambda args: not any(p == args[0] and notes for (p, _), notes in song.live.items()),
-            **{op: script(op) for op in ("state.undo_probe", "state.saved", "ctl.edit", "ctl.save",
+            **{op: script(op) for op in ("ctl.hold", "state.undo_probe", "state.saved", "ctl.edit", "ctl.save",
                                        "patterns.setPatternName", "patterns.getPatternName", "patterns.getPatternLength")},
         })
         # the probe's own answer, not the shared fake's quiet one
@@ -355,8 +359,11 @@ def test_only_a_flag_of_zero_says_the_file_holds_everything(fl, flag):
     session, song = fl()
     session.require_saved()
     song.just_before = lambda: setattr(song, "changed", flag)
-    with pytest.raises(errors.WriteRejected, match="No notes were written"):
+    with pytest.raises(errors.ToolError, match="No notes were written") as refused:
         session.write_notes(TARGET, NEW, "replace")
+    seen = type(flag) is int  # FL says the song changed, and not only something that is no answer
+    assert ("fl has no record of making that change" in str(refused.value)) is seen
+    assert isinstance(refused.value, errors.WriteRejected) is not seen
     with pytest.raises(errors.ToolError):
         session.require_saved()
     assert song.edits == [] and song.changed is flag
@@ -366,6 +373,7 @@ def test_a_pattern_fl_renamed_is_not_in_the_file_until_the_next_save(fl):
     """FL's changed flag does not show a new name, so an app would have put an older version over it."""
     session, song = fl()
     session.require_saved()
+    session.take_control("naming a pattern")
     session.link.call("patterns.setPatternName", [1, "Chorus"])
     assert song.changed == 0
     for _ in range(2):
@@ -402,7 +410,7 @@ def test_a_renamed_pattern_is_not_in_the_file_after_fl_loads_its_script_again(
     with contextlib.suppress(errors.ToolError):
         session.rename_pattern(1, "Chorus")
     assert song.pattern_name == "Chorus"
-    for name, fresh in {"_edits": 0, "_outside": 0, "_seen": None, "_clean": False, "_unflagged": None}.items():
+    for name, fresh in {"_edits": 0, "_outside": 0, "_seen": None, "_steps": None, "_redrawn": False, "_clean": False, "_unflagged": None}.items():
         monkeypatch.setattr(flmcp, name, fresh)
     song.idle()
     if followed:  # follow_song does this when it cannot tell the new load from another song
@@ -472,6 +480,14 @@ def test_with_no_app_to_keep_copies_fl_follows_the_song_to_its_new_file(fl, chan
     if not bridge:
         song.gets_bridge(2)
     next_run(session)
+    if not bridge and song.changed == 0:  # FL may make no save of it, so it is not asked, and nothing shows the file
+        session.save_project()
+        for ask in (ASKS["read"], ASKS["replace"], ASKS["clear"]):
+            with pytest.raises(errors.ToolError):
+                ask(session)
+        assert song.edits == [] and song.heard == 0
+        song.draw()
+        next_run(session)
     before = song.keys()
     session.save_project()
     assert [n.key for n in session.read_notes(TARGET)] == before
@@ -520,11 +536,12 @@ def test_a_song_open_before_fl_mcp_is_overwritten_only_after_a_save_shows_its_fi
         session.require_saved()
     with pytest.raises(errors.NotePlaneUnavailable):
         session.read_notes(TARGET)
-    if fl_license is TRIAL:
-        with pytest.raises(errors.ToolError, match=OTHER_FILE):
-            session.write_notes(TARGET, NEW, "replace")
-        assert song.keys() == held and song.edits == []
-    else:  # fl has FL save it, and sees which file FL writes
+    with pytest.raises(errors.ToolError, match=OTHER_FILE):
+        session.write_notes(TARGET, NEW, "replace")
+    assert song.keys() == held and song.edits == []
+    if fl_license is LICENSED:  # once there is something to save, fl has FL save it and sees which file FL writes
+        song.draw()
+        next_run(session)
         session.write_notes(TARGET, NEW, "replace")
         assert song.keys() == in_file(song) == [44] and session.project == song.project
     assert (first.read_bytes() == was) is (elsewhere or fl_license is TRIAL)
@@ -655,7 +672,7 @@ def refused_or_true(session, song, ask) -> None:
 def test_a_late_report_of_the_last_song_is_not_a_save_of_the_open_one(fl):
     """FL writes nothing, and only the file the last song's Bridge last wrote is new in the report."""
     session, song = fl(by_app=False)
-    last, song.writes_unchanged = song.project, False
+    last = song.project
     song.elsewhere.parent.mkdir()
     shutil.copyfile(last, song.elsewhere)
     song.opened(song.elsewhere)
@@ -663,10 +680,11 @@ def test_a_late_report_of_the_last_song_is_not_a_save_of_the_open_one(fl):
     stamp = last.stat().st_mtime_ns + 1_000_000
     os.utime(last, ns=(stamp, stamp))
     report_song(song.name, (song.bridge - 1, 1), last)
-    assert not session.live.file.rewritten([0])
+    session.live.file.save_asked().note(HELLO.fl_pid)
+    assert controls.still_saving(session, HELLO.fl_pid)
     song.changed = 1
     song.save()
-    assert session.live.file.rewritten([0])
+    assert not controls.still_saving(session, HELLO.fl_pid)
 
 
 @pytest.mark.parametrize("ask", ASKS.values(), ids=ASKS)
@@ -674,8 +692,8 @@ def test_a_late_report_of_the_last_song_is_not_a_save_of_the_open_one(fl):
 @pytest.mark.parametrize("first_look", [False, True], ids=["read before", "first look"])
 def test_a_song_of_the_same_name_is_never_taken_for_the_last_one_while_fl_opens_it(fl, ask, by_app, first_look):
     """FL opens A, B and A again, none of them saved since. Each time the report is the last song's for a
-    while (3.6 s live on a Mac, 2026-12-28), and no Bridge has seen a save. Without an app, an edit has FL save the
-    song it has open, which shows the file; with one, and to read or to confirm, only the report can."""
+    while (3.6 s live on a Mac, 2026-12-28), and no Bridge has seen a save. Only the report can show the file: FL is
+    not asked to save a song with no changes, since nothing would show whether that save is still to come."""
     session, song = fl(by_app=by_app)
     a, b = song.project, song.elsewhere
     b.parent.mkdir()
@@ -683,25 +701,18 @@ def test_a_song_of_the_same_name_is_never_taken_for_the_last_one_while_fl_opens_
     flpkit.write_notes(b, [Note(key=MINE, start=0, length=1)], channel=0, pattern=1, mode="replace")
     if not first_look:
         assert [n.key for n in session.read_notes(TARGET)] == [60]
-    for opened, last in ((b, a), (a, b)):
+    for opened in (b, a):
         was = {path: path.read_bytes() for path in (a, b)}
         song.live = {**song.live, (1, 0): [flp.tool_note(note.record) for note in flp.read(opened).notes_in(1, 0)]}
         song.opened(opened, reported=False)
         next_run(session)
-        if by_app or ask in (ASKS["read"], ASKS["confirm"]):
+        if ask is ASKS["save"] and not by_app:
+            ask(session)  # it is as saved as it can be
+        else:
             with pytest.raises(errors.ToolError):
                 ask(session)
-            assert {path: path.read_bytes() for path in (a, b)} == was and song.edits == []
-            song.reports()
-        else:
-            if ask in (ASKS["replace"], ASKS["clear"]) and session.seen.notes(TARGET) is not None:
-                notes, sent = song.keys(), song.edits  # the model knows the last song's notes, not these
-                with pytest.raises(errors.WriteRejected, match="read the notes again first"):
-                    ask(session)
-                assert song.keys() == notes and song.edits == sent
-            else:
-                ask(session)
-            assert last.read_bytes() == was[last] and song.project == opened
+        assert {path: path.read_bytes() for path in (a, b)} == was and song.edits == [] and song.heard == 0
+        song.reports()
         next_run(session)
         assert [n.key for n in session.read_notes(TARGET)] == song.keys() == in_file(song)
         if by_app and opened == b:
@@ -724,6 +735,7 @@ def test_a_save_as_right_after_fls_own_save_is_not_hidden_by_it(fl, since, ask):
     the first file as the open song and wrote over the second."""
     session, song = fl()
     first = song.project
+    song.draw()
     asked = session.link.control.handlers["ctl.save"]
 
     def save(args):
@@ -842,6 +854,7 @@ def test_a_report_of_an_earlier_moment_is_waited_out(fl, monkeypatch, late):
 
 def test_fl_save_succeeds_only_when_fl_was_seen_to_write_the_song(fl):
     session, song = fl(loaded=False, by_app=False)
+    song.draw()
     session.save_project()
     assert session.require_saved()["path"] == str(song.project)
     session.link.control.handlers["ctl.save"] = lambda _: ControlResponse(id=1, ok=True, ret=True)  # and nothing more
@@ -868,6 +881,7 @@ def test_fl_is_not_asked_to_save_a_file_the_app_did_not_mean(fl, by_app, since, 
         was.append((files(song), song.changed))
 
     if late:
+        song.draw()  # so that there is something to save
         song.just_before = save_as  # in FL's turn just before the one that saves
     else:
         save_as()
@@ -903,7 +917,6 @@ def test_an_apps_song_is_never_saved_while_its_file_is_in_doubt(fl, ask):
 def test_saving_a_song_nothing_has_changed_succeeds_though_fl_writes_no_file(fl, loaded):
     """FL 26.1.6 and 26.2.3 wrote none for a song just opened (evidence of issue #471)."""
     session, song = fl(loaded=loaded, by_app=loaded)
-    song.writes_unchanged = False
     was = files(song)
     session.save_project()
     assert files(song) == was
@@ -928,7 +941,7 @@ def test_a_script_loaded_again_still_knows_the_open_file(fl, monkeypatch):
     session.require_saved()
     song.draw()
     song.save()
-    for name, value in {"_seen": None, "_clean": False}.items():
+    for name, value in {"_seen": None, "_steps": None, "_redrawn": False, "_clean": False}.items():
         monkeypatch.setattr(flmcp, name, value)
     load_script_again(monkeypatch, session)
     next_run(session)
