@@ -11,12 +11,12 @@ a case be started once more and pass, and only one case in all. Its result says 
 crash as "first", with what was seen of FL. The suite's rule is applied to it here again.
 
 Each FL version has MACHINES machines, and each of them runs its own share of the cases (SHARES) and no other. Everything
-about the installed files is asked of every machine.
+about the installed files is asked of every machine. That they were different machines shows in the ids AWS gave them.
 
-FL goes on running the controller script it loaded, whatever is put on the disk later. So the machine that runs SCRIPT_CASE
-also records what the running script said it was: the wheel's at a normal start, an older one beside the wheel's file, and the wheel's again
-once that same FL had loaded it. A script names itself by SCRIPT_BUILD, the SHA-256 of its own bytes with those 64
-characters set to 0.
+FL goes on running the controller script it loaded, whatever is put on the disk later. So every machine records what the
+running script said it was at its first normal start, which has to be the wheel's. The machine that runs SCRIPT_CASE also
+records an older one beside the wheel's file, and the wheel's again once that same FL had loaded it. A script names itself
+by SCRIPT_BUILD, the SHA-256 of its own bytes with those 64 characters set to 0.
 """
 import hashlib
 import json
@@ -35,13 +35,25 @@ SCRIPT_CASE = "old-controller-script-still-loaded"  # the one that records the s
 SCRIPT_MACHINE = CASES.index(SCRIPT_CASE) % MACHINES  # an error if the case is gone: then nothing would record them
 COPIES = ("tool", "cases")  # the engine as install.ps1 leaves it, and as the cases start it
 LOADS = ("start", "stale", "reload")
-SEEN = {"fl_pid": int, "controller_id": str, "script_ver": str, "disk_sha256": str}  # and script_build, null in older scripts
+SEEN = {"fl_pid": int, "controller_id": str, "script_ver": str, "script_build": str, "disk_sha256": str}
 # What an installer writes into dist-info itself.
 REWRITTEN = {"RECORD", "INSTALLER", "REQUESTED", "direct_url.json", "uv_cache.json", "uv_build.json"}
 
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def read(text):
+    """The JSON in this text. A name that stands twice in one object is an error: JSON would keep the last one only, so a
+    pass could hide a failure."""
+    def once(pairs):
+        names = [name for name, _ in pairs]
+        if twice := {name for name in names if names.count(name) > 1}:
+            raise ValueError(f"recorded twice: {', '.join(sorted(twice))}")
+        return dict(pairs)
+
+    return json.loads(text, object_pairs_hook=once)
 
 
 def packed(files):
@@ -74,13 +86,14 @@ def differences(have, want):
             yield f"{len(names)} engine files {what}: {', '.join(sorted(names)[:5])}"
 
 
-def running(seen, version, build, disk):
-    """What is wrong with the record of the controller scripts that FL ran."""
-    if not isinstance(seen, dict) or seen.keys() != set(LOADS):
-        yield f"the scripts FL ran at {', '.join(LOADS)} are not recorded"
+def running(seen, loads, version, build, disk):
+    """What is wrong with the record of the controller scripts that FL ran at these loads."""
+    if not isinstance(seen, dict) or seen.keys() != set(loads):
+        yield f"the record is not of the scripts FL ran at {', '.join(loads)}"
         return
     for when, one in seen.items():
-        if not (isinstance(one, dict) and "script_build" in one and all(type(one.get(k)) is t and one[k] for k, t in SEEN.items())):
+        if not (isinstance(one, dict) and one.keys() == SEEN.keys() and all(type(one[k]) is t and one[k] for k, t in SEEN.items())
+                and re.fullmatch("[0-9a-f]{64}", one["script_build"])):
             yield f"what FL ran at {when} is incomplete: {one}"
             return
         if one["disk_sha256"] != disk:
@@ -89,6 +102,8 @@ def running(seen, version, build, disk):
             yield f"at {when} FL ran controller {one['script_ver']}, not {version}"
         if when != "stale" and one["script_build"] != build:
             yield f"at {when} FL ran controller build {one['script_build']}, not {build}"
+    if "stale" not in loads:
+        return
     if seen["stale"]["script_build"] == build:
         yield "the stale script was the wheel's own, so nothing was tested"
     if seen["stale"]["fl_pid"] != seen["reload"]["fl_pid"]:
@@ -109,6 +124,15 @@ def problems(record, commit, wheel_file, bridge_file):
         found.append(f"another wheel was tested: {record['wheel_sha256']}")
     if record["bridge_sha256"] != bridge:
         found.append(f"another Bridge was tested: {record['bridge_sha256']}")
+    everything = len(CASES) * len(BUILDS)
+    for count in ("passed", "expected"):
+        if type(record.get(count)) is not int or record[count] != everything:
+            found.append(f"{count} is {record.get(count)!r}, not {everything}")
+    if record["machines"].keys() != BUILDS.keys():
+        found.append(f"tested on FL {', '.join(record['machines'])}, not on exactly {', '.join(BUILDS)}")
+    ids = [machine.get("machine_id") for machines in record["machines"].values() for machine in machines]
+    if not all(type(one) is str and one for one in ids) or len(set(ids)) != len(ids):
+        found.append(f"these are not the ids of {len(ids)} different machines: {ids}")
     for fl, build in BUILDS.items():
         machines = record["machines"].get(fl, [])
         if len(machines) != MACHINES:
@@ -116,15 +140,14 @@ def problems(record, commit, wheel_file, bridge_file):
             continue
         for n, (machine, share) in enumerate(zip(machines, SHARES)):
             where = f"FL {fl}, machine {n + 1}"
-            if machine["problem"]:
-                found.append(f"{where}: {machine['problem']}")
+            if machine.get("problem", "not recorded") is not None:
+                found.append(f"{where} had a problem: {machine.get('problem', 'not recorded')!r}")
             for key, want in (("fl_build", build), ("wheel_sha256", wheel), ("bridge_sha256", bridge),
                               ("controller_sha256", wheel_files[CONTROLLER])):
                 if machine.get(key) != want:
                     found.append(f"{where} had {key} {machine.get(key)}, not {want}")
-            if n == SCRIPT_MACHINE:
-                found += [f"{where}: {what}" for what in
-                          running(machine.get("controller_runtime"), version, script_build, wheel_files[CONTROLLER])]
+            found += [f"{where}: {what}" for what in running(
+                machine.get("controller_runtime"), LOADS if n == SCRIPT_MACHINE else LOADS[:1], version, script_build, wheel_files[CONTROLLER])]
             for copy in COPIES:
                 have = packed(machine.get("installed", {}).get(copy, {}))
                 found += [f"{where}, {copy} copy: {what}" for what in differences(have, wheel_files)]
@@ -153,4 +176,8 @@ def judge(record, commit, wheel_file, bridge_file):
 
 if __name__ == "__main__":
     record, commit, wheel_file, bridge_file = sys.argv[1:]
-    judge(json.loads(Path(record).read_text(encoding="utf-8")), commit, Path(wheel_file), Path(bridge_file))
+    try:
+        facts = read(Path(record).read_text(encoding="utf-8"))
+    except ValueError as error:
+        sys.exit(f"NOT PROVEN in real FL Studio:\n- {record} cannot be read: {error}")
+    judge(facts, commit, Path(wheel_file), Path(bridge_file))

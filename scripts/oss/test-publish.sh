@@ -94,13 +94,14 @@ for name, entries in [("wheel", [wheel]), ("sdist", [source]), ("both", [wheel, 
 
 tested = dict(wheel_sha256=wheel["digests"]["sha256"], bridge_sha256=hashlib.sha256(b"windows\n").hexdigest())
 seen = dict(script_ver="0.1", script_build=build, disk_sha256=packed[controller])
-runtime = dict(start=dict(seen, fl_pid=1, controller_id="a"), stale=dict(seen, fl_pid=2, controller_id="b", script_build="9" * 64),
+start = dict(start=dict(seen, fl_pid=1, controller_id="a"))
+runtime = dict(start, stale=dict(seen, fl_pid=2, controller_id="b", script_build="9" * 64),
                reload=dict(seen, fl_pid=2, controller_id="c"))
 installed = dict(packed, **{"fl-1.dist-info/RECORD": "e" * 64, "fl-1.dist-info/INSTALLER": "f" * 64})  # as uv leaves them
-good = dict(tested, suite_sha256="suite", source_commit=sys.argv[1], machines={
-    fl: [dict(tested, fl_build=build, controller_sha256=packed[controller], problem=None, installed=dict(tool=installed, cases=installed),
-              cases={case: dict(outcome="passed", detail="") for case in share}, **ran)
-         for share, ran in ((("saving", "old-controller-script-still-loaded"), dict(controller_runtime=runtime)), (("notes",), {}))]
+good = dict(tested, suite_sha256="suite", source_commit=sys.argv[1], passed=6, expected=6, machines={
+    fl: [dict(tested, machine_id=f"i-{fl}-{n}", fl_build=build, controller_sha256=packed[controller], problem=None, installed=dict(tool=installed, cases=installed),
+              cases={case: dict(outcome="passed", detail="") for case in share}, controller_runtime=ran)
+         for n, (share, ran) in enumerate(((("saving", "old-controller-script-still-loaded"), runtime), (("notes",), start)))]
     for fl, build in (("1.0", "1.0.0.10"), ("2.0", "2.0.0.20"))})
 
 
@@ -110,8 +111,8 @@ def record(name, change):
     Path("records", name).write_text(json.dumps(broken))
 
 
-def ran(name, when, **change):
-    record(f"record-{name}", lambda r, m: m["controller_runtime"][when].update(change))
+def ran(name, when, n=0, **change):
+    record(f"record-{name}", lambda r, m: r["machines"]["2.0"][n]["controller_runtime"][when].update(change))
 
 
 def same_wrong_file_everywhere(r, m):
@@ -153,12 +154,33 @@ record("record-other-fl-on-the-second-machine", lambda r, m: r["machines"]["2.0"
 record("record-file-changed-on-the-second-machine", lambda r, m: r["machines"]["2.0"][1]["installed"]["tool"].update({"fl_mcp/__init__.py": "0" * 64}))
 record("record-one-started-again-on-each-machine", lambda r, m: [next(iter(x["cases"].values())).update(
     first=["silent", packed[controller], tested["bridge_sha256"]]) for x in r["machines"]["2.0"]])
+record("record-extra-fl-with-a-failed-machine", lambda r, m: r["machines"].update({"3.0": [
+    dict(x, machine_id=f"i-3-{n}", problem="FL never opened") for n, x in enumerate(r["machines"]["2.0"])]}))
+record("record-extra-fl-without-machines", lambda r, m: r["machines"].update({"3.0": []}))
+record("record-one-machine-for-both-shares", lambda r, m: r["machines"]["2.0"][1].update(machine_id=m["machine_id"]))
+record("record-one-machine-for-both-fls", lambda r, m: m.update(machine_id=r["machines"]["1.0"][0]["machine_id"]))
+record("record-no-machine-id", lambda r, m: m.pop("machine_id"))
+for name, wrong in (("empty", ""), ("null", None), ("list", ["i-1"]), ("number", 7)):
+    record(f"record-machine-id-{name}", lambda r, m: m.update(machine_id=wrong))
+for name, wrong in (("empty", ""), ("false", False), ("zero", 0), ("list", [])):
+    record(f"record-machine-problem-{name}", lambda r, m: m.update(problem=wrong))
+record("record-machine-problem-missing", lambda r, m: m.pop("problem"))
+for count in ("passed", "expected"):
+    record(f"record-no-{count}", lambda r, m: r.pop(count))
+    for wrong in (0, 5, 7, "6", 6.0, None):
+        record(f"record-{count}-{wrong!r}", lambda r, m: r.update({count: wrong}))
 record("record-other-fl", lambda r, m: m.update(fl_build="2.0.0.19"))
 record("record-machine-problem", lambda r, m: m.update(problem="FL never opened"))
 record("record-same-wrong-file-everywhere", same_wrong_file_everywhere)
 record("record-other-controller", lambda r, m: m.update(controller_sha256="0" * 64))
 record("record-no-controller", lambda r, m: m.pop("controller_sha256"))
-record("record-no-runtime", lambda r, m: m.pop("controller_runtime"))
+for n in (0, 1):
+    record(f"record-no-runtime-{n}", lambda r, m: r["machines"]["2.0"][n].pop("controller_runtime"))
+record("record-three-loads-on-the-second-machine", lambda r, m: r["machines"]["2.0"][1].update(controller_runtime=runtime))
+record("record-only-a-start-on-the-first-machine", lambda r, m: m.update(controller_runtime=start))
+for name, change in (("old-script", dict(script_build="9" * 64)), ("script-without-build", dict(script_build=None)), ("other-version", dict(script_ver="0.0")),
+                     ("other-script-on-disk", dict(disk_sha256="0" * 64)), ("no-fl", dict(fl_pid=None)), ("something-more", dict(more=1))):
+    ran(f"{name}-on-the-second-machine", "start", 1, **change)
 for when in runtime:
     record(f"record-no-{when}", lambda r, m: m["controller_runtime"].pop(when))
     record(f"record-no-build-field-at-{when}", lambda r, m: m["controller_runtime"][when].pop("script_build"))
@@ -168,6 +190,8 @@ for when in runtime:
 for when in ("start", "reload"):
     ran(f"old-script-at-{when}", when, script_build="9" * 64)
     ran(f"script-without-build-at-{when}", when, script_build=None)
+for name, wrong in (("list", []), ("null", None), ("empty", ""), ("text", "older"), ("number", 9), ("capitals", "A" * 64), ("short", "9" * 63), ("line", "9" * 64 + "\n")):
+    ran(f"stale-build-{name}", "stale", script_build=wrong)
 ran("stale-was-the-wheels", "stale", script_build=build)
 ran("reload-in-another-fl", "reload", fl_pid=3)
 ran("reload-that-loaded-nothing", "reload", controller_id="b")
@@ -178,6 +202,22 @@ record("record-file-missing", lambda r, m: m["installed"]["cases"].pop("fl_mcp/_
 record("record-file-left-over", lambda r, m: m["installed"]["cases"].update({"fl_mcp/old.py": "0" * 64}))
 record("record-package-file-named-record", lambda r, m: m["installed"]["cases"].update({"fl_mcp/RECORD": "0" * 64}))
 record("record-old-suite", lambda r, m: r.update(suite_sha256="older"))
+
+
+def twice(name, first, then):
+    """The good record with this written before what it says. JSON's own rule would keep only the good one."""
+    text = json.dumps(good)
+    assert then in text
+    Path("records", f"record-{name}-twice").write_text(text.replace(then, f"{first}, {then}", 1))
+
+
+failed = json.dumps(dict(good["machines"]["2.0"][0], problem="FL never opened"))
+twice("case", '"saving": {"outcome": "failed", "detail": ""}', '"saving": {')
+twice("fl", f'"2.0": [{failed}]', '"2.0": [')
+twice("outcome", '"outcome": "failed"', '"outcome": "passed"')
+twice("problem", '"problem": "FL never opened"', '"problem": null')
+twice("machines", '"machines": {}', '"machines": {')
+Path("records/record-cut-short").write_text(json.dumps(good)[:-1])
 PY
 
 cat > bin/fake <<'SH'
