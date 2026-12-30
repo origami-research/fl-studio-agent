@@ -131,7 +131,7 @@ def _rename(session: FLSession, number: int, name: str) -> PatternInfo:
     _live_write(session, "patterns.setPatternName", [number, name])
     info = pattern_info(session, number)
     if info.name != name:
-        raise WriteRejected(f"FL Studio named pattern {number} {info.name!r}, not {name!r}.", fix="Rename it again.")
+        raise WriteRejected(f"FL Studio named pattern {number} {info.name!r}, not {name!r}.", "fl.patterns shows the names FL has.")
     return info
 
 
@@ -141,7 +141,7 @@ def new_pattern(session: FLSession, name: str, copy_of: PatternInfo | None = Non
     _live_write(session, "patterns.findFirstNextEmptyPat", [FFNEP_DONT_PROMPT_NAME])
     number = _live_int(session, "patterns.patternNumber")
     if not _live_read(session, "patterns.isPatternDefault", [number]):
-        raise WriteRejected(f"FL Studio selected pattern {number}, which is not empty.", fix="Try again.")
+        raise WriteRejected(f"FL Studio selected pattern {number}, which is not empty.", "fl.patterns shows the patterns FL has.")
     if copy_of is not None:
         source = check_pattern(session, copy_of)
         _live_write(session, "patterns.clonePattern", [source, number])
@@ -149,7 +149,7 @@ def new_pattern(session: FLSession, name: str, copy_of: PatternInfo | None = Non
         if _live_read(session, "patterns.isPatternDefault", [number]) or copied.beats != copy_of.beats:
             raise WriteRejected(
                 f"FL Studio did not confirm copying pattern {source} into pattern {number}.",
-                fix="Check fl.patterns and the destination notes before making another copy.", retryable=False,
+                "fl.patterns and the new pattern's notes show what was copied.",
             )
         session.copy_pattern_notes(source, number)
     else:
@@ -191,8 +191,11 @@ def require_record_question_off(version: tuple[int, int, int, int]) -> None:
     )
 
 
+RECORDING_FILTER = "This needs Automation ticked in FL's recording filter (right-click Record)."
+
+
 def _unconfirmed(detail: str) -> WriteRejected:
-    return WriteRejected(detail, fix="Check FL for partial changes before repeating the job.", retryable=False)
+    return WriteRejected(detail, "Part of the change may be in the song.")
 
 
 def _run_job(session: FLSession, spec: dict[str, object], seconds: float, what: str) -> dict[str, object]:
@@ -244,8 +247,7 @@ def placement_failed(recorded: list[int], problem: str) -> WriteRejected:
     """Never invite replay of a batch that may already have changed the playlist."""
     receipt = f"Already attempted bars {', '.join(map(str, recorded))}. " if recorded else ""
     return WriteRejected(
-        receipt + problem, fix="Check fl.playlist and FL for partial changes before placing any missing clips.",
-        retryable=False,
+        receipt + problem, "fl.playlist shows the clips fl knows of. FL can have others.",
     )
 
 
@@ -287,15 +289,14 @@ def place(session: FLSession, pattern: PatternTarget, bars: list[int]) -> list[P
                 session.unexpect_clip(clip)
                 raise WriteRejected(
                     f"FL Studio recorded nothing at bar {bar}, so it added no clip of {info.name} there.",
-                    fix="Place it again.",
+                    "fl.playlist shows the clips fl knows of.",
                 )
             new = _active_tracks(session, start + into, length, ppq) - before
             if not new:  # FL reports a clip only by playing its notes
                 raise WriteRejected(
                     f"FL Studio played no new clip of {info.name} at bar {bar}, so it is not confirmed there.",
-                    fix="Check that Automation is ticked in FL's recording filter (right-click Record) and "
-                    "that the pattern has notes. fl.playlist lists it with confirmed=False.",
-                    retryable=False,
+                    f"{RECORDING_FILTER} The pattern needs notes to be heard. fl.playlist lists the clip with "
+                    "confirmed=False.",
                 )
             clip.track = new.pop() if len(new) == 1 else None
             session.record_clip(clip, starts[bar])
@@ -412,7 +413,7 @@ def automate(
     if not recorded["events"]:
         if expected is not None:
             session.unexpect_clip(expected)
-        raise WriteRejected(f"FL Studio recorded none of the automation of {label}.", fix="Automate it again.")
+        raise WriteRejected(f"FL Studio recorded none of the automation of {label}.", RECORDING_FILTER)
     played = _run_job(
         session,
         {"mode": "play", "start": start, "length": round(beats * ppq), "target": target},
@@ -421,13 +422,13 @@ def automate(
     )
     rows = [list(r) for r in played.get("rows") or []]
     if len(rows) <= SKIP_FIRST_TICKS:
-        raise WriteRejected(f"FL Studio played none of the automation of {label} back.", fix="Automate it again.")
+        raise WriteRejected(f"FL Studio played none of the automation of {label} back.", RECORDING_FILTER)
     gaps = [int(g) for g in recorded.get("gaps") or []]
     worst = _sampled_error(rows, start, round(beats * ppq), ppq, points, gaps)
     if worst > AUTOMATION_TOLERANCE:
         raise WriteRejected(
             f"FL Studio plays the automation of {label} back up to {worst:.2f} away from the values asked for.",
-            fix="Check that Automation is ticked in FL's recording filter (right-click Record), then automate again.",
+            RECORDING_FILTER,
         )
     if session.first_clip_beat(number)[0] is None:  # FL played it back, so its clip is in the song
         info = pattern_info(session, number)

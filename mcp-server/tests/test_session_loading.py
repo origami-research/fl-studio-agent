@@ -455,7 +455,7 @@ def test_a_second_selected_channel_stops_the_load_before_the_file_is_sent(box):
 
     with pytest.raises(errors.ToolError, match=r"selected channels \[0, 3\]. Nothing was loaded") as raised:
         session.load_sound(0, COWBELL, "sample")
-    assert raised.value.retryable
+    assert not raised.value.retryable and raised.value.fix.startswith(errors.STOP)
     assert loads(spool) == []
     assert fl.channels[0]["name"] == "808 Kick"
 
@@ -470,7 +470,7 @@ def test_a_bridge_refusal_raises_in_plain_words(box):
     assert raised.value.message == (
         "FL Studio did not load 808 Cowbell.wav into channel 1. FL Studio refused it. Nothing was loaded."
     )
-    assert raised.value.retryable
+    assert not raised.value.retryable and raised.value.fix.startswith(errors.STOP)
 
 
 def test_an_fl_plugin_older_than_the_tool_says_to_update_it_not_to_retry(box, tmp_path):

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ from test_session_state import SNAPSHOT_PAYLOAD
 from test_song_change import OTHER_SONG, Wire
 
 import fl_mcp
-from fl_mcp import errors
+from fl_mcp import errors, sdk
 from fl_mcp.contract import FLLicense
 from fl_mcp.kernel.host import KernelHost
 from fl_mcp.kernel.launch import PosixLauncher, Workspace
@@ -199,7 +200,7 @@ def test_another_song_begins_its_own_count(fl):
 def test_notes_that_are_not_the_ones_read_stop_the_model_too():
     error = notes.roll_changed(Target(pattern=1, channel=0))
     assert not error.retryable
-    assert error.fix.startswith("Stop editing and tell the user.") and "For the next edit the user asks for" in error.fix
+    assert error.fix.startswith(errors.STOP) and "For the next edit the user asks for" in error.fix
 
 
 def test_a_song_change_is_not_something_to_run_again():
@@ -231,6 +232,39 @@ def test_no_error_offers_to_repeat_an_edit_whose_outcome_is_unknown():
     raised = _raised()
     assert any(again for _, _, again in raised), "the scan finds errors that may be retried"
     assert not [(where, text) for where, text, again in raised if again and any(u in text for u in UNCERTAIN)]
+
+
+INVITES = re.compile(r"\b(retry|(try|set|place|rename|route|automate|load|write) (it |them |the \w+ )?again)\b", re.I)
+
+
+def test_an_edit_fl_refused_or_did_not_confirm_is_never_offered_again():
+    """``WriteRejected`` takes no ``retryable``, so no caller can turn a refusal into an invitation."""
+    error = errors.WriteRejected("FL kept the old name.", "fl.patterns shows the names FL has.")
+    assert not error.retryable and error.fix == f"{errors.STOP} fl.patterns shows the names FL has."
+    with pytest.raises(TypeError):
+        errors.WriteRejected("FL kept the old name.", "", retryable=True)
+
+    texts = []
+    for path in sorted(Path(fl_mcp.__file__).parent.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) == "WriteRejected":
+                text = " ".join(n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str))
+                texts.append((f"{path.name}:{node.lineno}", text))
+    assert len(texts) > 20, "the scan finds the refusals"
+    assert not [(where, text) for where, text in texts if INVITES.search(text)]
+
+
+def test_a_mistake_in_the_code_is_corrected_without_repeating_what_fl_took(fl):
+    """The pair of the refusals above: an unknown channel is refused before anything is sent for it."""
+    fl.wire.handlers["state.snapshot"] = lambda _: SNAPSHOT_PAYLOAD
+    refused(fl, "fl.set_tempo(130)\nfl.channel('Nope').set_levels(volume=0.5)", "No channel matching 'Nope'")
+    ok(fl, "fl.set_tempo(131)")
+    assert fl.wire.edits == [130, 131]
+
+
+def test_the_sdk_says_what_an_edit_and_a_listen_reach():
+    assert "an edit is heard at every bar it is placed at" in " ".join(sdk.Pattern.__doc__.split())
+    assert "attach=True" in sdk.FL.listen.__doc__
 
 
 @pytest.mark.parametrize("error", [errors.note_plane_unavailable(7, 10),

@@ -444,8 +444,15 @@ def test_levels_live_partial_failure_raises_and_never_falls_through(monkeypatch,
     )
     session, _ = make_session(control=control, project=tmp_path / "agent.flp")
 
-    with pytest.raises(WriteRejected, match="KEPT: volume"):
+    with pytest.raises(errors.ToolError, match="kept: volume") as failure:
         session.set_channel_levels(2, volume=0.6, pan=-0.3)
+    assert not failure.value.retryable and failure.value.fix.startswith(errors.STOP)
+
+    control.handlers["channels.setChannelPan"] = lambda args: UNSAFE
+    with pytest.raises(errors.ToolError, match="kept: volume") as busy:
+        session.set_channel_levels(2, volume=0.6, pan=-0.3)
+    assert not busy.value.retryable, "asking for the whole call again would set the volume twice"
+    assert "Leave out what is already changed." in busy.value.fix
 
 
 def test_levels_never_rewrite_the_song_when_fl_does_not_answer(monkeypatch, tmp_path):

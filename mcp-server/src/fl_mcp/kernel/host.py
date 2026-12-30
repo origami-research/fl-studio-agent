@@ -549,8 +549,8 @@ class KernelHost:
             outcome="kernel_lost",
             stdout="",
             traceback=f"The kernel process {what_happened}. The next run starts fresh. Variables and output "
-            "were lost. Workspace files and changes in FL can remain. Check actions and the current state "
-            f"before repeating an edit.{kernel.stderr_note()}",
+            "were lost. Workspace files and changes in FL can remain, also ones actions does not list. Do not "
+            f"repeat an edit without reading the song first.{kernel.stderr_note()}",
             actions=[],
         )
 

@@ -297,8 +297,9 @@ def test_a_refused_level_says_the_send_itself_landed():
     session, control = session_with(mixer)
     control.handlers["mixer.setRouteToLevel"] = lambda args: refused("TypeError: bad level")
 
-    with pytest.raises(WriteRejected, match="turned on the send from mixer track 2 to the master but did not"):
+    with pytest.raises(errors.ToolError, match="kept: the send from mixer track 2 to the master is on") as failure:
         session.set_send(2, 0, on=True, level=0.5)
+    assert not failure.value.retryable and errors.STOP in failure.value.fix
     assert mixer.sends[(2, 0)] is True
 
 
@@ -350,8 +351,9 @@ def test_a_refused_pan_says_the_volume_landed():
     session, control = session_with(mixer)
     control.handlers["mixer.setTrackPan"] = lambda args: refused("TypeError: bad pan")
 
-    with pytest.raises(WriteRejected, match="set mixer track 4's volume but not its pan"):
+    with pytest.raises(errors.ToolError, match=r"Stopped at mixer track 4's pan.*kept: volume") as failure:
         session.set_mixer_levels(4, volume=0.5, pan=0.3)
+    assert not failure.value.retryable and errors.STOP in failure.value.fix
     assert mixer.volumes[4] == 0.5
 
 

@@ -263,7 +263,7 @@ class ControlBroker:
                 "kind": "error",
                 "category": "fl_api_error",
                 "message": f"{type(exc).__name__}: {exc}",
-                "fix": "Check the song before repeating any edit.",
+                "fix": errors.IF_AN_EDIT,
                 "retryable": False,
             }
 

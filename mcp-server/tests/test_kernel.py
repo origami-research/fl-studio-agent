@@ -208,7 +208,7 @@ def test_os_exit_loses_the_kernel_and_the_next_run_starts_fresh(host):
     lost = host.run("import os\nfl.set_tempo(122)\nos._exit(4)")
     assert lost.outcome == "kernel_lost"
     assert "exited with code 4" in lost.traceback
-    assert "Check actions" in lost.traceback and lost.actions == ["Set tempo to 122 BPM"]
+    assert "Do not repeat an edit without reading the song first" in lost.traceback and lost.actions == ["Set tempo to 122 BPM"]
     fresh = host.run("kept")
     assert fresh.outcome == "error" and "NameError" in fresh.traceback
     assert host.run("fl.tempo").result == "122.0"
@@ -569,7 +569,7 @@ def test_unconfirmed_edit_does_not_recommend_replacing_the_roll(host, session):
     result = host.run("fl.pattern().track('Kick').write([Note(36, 0, 1)])")
     assert result.outcome == "error" and not result.actions
     assert "17" in result.traceback and "confirm" in result.traceback
-    assert "check" in result.traceback.lower() and "replace" not in result.traceback
+    assert errors.IF_AN_EDIT in result.traceback and "replace" not in result.traceback
     assert host.run("fl.pattern().track('Kick').notes()").result == "[]"
 
 

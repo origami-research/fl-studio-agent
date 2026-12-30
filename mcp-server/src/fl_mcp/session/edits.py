@@ -39,7 +39,18 @@ class Edit:
     id: int
     outcome: Literal["applied", "none", "unknown"]
     why: str = ""  # for the user, when it was not applied
-    fix: str = "Retry."
+    cause: errors.ToolError | None = None  # of ``none``, when the controller did not get or did not take the request
+
+    def not_done(self, so: str) -> errors.ToolError:
+        """The error of a ``none``. Only its cause can say that nothing was sent, or that FL was busy, and so
+        that the edit can be asked for again. Anything else is FL's refusal."""
+        if self.cause is None:
+            return errors.WriteRejected(so, "For the next edit the user asks for, read the song again first.")
+        # The Bridge's records show that it did not run, which a lost answer alone could not say.
+        fix = self.cause.fix.replace(errors.IF_AN_EDIT, f"{errors.STOP} Do not repeat this edit.")
+        return errors.ToolError(
+            self.cause.category, so, fix, retryable=self.cause.retryable, refused=self.cause.refused
+        )
 
 
 def run_edit(
@@ -80,16 +91,20 @@ def _run(session: FLSession, op: SpoolOp, args: dict[str, Any], timeout: float, 
         text_hash = transport.offer(command)
     except CarrierUnavailable as exc:
         log.warning("%s %d was not offered: %s", op, command.id, exc)
-        return Edit(command.id, "none", "FL Studio could not be reached.", "Check that FL Studio is running, then retry.")
+        cause = errors.NotePlaneUnavailable("FL Studio could not be reached.", "Check that FL Studio is running, then retry.")
+        return Edit(command.id, "none", cause.message, cause)
     ran: bool | None = None  # None: nobody said whether the Bridge ran it
-    why, fix = "", "Retry."
+    why, cause = "", None
     try:
         reply = session.link.request("ctl.edit", [command.id, text_hash, target], timeout=timeout)
     except errors.ToolError as exc:
-        why, fix = exc.message, exc.fix
+        why, cause = exc.message, exc
     else:
         if reply.ok and isinstance(reply.ret, dict):
             ran, why = reply.ret.get("ran"), f"{reply.ret.get('why') or 'FL Studio did not say why'}."
+        elif errors.is_operation_unsafe(reply.err or ""):  # FL was busy and the script did nothing
+            cause = errors.operation_unsafe("ctl.edit")
+            ran, why = False, cause.message
         else:  # raised before the script asked the Bridge to run anything
             ran, why = False, f"FL Studio answered: {reply.err or 'no detail'}."
     try:
@@ -105,7 +120,7 @@ def _run(session: FLSession, op: SpoolOp, args: dict[str, Any], timeout: float, 
         return Edit(command.id, "unknown", "FL Studio left no readable record of this edit.")
     if receipt is None:
         if ran is False:
-            return Edit(command.id, "none", why, fix)
+            return Edit(command.id, "none", why, cause)
         return Edit(command.id, "unknown", "FL Studio left no record of this edit.")
     ours = (
         (receipt.id, receipt.op, receipt.request_id, receipt.project_epoch)

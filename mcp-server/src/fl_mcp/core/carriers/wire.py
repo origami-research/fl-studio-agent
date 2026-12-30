@@ -36,6 +36,7 @@ from typing import Any, Protocol
 from pydantic import ValidationError
 
 from fl_mcp.errors import (
+    IF_AN_EDIT,
     ToolError,
     control_outcome_unknown,
     control_plane_busy,
@@ -224,7 +225,7 @@ class MidiControl:
             except PortFailed as exc:
                 raise ToolError(
                     "control_plane_unavailable", "The MIDI port failed during transmission.",
-                    "Reconnect and check the song before repeating any change.",
+                    f"Reconnect. {IF_AN_EDIT}",
                 ) from exc
             finally:
                 if not sent:
@@ -252,7 +253,7 @@ class MidiControl:
         raise ToolError(
             "control_plane_unavailable",
             "FL Studio answered earlier but this request timed out.",
-            "Close any open dialog and check the song before repeating a change.",
+            f"Close any open dialog. {IF_AN_EDIT}",
         )
 
     # -- the serialized round trip ----------------------------------------------

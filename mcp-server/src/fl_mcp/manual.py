@@ -176,7 +176,7 @@ SESSION = f"""fl.scene() summarizes the song.
 Note uses MIDI keys, beats and 0..1 velocity and pan. Fresh notes reset fine pitch.
 Use p.edit() as a context manager for field edits. On t = p.track(channel), t.write(notes) adds and t.write(notes, mode="replace") replaces.
 Meters and renders play in real time. FL may refuse calls near timeout.
-Edits can persist after errors. Check actions and the target before retrying."""
+Edits can persist after errors. actions lists only what FL confirmed, so an edit missing there may still be in the song."""
 
 NO_SESSION = """No FL session or library. Actions stay empty. fl.search_sfx(query) finds online effects.
 Workspace audio via fl.read_wav, fl.sample, fl.preview_samples, fl.collect_samples(samples),

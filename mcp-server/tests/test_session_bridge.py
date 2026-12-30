@@ -39,8 +39,9 @@ from session_fakes import (
 from fl_mcp import errors, flp, sdk
 from fl_mcp.actions import ActionLog
 from fl_mcp.contract import FLLicense
+from fl_mcp.core.carriers import CarrierUnavailable
 from fl_mcp.core.carriers import spool as spool_mod
-from fl_mcp.schemas import BRIDGE_PROTO, Note, SpoolResponse, Target
+from fl_mcp.schemas import BRIDGE_PROTO, ControlResponse, Note, SpoolResponse, Target
 from fl_mcp.session import FLSession, WriteRejected, edits
 from fl_mcp.session import notes as notes_mod
 from fl_mcp.session.detect import (
@@ -626,7 +627,7 @@ def test_an_edit_that_would_land_elsewhere_never_runs(
     with pytest.raises(errors.WriteRejected, match=f"No notes were written to pattern 1, channel 0.*{moved}") as refusal:
         session.write_notes(TARGET, NOTES, mode)
 
-    assert refusal.value.retryable is True
+    assert not refusal.value.retryable and refusal.value.fix.startswith(errors.STOP)
     assert [op for op, _ in song.sent] == ["ping"] and song.steps == []
     assert session.all_notes() == before == {(1, 0): [flp.tool_note(n.record) for n in song.live]}
 
@@ -676,6 +677,38 @@ def test_a_closed_piano_roll_is_left_alone_and_a_failed_close_still_writes(
     assert [op for op, _ in spool.sent][-1] == "add_notes"
 
 
+@pytest.mark.parametrize("fault, again", [("never sent", True), ("FL busy", True), ("refused", False), ("lost", False)])
+def test_only_an_edit_fl_certainly_did_not_get_is_offered_again(monkeypatch, tmp_path, bridge_env, fault, again):
+    """ENGINE-MODEL-EVIDENCE: a refusal or a lost answer stops the edit, however little it seems to have done."""
+    control = selected_channel_control(0)
+    refused = SpoolResponse(id=0, ok=False, op="add_notes", err="no piano roll")
+    spool = FakeSpool(responses={**WRITES_OK, **({"add_notes": refused} if fault == "refused" else {})})
+    session, _ = make_session(control=control, transport=spool, project=project_flp(monkeypatch, tmp_path))
+    if fault == "never sent":
+        def unsendable(command):
+            raise CarrierUnavailable("no settings folder")
+
+        spool.offer = unsendable
+    elif fault == "FL busy":
+        control.handlers["ctl.edit"] = lambda args: ControlResponse(
+            id=1, ok=False, err="RuntimeError: Operation unsafe at current time"
+        )
+    elif fault == "lost":
+        def lost(args):
+            control._script("ctl.edit", args)
+            raise errors.control_outcome_unknown()
+
+        control.handlers["ctl.edit"] = lost
+
+    with pytest.raises(errors.ToolError) as failure:
+        session.write_notes(TARGET, NOTES, "merge")
+
+    assert failure.value.retryable is again
+    assert (errors.STOP in failure.value.fix) is not again
+    sent = [op for op, _ in spool.sent if op != "ping"]
+    assert sent == ([] if again else ["add_notes"]), "and what FL got, it got once"
+
+
 def test_mismatched_target_selects_and_verifies_before_bridge_write(
     monkeypatch, tmp_path, bridge_env
 ):
@@ -707,7 +740,7 @@ def test_mismatched_target_selects_and_verifies_before_bridge_write(
 def test_channel_selection_readback_mismatch_refuses_before_bridge_command(
     monkeypatch, tmp_path, bridge_env
 ):
-    """A failed selection readback is retryable and can never write the wrong roll."""
+    """FL kept another channel selected: that is a refusal, and it can never write the wrong roll."""
     project = project_flp(monkeypatch, tmp_path)
     control = FakeControl(
         hello=HELLO,
@@ -723,7 +756,7 @@ def test_channel_selection_readback_mismatch_refuses_before_bridge_command(
     with pytest.raises(WriteRejected, match=r"No notes were written.*selected channels \[3\]") as excinfo:
         session.write_notes(TARGET, NOTES, "merge")
 
-    assert excinfo.value.retryable is True
+    assert not excinfo.value.retryable and excinfo.value.fix.startswith(errors.STOP)
     assert spool.sent == [("ping", {})]
 
 

@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar
 
-from fl_mcp.errors import ToolError
+from fl_mcp.errors import IF_AN_EDIT, ToolError
 
 # Windows refused a reader for 11 ms at most while the Bridge replaced its heartbeat.
 BUSY_SECONDS = 0.5
@@ -36,7 +36,7 @@ class Unreadable(ToolError):
         super().__init__(
             "internal_error",
             f"Could not use {path}: {reason}. Nothing was assumed about what it holds.",
-            "Try again. If an edit was running, check what changed before repeating it. "
+            f"{IF_AN_EDIT} Otherwise try again. "
             "If this stays, close FL Studio and delete that file.",
         )
 

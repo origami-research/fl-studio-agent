@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 FPN_PRESET = 6
 # How many presets an unmatched name lists back.
 LISTED_PRESETS = 20
-RESELECT = "Read fl.channels and select the channel again. Check its current sound before changing it."
+RESELECT = "For the next edit the user asks for, read fl.channels and check the channel's current sound first."
 
 
 def _channel_name(session: FLSession, target: ChannelTarget) -> str:
@@ -99,7 +99,7 @@ def _step(session: FLSession, channel: int, steps: int, *, taken: int = 0) -> st
     except errors.ToolError as exc:
         raise WriteRejected(
             f"Could not confirm channel {channel}'s preset after {taken} of {total} steps. {exc.message}",
-            fix=RESELECT, retryable=False,
+            RESELECT,
         ) from exc
 
 
@@ -127,13 +127,13 @@ def set_preset(session: FLSession, target: ChannelTarget, preset: int | str) -> 
         if place is None:
             raise WriteRejected(
                 f"Channel {channel}'s name {shown!r} does not tell which of its presets is active after one step.",
-                fix=RESELECT, retryable=False,
+                RESELECT,
             )
     if place != index:
         shown = _step(session, channel, index - place, taken=taken)
     if shown != wanted:
         raise WriteRejected(
             f"Channel {channel} now shows the preset {shown!r}, not {wanted!r}.",
-            fix=RESELECT, retryable=False,
+            RESELECT,
         )
     return ChannelPreset(channel=channel, index=index, name=shown)

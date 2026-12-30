@@ -170,8 +170,7 @@ def saved_roll(session: FLSession, target: Target) -> Roll:
 def _not_in_file(so: str) -> WriteRejected:
     return WriteRejected(
         f"FL Studio has changes that are not in the song's file yet. {so}",
-        fix="The user saves the song in FL Studio. Then read the notes again before replacing them.",
-        retryable=False,
+        "The user saves the song in FL Studio. Then read the notes again before replacing them.",
     )
 
 
@@ -285,15 +284,14 @@ def _before_write(
 
 
 # The notes are not the ones the model read, and someone else may have changed them.
-NOTES_CHANGED = "Stop editing and tell the user. For the next edit the user asks for, read the notes again first."
+NOTES_CHANGED = "For the next edit the user asks for, read the notes again first."
 
 
 def roll_changed(target: Target) -> WriteRejected:
     return WriteRejected(
         f"The original note roll changed or is unreadable in pattern {target.pattern}, "
         f"channel {target.channel}. No replacement was sent.",
-        fix=NOTES_CHANGED,
-        retryable=False,
+        NOTES_CHANGED,
     )
 
 
@@ -517,15 +515,11 @@ def _not_written(session: FLSession, target: Target, edit: Edit, saved: SavedAs 
         if saved is not None and not clean:
             return _not_in_file(f"No notes were written to {where}. {edit.why}")
         if saved is not None and _saved_as(session) != saved:
-            return WriteRejected(
-                f"No notes were written to {where}. {edit.why}",
-                fix=NOTES_CHANGED, retryable=False,
-            )
-        return WriteRejected(f"No notes were written to {where}. {edit.why}", fix=edit.fix)
+            return WriteRejected(f"No notes were written to {where}. {edit.why}", NOTES_CHANGED)
+        return edit.not_done(f"No notes were written to {where}. {edit.why}")
     return WriteRejected(
         f"The notes may have been written to {where}. {edit.why}",
-        fix="Ask the user to look at the notes there in FL Studio. Do not repeat the edit before that.",
-        retryable=False,
+        "They can look at the notes there in FL Studio. Do not repeat the edit.",
     )
 
 
@@ -542,7 +536,7 @@ def _with_settings(before: Sequence[Note], note: Note) -> Note:
     plain = Note(**{name: getattr(note, name) for name in Note.model_fields})
     if isinstance(note, EditedNote):
         if note.index >= len(before) or before[note.index] != note.original:
-            raise WriteRejected("The original note changed.", fix=NOTES_CHANGED, retryable=False)
+            raise WriteRejected("The original note changed.", NOTES_CHANGED)
         plain._record = before[note.index]._record
     return plain
 
@@ -588,6 +582,5 @@ def _verify_roll(
     wanted = "the requested notes" if added else "an empty roll"
     raise WriteRejected(
         f"FL's save did not confirm {wanted} in pattern {target.pattern}, channel {target.channel}.",
-        fix=f"Check fl.pattern({target.pattern}).track({target.channel}).notes() before editing again.",
-        retryable=False,
+        f"fl.pattern({target.pattern}).track({target.channel}).notes() shows what FL has.",
     )

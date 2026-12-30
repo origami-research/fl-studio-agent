@@ -19,7 +19,7 @@ from fl_mcp.core.carriers.spool import (
     SpoolUnavailable,
     spool_roots,
 )
-from fl_mcp.errors import ToolError
+from fl_mcp.errors import IF_AN_EDIT, ToolError
 from fl_mcp.schemas import SpoolCommand
 
 
@@ -119,7 +119,7 @@ def test_timeout_cancels_the_command_then_raises(tmp_path):
 
     assert excinfo.value.category == "note_plane_unavailable"
     assert excinfo.value.retryable is False
-    assert "confirm" in excinfo.value.message and "Check what changed" in excinfo.value.fix
+    assert "confirm" in excinfo.value.message and IF_AN_EDIT in excinfo.value.fix
     # A late manual trigger must find a tombstone, not the command: the tool
     # already reported this write as failed.
     on_disk = shared_file.read_object(root / "commands" / f"{CMD.id:06d}.json")

@@ -343,7 +343,7 @@ def test_a_job_whose_status_fl_stops_answering_is_cancelled(song):
 
     with pytest.raises(WriteRejected, match="stopped answering during") as failure:
         session.place("Chorus", [5])
-    assert not failure.value.retryable and "partial changes" in failure.value.fix
+    assert not failure.value.retryable and "may be in the song" in failure.value.fix
     assert [op for op, _ in control.calls].count("ctl.cancel") == 1
 
 

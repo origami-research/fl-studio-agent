@@ -110,7 +110,7 @@ A channel's piano roll in this pattern: the channel as for fl.channel.
 
 ### `track.write(notes: Sequence[NoteInput], mode: NoteWriteMode = 'merge') -> WriteResult`
 
-Write to this channel in this pattern. "merge" adds notes. "replace" replaces only this roll.
+Write to this channel in this pattern, for every clip of it. "merge" adds notes. "replace" replaces only this roll.
 
 "replace" with notes read from this roll keeps what Note has no field for: slides,
 portamento, mute, fine pitch, release, filter and repeats. FL renumbers note groups. A
@@ -713,6 +713,8 @@ Fields: track: int | None, start: float, length: float, pattern: int | None, cha
 ### `Pattern`
 
 One of FL's patterns: fl.pattern(...), fl.new_pattern(...), or an item of fl.patterns.
+All its clips play the same notes, so an edit is heard at every bar it is placed at. For one
+place only, edit a copy (fl.new_pattern(name, copy_of=...)).
 Its number, name and beats are as FL reported them when you got it. After a rename,
 use the returned pattern or choose it again from fl.patterns.
 

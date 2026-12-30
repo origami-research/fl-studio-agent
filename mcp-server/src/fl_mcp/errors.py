@@ -5,11 +5,11 @@ act on it instead of retrying blindly:
 
     { "error": "note_plane_unavailable",
       "message": "FL Studio did not confirm the edit within 10s.",
-      "fix": "Check what changed before repeating an edit.",
+      "fix": "Stop editing and tell the user. The edit may be in the song.",
       "retryable": false }
 
 ``retryable`` promises that FL changed nothing, or that asking again ends in the same state. A call
-whose outcome is unknown is never retryable.
+whose outcome is unknown is never retryable, and neither is an edit FL refused (``WriteRejected``).
 
 An error raised in a run cell reaches the model as the traceback's last lines,
 ``ToolError: <message>`` then ``Fix: <fix>`` (``ToolError.__str__``).
@@ -98,11 +98,17 @@ class NotePlaneUnavailable(ToolError):
         super().__init__("note_plane_unavailable", message, fix, retryable=retryable)
 
 
-class WriteRejected(ToolError):
-    """A backend took the call but did not CONFIRM the requested state."""
+STOP = "Stop editing and tell the user."
+# For a failure that can be a read's or an edit's.
+IF_AN_EDIT = f"If this was an edit, it may be in the song. {STOP} Do not repeat it."
 
-    def __init__(self, message: str, fix: str, *, retryable: bool = True) -> None:
-        super().__init__("fl_api_error", message, fix, retryable=retryable)
+
+class WriteRejected(ToolError):
+    """FL refused an edit or did not confirm it, so it is never retryable and always says to stop.
+    ``then`` says what shows the song as it is, or what the user can do."""
+
+    def __init__(self, message: str, then: str) -> None:
+        super().__init__("fl_api_error", message, f"{STOP} {then}")
 
 
 def unsaved_in_trial(undone: str) -> ToolError:
@@ -135,8 +141,9 @@ def other_file_open(so: str, *, trial: bool, by_app: bool) -> ToolError:
 
 def partly_done(exc: ToolError, at: str, done: list[str]) -> ToolError:
     """The failure of a call that changes several things in turn, naming what it changed before."""
+    fix = f"{exc.fix} Leave out what is already changed." if exc.retryable else exc.fix
     return ToolError(
-        exc.category, f"Stopped at {at}. Already changed, and kept: {', '.join(done)}. {exc.message}", exc.fix,
+        exc.category, f"Stopped at {at}. Already changed, and kept: {', '.join(done)}. {exc.message}", fix,
         retryable=False, candidates=exc.candidates,
     )
 
@@ -158,7 +165,7 @@ def song_changed(so: str) -> ToolError:
         "operation_unsafe",
         f"{so} The song changed in FL Studio since fl last looked, and fl has no record of making that change. fl "
         "cannot tell what changed. Changes fl made earlier may still be in the song.",
-        "Stop editing and tell the user. Do not repeat this edit or reverse earlier ones: to take a change back, the "
+        f"{STOP} Do not repeat this edit or reverse earlier ones: to take a change back, the "
         "user presses Undo in FL Studio. For the next edit the user asks for, read the song again first.",
         refused="song_changed",
     )
@@ -185,7 +192,7 @@ def note_plane_unavailable(command_id: int, timeout: float) -> ToolError:
     return ToolError(
         "note_plane_unavailable",
         f"FL Studio did not confirm command {command_id} within {timeout:g}s. It may still take effect.",
-        "Wait for FL to respond. Check what changed before repeating an edit.",
+        f"Wait for FL to respond. {IF_AN_EDIT}",
     )
 
 
@@ -203,7 +210,7 @@ def control_plane_unavailable(op: str, timeout: float) -> ToolError:
         "FL Studio did not answer in time.",
         # FL sometimes starts without ever running the controller script; only another start cures that.
         f"If FL is still starting, wait and retry. {WAKE_CONTROLLER} If FL still does not answer, save the song in FL "
-        "and restart FL. Check what changed before repeating an edit.",
+        f"and restart FL. {IF_AN_EDIT}",
     )
 
 
@@ -226,7 +233,7 @@ def control_outcome_unknown() -> ToolError:
     return ToolError(
         "control_plane_unavailable",
         "FL Studio did not confirm the result. A change may still take effect.",
-        "Wait for FL Studio to respond. Retry reads. Check the song before repeating any edit.",
+        f"Wait for FL Studio to respond. Retry reads. {IF_AN_EDIT}",
     )
 
 
@@ -343,7 +350,7 @@ def fl_api_error(op: str, detail: str) -> ToolError:
     return ToolError(
         "fl_api_error",
         f"'{op}' failed inside FL Studio: {detail}",
-        "Check the target and arguments. If editing, inspect what changed before trying again.",
+        f"Check the target and arguments. {IF_AN_EDIT}",
     )
 
 

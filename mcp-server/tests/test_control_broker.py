@@ -27,7 +27,7 @@ from fl_mcp.core.carriers.control_broker import (
     ControlBroker,
     broker_version,
 )
-from fl_mcp.errors import ToolError
+from fl_mcp.errors import IF_AN_EDIT, ToolError
 from fl_mcp.platform import BrokerEndpoint
 from fl_mcp.schemas import ControlResponse
 
@@ -372,7 +372,7 @@ def test_lost_or_invalid_broker_reply_never_authorizes_a_retry(monkeypatch, tmp_
         control.send_request("ctl.bound", ["a" * 32, "e" * 32, "general.undoUp", []])
     assert sock.closed and len(sock.sent) == 1
     assert refused.value.category == "control_plane_unavailable"
-    assert not refused.value.retryable and "Check the song" in refused.value.fix
+    assert not refused.value.retryable and IF_AN_EDIT in refused.value.fix
 
 
 @pytest.mark.parametrize("line", ["", "pid=0\n", "pid=-3\n", "pid=True\n"])

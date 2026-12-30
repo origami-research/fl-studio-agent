@@ -66,7 +66,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 NOTHING_LOADED = "Nothing was loaded."
-CHECK_BEFORE_LOADING = "Check fl.channels, fl.mixer and fl.playlist before loading or adding anything again."
+CHECK_BEFORE_LOADING = "Check fl.channels, fl.mixer and fl.playlist before loading or adding anything else."
 # channels.getChannelType's answer for a sampler (FL's CT_Sampler).
 CT_SAMPLER = 0
 # FL's stock sampler channel preset, under Data/Patches: loading it makes a channel a sampler.
@@ -140,7 +140,7 @@ def _send_load(
     """One load_in_channel into ``channel``, or load_audio_clip where the playlist is selected from ``start``."""
     edit = run_edit(session, op, {"path": str(path)}, channel=channel, start=start, timeout=LOAD_TIMEOUT_SECONDS)
     if edit.outcome == "none":
-        raise WriteRejected(f"FL Studio did not load {path.name} {where}. {edit.why} {NOTHING_LOADED}", fix=edit.fix)
+        raise edit.not_done(f"FL Studio did not load {path.name} {where}. {edit.why} {NOTHING_LOADED}")
     if edit.outcome == "unknown":
         raise _unconfirmed(f"FL Studio may have loaded {path.name} {where}. {edit.why}")
 
@@ -155,7 +155,7 @@ def _may_have_loaded(path: Path, where: str) -> Iterator[None]:
 
 
 def _unconfirmed(message: str) -> WriteRejected:
-    return WriteRejected(message, fix=CHECK_BEFORE_LOADING, retryable=False)
+    return WriteRejected(message, CHECK_BEFORE_LOADING)
 
 
 # The " #2" FL numbers a channel name with when another channel has that name.
@@ -395,11 +395,11 @@ def add_channel(session: FLSession, sound: str, audio: bytes | None = None) -> C
     except errors.ToolError as exc:
         raise WriteRejected(
             f"FL Studio added channel {channel} but did not confirm loading {PurePosixPath(sound).name}. {exc.message}",
-            fix="Check fl.channels and the new channel's sound before adding another.", retryable=False,
+            CHECK_BEFORE_LOADING,
         ) from exc
     raise WriteRejected(
         f"FL Studio did not make channel {channel} a sampler. The new channel plays nothing.",
-        fix="Check fl.channels before adding another.", retryable=False,
+        CHECK_BEFORE_LOADING,
     )
 
 
@@ -428,7 +428,7 @@ def name_channel(session: FLSession, channel: int, name: str) -> str:
     if now != name:
         raise WriteRejected(
             f"Channel {channel} is named {now!r} after naming it {name!r}, so FL did not confirm the name.",
-            fix="Read fl.channels and retry.",
+            "fl.channels shows the names FL has.",
         )
     return now
 

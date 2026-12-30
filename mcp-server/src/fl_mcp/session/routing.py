@@ -69,6 +69,9 @@ def _require_slot(session: FLSession, call: str, track: int, slot: int) -> None:
         )
 
 
+MIXER = "fl.mixer shows what FL has."
+
+
 def route_channel(session: FLSession, channel: int, mixer_track: int) -> ChannelRoute:
     """Send a channel's sound to ``mixer_track`` and return the track FL now routes it to."""
     _require_mixer_track(session, "Channel.route", mixer_track)
@@ -77,7 +80,7 @@ def route_channel(session: FLSession, channel: int, mixer_track: int) -> Channel
     if confirmed != mixer_track:
         raise WriteRejected(
             f"FL Studio routes channel {channel} to {_where(confirmed)}, not {_where(mixer_track)}.",
-            fix="Route it again; if FL keeps the old track, pick another mixer track.",
+            MIXER,
         )
     return ChannelRoute(channel=channel, mixer_track=confirmed)
 
@@ -102,11 +105,8 @@ def set_send(
         try:
             _live_write(session, "mixer.setRouteToLevel", [source, target, level])
         except errors.ToolError as exc:
-            raise WriteRejected(
-                f"FL Studio turned {'on' if on else 'off'} the send from {_where(source)} to "
-                f"{_where(target)} but did not take its level: {exc.message}",
-                fix="Set the level again; the send keeps the state FL already took.",
-            ) from exc
+            switched = f"the send from {_where(source)} to {_where(target)} is {'on' if on else 'off'}"
+            raise errors.partly_done(exc, "its level", [switched]) from exc
     # A send that is off has no level: FL answers getRouteToLevel "Index out of range" (live, 2026-11-02).
     confirmed_level = _live_read(session, "mixer.getRouteToLevel", [source, target]) if on else None
     if on and not isinstance(confirmed_level, (int, float)):
@@ -116,7 +116,7 @@ def set_send(
         raise WriteRejected(
             f"FL Studio set the send from {_where(source)} to {_where(target)} to level "
             f"{sent.level:.2f}, not {level:.2f}.",
-            fix="Set the level again.",
+            MIXER,
         )
     return sent
 
@@ -129,12 +129,12 @@ def _send_refused(
     left = f"FL Studio left the send from {_where(source)} to {_where(target)} {'off' if on else 'on'}"
     if was_on != on:
         left += ", so nothing was changed"
-    fix = "Check both mixer tracks in FL's mixer."
+    then = MIXER
     path = _route(session, target, source) if on else None
     if path:
         left += f". The send would be a loop: {' sends to '.join(_where(t) for t in path)}"
-        fix = "Turn off one of the sends on that path, or send to another mixer track."
-    return WriteRejected(f"{left} (mixer.setRouteTo answered {answer!r}).", fix=fix, retryable=False)
+        then = "It works once one of the sends on that path is off, or to another mixer track."
+    return WriteRejected(f"{left} (mixer.setRouteTo answered {answer!r}).", then)
 
 
 def _route(session: FLSession, start: int, end: int) -> list[int] | None:
@@ -172,10 +172,7 @@ def set_mixer_levels(
         except errors.ToolError as exc:
             if not landed:
                 raise
-            raise WriteRejected(
-                f"FL Studio set {_where(track)}'s {', '.join(landed)} but not its {name}: {exc.message}",
-                fix=f"Set the {name} again; the {', '.join(landed)} FL already took is kept.",
-            ) from exc
+            raise errors.partly_done(exc, f"{_where(track)}'s {name}", landed) from exc
         landed.append(name)
     readback = {}
     for name, op in (("volume", "mixer.getTrackVolume"), ("pan", "mixer.getTrackPan")):
@@ -189,6 +186,6 @@ def set_mixer_levels(
         if asked is not None and abs(took - asked) > LEVEL_TOLERANCE:
             raise WriteRejected(
                 f"FL Studio set {_where(track)}'s {name} to {took:.2f}, not {asked:.2f}.",
-                fix=f"Set the {name} again.",
+                MIXER,
             )
     return levels

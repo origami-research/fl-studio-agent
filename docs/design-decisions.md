@@ -81,6 +81,14 @@ A change to what a decision says needs all of this in one change:
 - **Holds when:** FL sees one command per edit, however the answer fails.
 - **Tests:** `test_carrier_wire.py::test_bound_mutation_with_lost_reply_is_never_replayed`, `test_transport.py::test_an_unconfirmed_spooled_edit_cannot_be_retried_blindly`, `test_overwrite.py::test_an_overwrite_whose_answer_is_lost_is_not_sent_again`, `test_stop_on_change.py::test_no_error_offers_to_repeat_an_edit_whose_outcome_is_unknown`, `test_stop_on_change.py::test_a_call_fl_never_answered_is_not_retryable`, `test_controller_framing.py::test_a_request_the_engine_stopped_waiting_for_is_dropped`
 
+### ENGINE-MODEL-EVIDENCE
+
+- **Status:** owner, 2026-12-29 (D-35: "Adopt all defaults"). The app that hosts the engine owns what the user asked for and agreed to.
+- **Decision:** a failure may be corrected and asked for again only when it is certain that FL was not given the edit, or was busy and did not take it, and no stop applies. An edit FL refused or did not confirm is never retryable, and its error says to stop and tell the user. An edit missing from `actions`, printed output and a timeout are no such certainty. What FL confirmed before the failure is named and kept. The SDK says which bars an edit is heard at, what plays in real time and when audio is attached.
+- **Why:** a failed call can still have changed the song. Guessing can write a hit twice or overwrite another section.
+- **Holds when:** a mistake in the code is corrected without repeating what FL already took, and no refusal or lost answer comes with advice to try again.
+- **Tests:** `test_session_bridge.py::test_only_an_edit_fl_certainly_did_not_get_is_offered_again`, `test_stop_on_change.py::test_an_edit_fl_refused_or_did_not_confirm_is_never_offered_again`, `test_stop_on_change.py::test_a_mistake_in_the_code_is_corrected_without_repeating_what_fl_took`, `test_stop_on_change.py::test_the_sdk_says_what_an_edit_and_a_listen_reach`, `test_session_controls.py::test_levels_live_partial_failure_raises_and_never_falls_through`, `test_actions.py::test_a_refused_call_is_not_an_action`, `test_transport.py::test_an_unconfirmed_spooled_edit_cannot_be_retried_blindly`, `test_session_arrangement.py::test_a_partial_placement_identifies_earlier_bars_and_does_not_invite_replay`
+
 ### ENGINE-ONE-SONG-PER-RUN
 
 - **Status:** engineering rule.

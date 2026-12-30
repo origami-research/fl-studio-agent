@@ -730,6 +730,6 @@ def test_bound_mutation_with_lost_reply_is_never_replayed(monkeypatch, host_wire
     with pytest.raises(errors.ToolError) as refusal:
         control.send_request("ctl.bound", ["c" * 32, "e" * 32, "mixer.setCurrentTempo", []], timeout=0.1)
     assert refusal.value.category == "control_plane_unavailable"
-    assert not refusal.value.retryable and "Check the song" in refusal.value.fix
+    assert not refusal.value.retryable and errors.IF_AN_EDIT in refusal.value.fix
     script.OnIdle()
     assert calls == ["attempt", "attempt", "applied"]

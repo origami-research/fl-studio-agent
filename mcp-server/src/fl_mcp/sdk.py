@@ -1317,6 +1317,8 @@ class PatternNotes(dict[int, list[Note]]):
 
 class Pattern(PatternInfo):
     """One of FL's patterns: fl.pattern(...), fl.new_pattern(...), or an item of fl.patterns.
+    All its clips play the same notes, so an edit is heard at every bar it is placed at. For one
+    place only, edit a copy (fl.new_pattern(name, copy_of=...)).
     Its number, name and beats are as FL reported them when you got it. After a rename,
     use the returned pattern or choose it again from fl.patterns."""
 
@@ -1423,7 +1425,7 @@ class Pattern(PatternInfo):
                 raise ValueError(
                     f"Stopped at pattern {self.number}, channel {target.channel}. "
                     f"Expected a note count of {len(batch)}, got {result.total}. "
-                    f"Skipped the remaining edits ({len(pending) - index - 1}). Check FL before retrying."
+                    f"Skipped the remaining edits ({len(pending) - index - 1}). {errors.STOP}"
                 )
 
     def midi(self, output: str | Path) -> Path:
@@ -1534,7 +1536,7 @@ class Track:
         self._last_read: tuple[Target, str] | None = None
 
     def write(self, notes: Sequence[NoteInput], mode: NoteWriteMode = "merge") -> WriteResult:
-        """Write to this channel in this pattern. "merge" adds notes. "replace" replaces only this roll.
+        """Write to this channel in this pattern, for every clip of it. "merge" adds notes. "replace" replaces only this roll.
 
         "replace" with notes read from this roll keeps what Note has no field for: slides,
         portamento, mute, fine pitch, release, filter and repeats. FL renumbers note groups. A

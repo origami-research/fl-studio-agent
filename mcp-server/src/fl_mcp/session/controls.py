@@ -676,17 +676,18 @@ def set_tempo(session: FLSession, bpm: float) -> float:
             raise errors.operation_unsafe("mixer.setCurrentTempo")
         raise WriteRejected(
             f"mixer.setCurrentTempo({bpm}) failed inside FL: {resp.err}",
-            fix="Check the value (10-999 BPM) and retry.",
+            "fl.tempo shows the tempo FL has. It can be 10 to 999 BPM.",
         )
     readback = session.link.request("mixer.getCurrentTempo", timeout=LIVE_ANSWER_SECONDS)
     if not readback.ok or readback.ret is None:
         raise WriteRejected(
             f"FL Studio took the tempo but did not report it back ({readback.err}).",
-            fix="Read fl.tempo, and set the tempo again if it is not what you want.",
+            "fl.tempo shows the tempo FL has.",
         )
     return float(readback.ret) / 1000.0
 
 
+CHANNEL_LEVELS = "fl.channels shows the levels FL has."
 _CHANNEL_LEVEL_READS = (
     ("volume", "channels.getChannelVolume", lambda channel: [channel, False]),  # 0..1, not dB
     ("pan", "channels.getChannelPan", lambda channel: [channel]),
@@ -722,12 +723,10 @@ def set_channel_levels(
         resp = session.link.request(op, args, timeout=LIVE_ANSWER_SECONDS)
         if not resp.ok:
             if errors.is_operation_unsafe(resp.err or ""):
-                raise errors.operation_unsafe(op)  # busy, not broken (A6)
-            raise WriteRejected(
-                f"{op} failed inside FL: {resp.err}. "
-                f"Already applied live and KEPT: {', '.join(applied) or 'nothing'}.",
-                fix="Retry the failed field; the fields that landed were not rolled back.",
-            )
+                failed = errors.operation_unsafe(op)  # busy, not broken (A6)
+            else:
+                failed = WriteRejected(f"{op} failed inside FL: {resp.err}.", CHANNEL_LEVELS)
+            raise errors.partly_done(failed, field_name, applied) if applied else failed
         applied.append(field_name)
 
     readbacks = {}
@@ -736,7 +735,7 @@ def set_channel_levels(
         if not resp.ok or resp.ret is None:
             raise WriteRejected(
                 f"FL Studio took the levels but did not report {op} back ({resp.err}).",
-                fix="Set the levels again to be sure they are what you want.",
+                CHANNEL_LEVELS,
             )
         readbacks[field_name] = resp.ret
     return ChannelLevels(
@@ -1018,8 +1017,7 @@ def set_plugin_param(
     if abs(confirmed - requested) > PLUGIN_PARAM_TOLERANCE:
         raise WriteRejected(
             f"param {name!r} readback {confirmed} is not the requested {requested}",
-            fix="Check the control in params() and choose a supported value.",
-            retryable=False,
+            "params() shows the value the control has.",
         )
     spec = _spec(model, index, name)
     return _param(index, name, confirmed, spec, None if spec else _shown(session, index, channel, slot))
