@@ -204,7 +204,6 @@ class FLSession:
         # The one file this session's app (Desktop) keeps copies of, so the only one it may save or put back.
         # What the user chose there: it does not show that FL has the file open.
         self.host_file = host_file
-        self._renamed: dict[tuple[int | None, int], int | None] = {}  # for every song's Live
         self._left: Heartbeat | None = None  # the last one of the song this session stopped following
         self._start_song(project)
         self._audio_stream_stop = threading.Event()
@@ -233,8 +232,8 @@ class FLSession:
         self._audio_clips: list[PlaylistClip] = []
         self._mixer_track_total: int | None = None
         file = OpenFile(lambda: self.project, self._report, self._sleep)
-        self.live = Live(self.link, self.store, file, follow=self.learn_song_file, renamed=self._renamed,
-                         editor=self.editor, unread=unread)
+        self.live = Live(self.link, self.store, file, follow=self.learn_song_file, editor=self.editor,
+                         unread=unread)
         # Channel mutes a solo or mute render could not confirm it set back, by index and
         # name: the next one sets them back first (audition.py, #309).
         self.unrestored_mutes: dict[tuple[int, str], bool] = {}

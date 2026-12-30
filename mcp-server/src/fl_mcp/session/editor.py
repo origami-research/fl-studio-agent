@@ -37,13 +37,13 @@ log = logging.getLogger(__name__)
 # ``now`` takes the "editing" lock for a moment to see whether it is free.
 _CHECK_SECONDS = 0.05
 _RETRY_SECONDS = 0.005
-SAME_START_SECONDS = 2.0  # macOS tells a process's start to the second
+SAME_START_SECONDS = 2.0  # an engine of another release can have written it down only to the second
 
 
-def _file(pid: int, kind: Literal["lock", "editing", "json", "bridge", "save"]) -> Path:
+def _file(pid: int, kind: Literal["lock", "editing", "json", "bridge", "save", "name"]) -> Path:
     """Of the FL Studio with this process ID: the lock that only an editor takes, so that finding it taken means
-    another editor; the one it takes next, by which others see it; who it is; and what FL was asked and may not
-    have done yet."""
+    another editor; the one it takes next, by which others see it; who it is; what FL was asked and may not
+    have done yet; and the pattern name that the song's file may lack."""
     folder = app_data_root() / "editing"
     folder.mkdir(parents=True, exist_ok=True)
     return folder / f"{pid}.{kind}"
@@ -86,7 +86,7 @@ class Asked(BaseModel):
     done it or has closed. Time that passes shows neither. Whoever saw FL do it takes back that one note: another
     engine can have asked for something new since."""
 
-    kind: ClassVar[Literal["bridge", "save"]]
+    kind: ClassVar[Literal["bridge", "save", "name"]]
     number: str = Field(default_factory=lambda: uuid.uuid4().hex)  # of this one request
     fl_started: float | None = None  # which process ``note`` was for: another one can get its number later
 
@@ -139,6 +139,15 @@ class SaveAsked(Asked):
         if said.saves is None or said.saves[0] != self.saves[0] or said.saves[1] <= self.saves[1]:
             return False
         return said.song_file is not None and (str(said.song_file), said.song_stamp) != (self.file, self.stamp)
+
+
+class PatternNamed(Asked):
+    """A pattern was given a name. FL saves it, but its changed flag does not show it, and the controller script
+    forgets it when FL loads it again. Seen done once a save surely has the name."""
+
+    kind = "name"
+    song: int  # the number of the song's Bridge, which no other song's has
+    saves: int | None = None  # FL's saves that may lack the name; None: FL can still be about to give it
 
 
 class Editor:

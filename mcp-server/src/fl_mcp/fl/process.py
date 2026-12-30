@@ -15,11 +15,14 @@ import logging
 import os
 import plistlib
 import re
+import select
 import signal
+import struct
 import subprocess
 import sys
 import threading
 import time
+import weakref
 from functools import cache
 from pathlib import Path
 from xml.parsers.expat import ExpatError
@@ -97,33 +100,91 @@ def pid_alive(pid: int | None) -> bool:
     return True
 
 
-def process_started(pid: int) -> float | None:
-    """When a running process started, in unix time and never later than it did. None when that cannot be told."""
-    if sys.platform == "win32":
-        import ctypes
+def _windows_times(handle: int) -> tuple[float, float | None] | None:
+    """When the process with this handle started and exited, in unix time. No exit: it runs. None: Windows does not
+    say."""
+    import ctypes
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        handle = ctypes.c_void_p(kernel32.OpenProcess(0x1000, False, pid))  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    process, code = ctypes.c_void_p(handle), ctypes.c_ulong()
+    started, exited, *rest = [ctypes.c_uint64() for _ in range(4)]
+    if not kernel32.GetExitCodeProcess(process, ctypes.byref(code)) or not kernel32.GetProcessTimes(
+            process, *map(ctypes.byref, (started, exited, *rest))):
+        return None
+    begun, ended = (moment.value / 10_000_000 - 11_644_473_600 for moment in (started, exited))  # 100 ns since 1601
+    return begun, None if code.value == 259 else ended  # STILL_ACTIVE
+
+
+def _windows_handle(pid: int) -> int | None:
+    """A handle that may only ask about the process. Close it."""
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    return kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+
+
+def _close_windows_handle(handle: int) -> None:
+    import ctypes
+
+    ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(ctypes.c_void_p(handle))
+
+
+def process_started(pid: int) -> float | None:
+    """When a running process started, in unix time. None when that cannot be told."""
+    if sys.platform == "win32":
+        if not (handle := _windows_handle(pid)):
             return None
         try:
-            started, *rest = [ctypes.c_uint64() for _ in range(4)]
-            if not kernel32.GetProcessTimes(handle, ctypes.byref(started), *map(ctypes.byref, rest)):
-                return None
-            return started.value / 10_000_000 - 11_644_473_600  # 100 ns steps since the year 1601
+            times = _windows_times(handle)
         finally:
-            kernel32.CloseHandle(handle)
-    now = time.time()
-    try:
-        shown = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)], capture_output=True, text=True, timeout=2)
-    except (OSError, subprocess.SubprocessError):
+            _close_windows_handle(handle)
+        return times[0] if times is not None and times[1] is None else None
+    if sys.platform != "darwin":
         return None
-    ran = re.fullmatch(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)", shown.stdout.strip())  # [[days-]hours:]minutes:seconds
-    if ran is None:
+    import ctypes
+
+    info = ctypes.create_string_buffer(136)  # struct proc_bsdinfo, which ends in the start's seconds and microseconds
+    if ctypes.CDLL(None).proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, len(info)) != len(info):  # PROC_PIDTBSDINFO
         return None
-    days, hours, minutes, seconds = (int(part or 0) for part in ran.groups())
-    return now - (((days * 24 + hours) * 60 + minutes) * 60 + seconds) - 1  # ps drops the part of a second
+    seconds, microseconds = struct.unpack_from("QQ", info, 120)
+    return seconds + microseconds / 1_000_000
+
+
+class ExitWatch:
+    """Begun while a process runs, tells when it exited, also when nobody looked at the time."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        self.exited: float | None = None
+        self._handle: int | None = None
+        if sys.platform == "win32":
+            self._handle = _windows_handle(pid)  # while it is open, Windows keeps the times and the process ID
+            if self._handle:
+                weakref.finalize(self, _close_windows_handle, self._handle)
+        elif sys.platform == "darwin":
+            threading.Thread(target=self._wait, name="fl-mcp-exit-watch", daemon=True).start()
+
+    def _wait(self) -> None:
+        exits = select.kevent(
+            self.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT, select.KQ_NOTE_EXIT)
+        with contextlib.closing(select.kqueue()) as queue:
+            try:
+                queue.control([exits], 0)
+            except OSError as exc:  # it had exited already
+                log.warning("could not watch process %d: %s", self.pid, exc)
+                return
+            queue.control(None, 1)
+        self.exited = time.time()
+
+    def by(self) -> float:
+        """For a process that no longer runs: a time by which it had exited, never one before that. The system's own,
+        or else now, at the first question."""
+        if self.exited is None and self._handle and (times := _windows_times(self._handle)) is not None:
+            self.exited = times[1]
+        if self.exited is None:
+            self.exited = time.time()
+        return self.exited
 
 
 def bridged_pids(spool_root: Path) -> list[int]:

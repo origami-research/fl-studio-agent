@@ -37,6 +37,7 @@ class Wire(FakeControl):
             "mixer.setCurrentTempo": self._set_tempo,
         })
         self.bpm = 120
+        self.closed = 0.0  # when the FL that closes did
         self.after_edit = lambda: None
 
     def _set_tempo(self, args):
@@ -56,6 +57,7 @@ class Wire(FakeControl):
 def fl(tmp_path, monkeypatch):
     monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [wire.hello.fl_pid])
     wire = Wire()
+    monkeypatch.setattr(link_mod, "ExitWatch", lambda pid: SimpleNamespace(pid=pid, exited=None, by=lambda: wire.closed))
     session, store = make_session(control=wire, project=tmp_path / "first.flp")
     session.link._control_factory = lambda: wire
     host = KernelHost(session, Workspace.create(tmp_path / "work"), PosixLauncher(), os.environ)
@@ -138,37 +140,37 @@ def test_another_song_is_never_called_an_unsupported_fl(fl):
     assert refused.value.category == "operation_unsafe" and fl.wire.edits == [130]
 
 
-def only_the_other_fl_runs(fl, monkeypatch, started) -> None:
-    fl.wire.hello = OTHER_FL
+def only_the_other_fl_runs(fl, monkeypatch, *, closed, started) -> None:
+    fl.wire.hello, fl.wire.closed = OTHER_FL, closed
     monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [OTHER_FL.fl_pid])
     monkeypatch.setattr(link_mod, "process_started", {OTHER_FL.fl_pid: started}.get)
 
 
-def test_a_restarted_fl_is_followed(fl, songs, monkeypatch):
+@pytest.mark.parametrize("after", [0.1, 3])
+def test_a_restarted_fl_is_followed(fl, songs, monkeypatch, after):
+    """Also one started right after the last one closed, whose Bridge can have reported in that same second."""
     ok(fl, "fl.set_tempo(130)")
     songs.sleep(30)  # the last heartbeat
     songs.epoch = None
-    only_the_other_fl_runs(fl, monkeypatch, songs.now + 3)
+    only_the_other_fl_runs(fl, monkeypatch, closed=songs.now, started=songs.now + after)
     songs.sleep(5)
     not_before_a_read(fl)
     assert ok(fl, "fl.set_tempo(140)") == "140.0"
 
 
 @pytest.mark.parametrize("bridge", [True, False])
-@pytest.mark.parametrize("started", ["before the last sign", "in its last second", "unknown"])
+@pytest.mark.parametrize("before", [25, 0.1, 0, None], ids=["long before", "just before", "as it closed", "unknown"])
 def test_an_fl_started_while_the_bound_one_ran_is_refused_until_every_fl_is_closed(
-        fl, songs, monkeypatch, bridge, started):
+        fl, songs, monkeypatch, bridge, before):
     """No run came while both were open, so only the start of the other FL shows that they were."""
     if not bridge:
         songs.path.unlink()
         songs.epoch = None
     ok(fl, "fl.set_tempo(130)")
-    last_run = songs.now
     songs.sleep(30)
-    last_sign = songs.now if bridge else last_run
     songs.epoch = None  # the bound FL closes
-    begun = {"before the last sign": last_sign - 5, "in its last second": last_sign + 1, "unknown": None}[started]
-    only_the_other_fl_runs(fl, monkeypatch, begun)
+    only_the_other_fl_runs(
+        fl, monkeypatch, closed=songs.now, started=None if before is None else songs.now - before)
     songs.sleep(60)  # its heartbeat is too old to say that it runs
     for _ in range(2):
         result = fl.host.run("fl.set_tempo(140)")
@@ -184,9 +186,29 @@ def test_an_fl_open_beside_one_that_went_to_another_song_and_closed_is_refused(f
     ok(fl, "fl.set_tempo(130)")
     songs.epoch = "b" * 32
     songs.sleep(5)
-    only_the_other_fl_runs(fl, monkeypatch, songs.now - 1)
+    only_the_other_fl_runs(fl, monkeypatch, closed=songs.now, started=songs.now - 1)
     assert "already open is still there" in (fl.host.run("fl.set_tempo(140)").traceback or "")
     assert fl.wire.edits == [130]
+
+
+def test_an_fl_with_the_process_id_of_one_that_exited_is_watched_anew(fl):
+    ok(fl, "fl.tempo")
+    first = fl.session.link._exit
+    fl.wire.hello = OTHER_SONG
+    ok(fl, "fl.tempo")
+    assert fl.session.link._exit is first, "the same FL loaded its script again"
+    first.exited = 5.0
+    fl.wire.hello = HELLO
+    ok(fl, "fl.tempo")
+    assert fl.session.link._exit is not first
+
+
+def test_a_process_list_that_cannot_be_read_does_not_say_that_the_bound_fl_closed(fl, monkeypatch):
+    ok(fl, "fl.set_tempo(130)")
+    asked = []
+    fl.session.link._exit.by = lambda: asked.append(True)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: None)
+    assert fl.session.link.song_changed(None) is False and not asked
 
 
 def test_a_second_fl_beside_the_bound_one_is_never_edited(fl, monkeypatch):

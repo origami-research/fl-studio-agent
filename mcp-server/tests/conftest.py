@@ -8,6 +8,7 @@ the action log - is the shipped code, not a mock of it.
 from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 from sdk_fakes import DEFAULT_CHANNELS, FakeControl, FakeSession
@@ -89,6 +90,7 @@ def no_live_control_link(request, monkeypatch):
     if request.node.get_closest_marker("e2e") is None:
         monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [])
         monkeypatch.setattr(link_mod, "process_started", lambda pid: None)  # a test's process ID may be a real one
+        monkeypatch.setattr(link_mod, "ExitWatch", lambda pid: SimpleNamespace(pid=pid, exited=None, by=lambda: 0.0))
         monkeypatch.setattr(state, "known_fl_pids", lambda: [])
         monkeypatch.setattr("fl_mcp.core.carriers.broker_client.fl_pids", lambda: [])
 

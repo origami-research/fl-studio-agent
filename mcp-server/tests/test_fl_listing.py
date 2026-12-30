@@ -1,6 +1,8 @@
 """A process listing that cannot be read is never read as "FL Studio is not running" (issue 477)."""
 
+import contextlib
 import ctypes
+import gc
 import os
 import subprocess
 import sys
@@ -105,18 +107,99 @@ def test_the_real_windows_list_holds_this_process(monkeypatch):
     assert os.getpid() in process.fl_pids()
 
 
-def test_a_process_is_never_said_to_have_started_later_than_it_did():
+ASKS_THE_SYSTEM = pytest.mark.skipif(sys.platform not in ("darwin", "win32"), reason="FL runs on macOS and Windows")
+
+
+@contextlib.contextmanager
+def child():
+    with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as running:
+        yield running
+
+
+def end(running) -> None:
+    running.communicate(b"\n")
+
+
+@ASKS_THE_SYSTEM
+def test_a_process_is_said_to_have_started_when_it_did():
     before = time.time()
-    with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+    with child() as running:
         after = time.time()
-        assert before - 3 <= process.process_started(child.pid) <= after
-        child.stdin.write(b"\n")
-    assert process.process_started(child.pid) is None
+        assert before - 0.05 <= process.process_started(running.pid) <= after + 0.05
+        end(running)
+        assert process.process_started(running.pid) is None
 
 
-@pytest.mark.parametrize(("shown", "ran"), [
-    ("00:07", 7), ("02:03", 123), (" 01:02:03\n", 3723), ("2-01:02:03", 176523), ("", None), ("ELAPSED", None)])
-def test_the_time_ps_shows_is_read_whole(monkeypatch, shown, ran):
-    pgrep(monkeypatch, (0, shown, ""))
-    monkeypatch.setattr(process.time, "time", lambda: 1_000_000.0)
-    assert process.process_started(5) == (None if ran is None else 1_000_000 - ran - 1)
+@ASKS_THE_SYSTEM
+def test_one_opened_beside_a_process_is_told_from_one_opened_right_after_it():
+    with child() as first:
+        watch = process.ExitWatch(first.pid)
+        with child() as beside:
+            end(first)
+            time.sleep(0.05)
+            with child() as after:
+                time.sleep(0.2)  # nobody asks at the moment of the exit
+                assert process.process_started(beside.pid) < watch.by() < process.process_started(after.pid)
+                assert watch.by() == watch.by()
+                end(after)
+            end(beside)
+
+
+@ASKS_THE_SYSTEM
+def test_a_process_that_had_exited_before_the_watch_has_exited_by_the_first_question():
+    with child() as gone:
+        end(gone)
+    watch = process.ExitWatch(gone.pid)
+    before = time.time()
+    assert before <= watch.by() <= time.time()
+    assert watch.by() == watch.by()
+
+
+class Kernel32Times:
+    """Windows' record of one process, which stays while a handle to it is open."""
+
+    def __init__(self, *, opens=True, answers=True):
+        self.exited, self.open = None, 0
+
+        def open_process(access, inherit, pid):
+            assert access == 0x1000
+            self.open += opens
+            return 7 if opens else None
+
+        def exit_code(handle, pointer):
+            pointer._obj.value = 259 if self.exited is None else 0
+            return answers
+
+        def times(handle, started, exited, *rest):
+            started._obj.value = (1000 + 11_644_473_600) * 10_000_000
+            exited._obj.value = int(((self.exited or 0) + 11_644_473_600) * 10_000_000)
+            return answers
+
+        def close(handle):
+            self.open -= 1
+
+        self.OpenProcess, self.GetExitCodeProcess, self.GetProcessTimes, self.CloseHandle = open_process, exit_code, times, close
+
+
+def test_windows_says_when_a_process_started_and_exited(monkeypatch):
+    kernel32 = Kernel32Times()
+    windows(monkeypatch, kernel32)
+    monkeypatch.setattr(process.time, "time", lambda: 9000.0)
+    assert process.process_started(5) == 1000 and kernel32.open == 0
+    watch = process.ExitWatch(5)
+    kernel32.exited = 2000.5
+    assert process.process_started(5) is None, "a handle keeps the record of a process that has exited"
+    assert watch.by() == 2000.5 and kernel32.open == 1
+    del watch
+    gc.collect()
+    assert kernel32.open == 0
+
+
+@pytest.mark.parametrize("kernel32", [Kernel32Times(opens=False), Kernel32Times(answers=False)], ids=["no handle", "no times"])
+def test_without_windows_answer_a_process_has_exited_by_the_first_question(monkeypatch, kernel32):
+    windows(monkeypatch, kernel32)
+    clock = iter([3000.0, 4000.0])
+    monkeypatch.setattr(process.time, "time", lambda: next(clock))
+    assert process.process_started(5) is None
+    watch = process.ExitWatch(5)
+    assert watch.by() == watch.by() == 3000.0

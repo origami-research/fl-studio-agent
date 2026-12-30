@@ -386,11 +386,22 @@ def test_a_pattern_fl_renamed_is_not_in_the_file_until_the_next_save(fl):
     assert session.require_saved()["path"] == str(song.project)
 
 
-@pytest.mark.parametrize("followed", [False, True], ids=["same run", "the next run starts the song afresh"])
+def another_engine(session, song):
+    """Started later, on the FL and the song that the first one has let go."""
+    session.hand_back()
+    control = session.link.control
+    other, _ = make_session(
+        control=control, transport=song, project=song.project, fl_license=session.fl_license, clock=session.link._wall)
+    control.song = None
+    song.reports()
+    return other
+
+
+@pytest.mark.parametrize("then", ["same run", "the next run starts the song afresh", "another engine"])
 @pytest.mark.parametrize("fl_license", [LICENSED, TRIAL])
 @pytest.mark.parametrize("saved", ["earlier", "just before the name", "just before a name with no answer"])
 def test_a_renamed_pattern_is_not_in_the_file_after_fl_loads_its_script_again(
-    fl, monkeypatch, fl_license, followed, saved
+    fl, monkeypatch, fl_license, then, saved
 ):
     """FL runs the script in a new interpreter each time, so the new load knows nothing of the name, and FL's
     changed flag does not show it either."""
@@ -413,8 +424,10 @@ def test_a_renamed_pattern_is_not_in_the_file_after_fl_loads_its_script_again(
     for name, fresh in {"_edits": 0, "_outside": 0, "_seen": None, "_steps": None, "_redrawn": False, "_clean": False, "_unflagged": None}.items():
         monkeypatch.setattr(flmcp, name, fresh)
     song.idle()
-    if followed:  # follow_song does this when it cannot tell the new load from another song
+    if then == "the next run starts the song afresh":  # as follow_song does for a load it cannot tell from another song
         session._start_song(song.project)
+    elif then == "another engine":
+        session = another_engine(session, song)
     assert song.changed == 0 and flmcp._clean
     for _ in range(2):
         with pytest.raises(errors.ToolError, match="unsaved"):
@@ -427,6 +440,33 @@ def test_a_renamed_pattern_is_not_in_the_file_after_fl_loads_its_script_again(
     assert session.require_saved()["path"] == str(song.project)
     session.write_notes(TARGET, NEW, "replace")
     assert song.keys() == [44]
+
+
+def test_only_the_engine_that_edits_says_which_saves_may_lack_a_name(fl):
+    """The one that gave the name ended before FL answered, and FL can take the name after any save that another sees."""
+    session, song = fl()
+    session.require_saved()
+    session.take_control("naming a pattern")
+    session.live.renames()
+    session.link.hold = None
+    session.editor.release()  # killed
+    other = another_engine(session, song)
+    for _ in range(2):
+        with pytest.raises(errors.ToolError, match="unsaved"):
+            other.require_saved()
+        song.save()
+    song.renamed = True  # now FL takes the name
+    other.save_project()  # this one edits, so FL is past the name, and the save it makes has it
+    assert other.require_saved()["path"] == str(song.project)
+
+
+def test_a_name_given_in_another_song_says_nothing_of_the_open_one(fl):
+    session, song = fl()
+    session.rename_pattern(1, "Chorus")
+    song.renamed = False
+    song.opened(song.project)
+    session._start_song(song.project)
+    assert session.require_saved()["path"] == str(song.project)
 
 
 # -- which of two files of one name FL has open. P0 of 2026-12-27: after a Save As into another folder, fl read

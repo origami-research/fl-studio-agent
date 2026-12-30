@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 from fl_mcp import errors
 from fl_mcp.store import ProjectRevision, file_revision
 
-from .editor import SaveAsked
+from .editor import PatternNamed, SaveAsked
 
 if TYPE_CHECKING:
     from fl_mcp.core.heartbeat import Heartbeat
@@ -125,11 +125,10 @@ class OpenFile:
 class Live:
     def __init__(
         self, link: ControlLink, store: Store, file: OpenFile, follow: Callable[[], None],
-        renamed: dict[tuple[int | None, int], int | None], editor: Editor, *, unread: bool = False,
+        editor: Editor, *, unread: bool = False,
     ) -> None:
-        """``follow`` takes the file FL is now seen to have open as the song's. ``renamed``: by FL process and
-        Bridge, how many saves of FL's may lack the name this session last gave a pattern there (``renames``).
-        ``unread``: the model has seen another song and not this one."""
+        """``follow`` takes the file FL is now seen to have open as the song's. ``unread``: the model has seen
+        another song and not this one."""
         self._editor = editor
         self._turn: str | None = None  # the unbroken hold this engine had at fl's last look
         self._counted = 0  # FL's count then
@@ -137,7 +136,6 @@ class Live:
         self._store = store
         self.file = file
         self._follow = follow
-        self._renamed = renamed
         self._whole = False
         self._heard = False
         self._clean = False
@@ -217,15 +215,21 @@ class Live:
         """What FL says now, and the load of its script that says it: no other one answers the question."""
         seen = undo_probe(self._link)
         script = self._link.controller_id  # after the question, which first binds the link to it
-        if seen["saves"] is not None:
-            number, saves = seen["saves"]
-            song = self._link.controlled_pid(), number
-            if song in self._renamed:
-                if self._renamed[song] is None:  # the first look since: a save up to now may have come before the name
-                    self._renamed[song] = saves
-                if saves <= self._renamed[song]:
-                    seen["clean"] = False
+        if seen["saves"] is not None and self._lacks_name(*seen["saves"]):
+            seen["clean"] = False
         return script, seen
+
+    def _lacks_name(self, song: int, saves: int) -> bool:
+        """Whether the song's file may lack a pattern's name that an engine gave, by the Bridge's answer just now."""
+        pid = self._link.controlled_pid()
+        if pid is None or (named := PatternNamed.of(pid)) is None or named.song != song:
+            return False
+        if named.saves is None:
+            # The hold shows that FL has taken the name or never will. A save up to now may have come before it.
+            if self._link.holds(self._editor.number):
+                named.model_copy(update={"saves": saves}).note(pid)
+            return True
+        return saves <= named.saves or not named.done(pid)
 
     def _by_hand(self, script: str | None, seen: dict[str, Any]) -> bool:
         """Whether there is a change since the last look that fl has no record of making."""
@@ -306,10 +310,9 @@ class Live:
             raise errors.song_changed(so) if self._stopped else errors.read_first(so)
 
     def renames(self) -> None:
-        """fl is about to name a pattern, which FL's changed flag does not show. The controller script knows until
-        FL loads it again, so remember it here as well: only a save after the next look surely has the name."""
-        if self.file.saves is not None:
-            self._renamed[self._link.controlled_pid(), self.file.saves[0]] = None
+        """fl is about to name a pattern. Write it down for whichever engine looks next."""
+        if self.file.saves is not None and (pid := self._link.controlled_pid()) is not None:
+            PatternNamed(song=self.file.saves[0]).note(pid)
 
     def adds_bridge(self) -> None:
         """The computer hands FL the Bridge, so FL counts that change as made by hand. How often it does is not known,

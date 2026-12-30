@@ -211,7 +211,7 @@ def require_saved(session: FLSession) -> SavedSong:
     saved = _known_file(session, "its unsaved changes", "So its unsaved changes are unknown")
     session.song("its unsaved changes")
     _, _, path, size, modified = saved
-    if not clean:  # fl can know of a change that the controller script no longer does (Live.renames)
+    if not clean:  # fl can know of a change that the controller script no longer does (editor.py PatternNamed)
         raise _may_be_unsaved("the song may have changes that its file does not")
     song = {"saved": True, "path": path, "size": size, "modified_ns": modified}
     answer = session.link.call("state.saved", list(saved))

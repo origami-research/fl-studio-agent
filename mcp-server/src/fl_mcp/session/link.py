@@ -17,10 +17,8 @@ from fl_mcp import errors
 from fl_mcp.controller_version import CONTROLLER_BUILD, CONTROLLER_PROTOCOL_VERSION
 from fl_mcp.core.carriers.wire import ControlUnavailable
 from fl_mcp.fl import device_plan
-from fl_mcp.fl.process import known_fl_pids, process_started
+from fl_mcp.fl.process import ExitWatch, known_fl_pids, process_started
 from fl_mcp.schemas import ControlResponse, HelloEvent
-
-from .detect import bridge_report
 
 _Reply = TypeVar("_Reply", HelloEvent, ControlResponse)
 _Phase = Literal["attach", "settle", "verify", "request", "reopen", "identity"]
@@ -60,8 +58,6 @@ RECYCLE_MIN_INTERVAL_SECONDS = 30.0
 STOPPED_AFTER_SECONDS = 30.0
 # How often a live link re-reads which FL process is answering it (a process listing).
 PID_RECHECK_SECONDS = 30.0
-# The Bridge stamps whole seconds, about once a second, so FL can run this long after its last stamp.
-LAST_SIGN_SECONDS = 2.0
 
 # How the controller refuses a composite op it does not have (device_FLMCP._dispatch):
 # an older install than this server.
@@ -195,7 +191,7 @@ class ControlLink:
         # FL's version and process as the first readable hello gave them.
         self._host: tuple[tuple[int, int, int, int], int] | None = None
         self._target_pid: int | None = None
-        self._running_at = float("-inf")  # when this link last saw the bound FL running, by ``wall``
+        self._exit: ExitWatch | None = None  # of the bound FL
         self.trial_observed = False
         self._last_ok_at: float = float("-inf")
         self.hold: str | None = None  # the number this engine's edits carry (session/editor.py)
@@ -364,24 +360,23 @@ class ControlLink:
         answer to ``ask``. None when the bound FL runs and did not say: it is loading a song, or silent. The
         controller takes a new ID with every load. A second FL beside the bound one is no change.
         Refuses when the bound FL closed and one that was open beside it remains, whether or not this link ever saw
-        both: that one was never chosen, so the session does not move to it. Only an FL that started after the last
-        sign of the bound one is that FL restarted."""
+        both: that one was never chosen, so the session does not move to it. Only an FL that started after the bound
+        one had exited is that FL restarted."""
         if not self._controller_id or self._host is None:
             return False
         pid = self._host[1]
-        running = set(known_fl_pids() or ())
-        if pid in running:
-            self._running_at = self._wall()
+        running = known_fl_pids()
         if hello is not None and hello.fl_pid == pid:
             return hello.controller_id != self._controller_id if hello.controller_id else None
+        if running is None:
+            return False
         if pid in running:
             return None if hello is None else False
-        if not running:
-            return False
-        last_sign = max(self._running_at, bridge_report(pid, clock=self._wall).at or 0) + LAST_SIGN_SECONDS
-        if any((started := process_started(other)) is None or started <= last_sign for other in running):
+        assert self._exit is not None
+        exited = self._exit.by()
+        if any((started := process_started(other)) is None or started <= exited for other in running):
             raise errors.session_fl_closed()
-        return True
+        return bool(running)
 
     def holds(self, number: str | None) -> bool:
         """Whether FL runs the edits with this number: this load of its script was given it."""
@@ -481,7 +476,6 @@ class ControlLink:
         ):
             raise self._unverified_host()
         self._target_pid = target
-        self._running_at = self._wall()
         self._hello = hello
         self._record_ok()
         return hello
@@ -533,6 +527,8 @@ class ControlLink:
         if (not stale and self._host is None and hello.fl_pid
                 and version and min(version) >= 0 and version[0] and version[3]):
             self._host = (version, hello.fl_pid)
+            if self._exit is None or self._exit.pid != hello.fl_pid or self._exit.exited:
+                self._exit = ExitWatch(hello.fl_pid)
         self.stale_controller = stale
         if stale:
             self._history.append({"phase": "identity", "result": "stale"})
