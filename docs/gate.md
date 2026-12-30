@@ -27,3 +27,18 @@ suite, described in [the launch checklist](oss/launch-checklist.md).
 
 The fetched SDK and build products live only in the disposable checkout and are
 removed after the command completes.
+
+## While editing
+
+From a prepared `mcp-server/` checkout, pass the files you need together so
+pytest starts once and runs them in sequence. For example, to check the SDK,
+decision references, offline folders and suite selection, run
+
+```bash
+uv run pytest -qx tests/test_sdk.py tests/test_design_decisions.py tests/test_offline_folders.py tests/test_suite_selection.py
+```
+
+`-x` stops at the first failure. A focused run leaves the other tests unverified.
+The selection check collects the real end-to-end tests without running them.
+Only the full gate above checks a clean remote head. Keep the platform checks
+and live release run separate.

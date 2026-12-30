@@ -6,6 +6,7 @@ import ast
 import contextlib
 import json
 import re
+from functools import cache
 from pathlib import Path
 
 import anyio
@@ -39,9 +40,14 @@ def test_every_decision_has_one_id_a_status_and_tests_that_exist():
         for part in ("Status:** owner, |Status:** engineering rule", "Decision:", "Why:", "Holds when:", "Tests:"):
             assert re.search(part.replace("**", r"\*\*"), text), f"{name}: {part}"
         assert re.search(NAMED_TEST, text.split("**Tests:**")[1]), name
+
+    @cache
+    def test_names(file):
+        tree = ast.parse((TESTS / file).read_text(encoding="utf-8"), filename=file)
+        return frozenset(node.name for node in tree.body if isinstance(node, ast.FunctionDef))
+
     for file, test in re.findall(NAMED_TEST, RECORD):
-        tree = ast.parse((TESTS / file).read_text(encoding="utf-8"))
-        assert test in {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}, f"{file}::{test}"
+        assert test in test_names(file), f"{file}::{test}"
 
 
 @pytest.mark.parametrize("workspace_only", [False, True])

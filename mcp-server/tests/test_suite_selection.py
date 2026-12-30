@@ -26,6 +26,7 @@ def collect(*args):
         ("--ignore=tests/e2e",),
         ("--deselect=tests/e2e",),
         ("tests/test_transport.py",),
+        ("--ignore-glob=tests/e2e/*",),
     ],
 )
 def test_a_shard_refuses_a_test_selection(selection):

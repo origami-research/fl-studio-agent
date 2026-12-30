@@ -8,7 +8,9 @@ the action log - is the shipped code, not a mock of it.
 from __future__ import annotations
 
 import sys
+from functools import cache
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from sdk_fakes import DEFAULT_CHANNELS, FakeControl, FakeSession
@@ -46,16 +48,36 @@ def setup_host(known_install, tmp_path, monkeypatch):
     monkeypatch.setattr(profile, "installations", lambda: [profile.Host(tmp_path, profile.require_installation())])
 
 
+def _shard(value):
+    try:
+        index, count = map(int, value.split("/"))
+    except ValueError:
+        raise pytest.UsageError(f"--shard {value}: expected K/N") from None
+    if not 1 <= index <= count:
+        raise pytest.UsageError(f"--shard {value}: K must be between 1 and N")
+    return index, count
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--shard",
         metavar="K/N",
+        type=_shard,
         help="run only every N-th collected test starting at the K-th; CI runs the N shards as parallel jobs",
     )
 
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "platform(name): test requires one operating-system contract")
+    if config.getoption("shard"):
+        # A filter once hid broken tests until release. Refuse before importing any test modules.
+        narrowed = [
+            o for o in ("markexpr", "keyword", "ignore", "ignore_glob", "deselect") if config.getoption(o)
+        ]
+        if narrowed or config.args_source is not pytest.Config.ArgsSource.TESTPATHS:
+            raise pytest.UsageError(
+                f"--shard runs the whole suite; remove the test selection {narrowed or config.args}"
+            )
 
 
 def pytest_collection_modifyitems(config, items):
@@ -65,21 +87,10 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.skip(reason=f"requires platform {marker.args[0]!r}"))
     shard = config.getoption("shard")
     if shard:
-        # Interleaved, not by file: one file's slow kernel tests spread over every shard,
-        # and the N shards together are exactly the collected suite.
-        index, count = (int(part) for part in shard.split("/"))
-        if not 1 <= index <= count:
-            raise pytest.UsageError(f"--shard {shard}: K must be between 1 and N")
-        # Shards are the gates' full suite. A filter there once hid broken tests until the release check.
-        narrowed = [
-            o for o in ("markexpr", "keyword", "ignore", "ignore_glob", "deselect") if config.getoption(o)
-        ]
-        if narrowed or config.args_source is not pytest.Config.ArgsSource.TESTPATHS:
-            raise pytest.UsageError(
-                f"--shard runs the whole suite; remove the test selection {narrowed or config.args}"
-            )
+        # Interleave so one file's slow kernel tests spread over every shard.
+        index, count = shard
         config.hook.pytest_deselected(items=[item for n, item in enumerate(items) if n % count != index - 1])
-        items[:] = [item for n, item in enumerate(items) if n % count == index - 1]
+        items[:] = items[index - 1::count]
 
 
 @pytest.fixture(autouse=True)
@@ -109,8 +120,23 @@ def no_live_bridge(request, monkeypatch):
         )
 
 
+@pytest.fixture
+def offline_dir(tmp_path_factory):
+    # Numbered mktemp scans the growing session directory on every call. Give each test
+    # a private namespace outside its own tmp_path and create only the folders it uses.
+    root = tmp_path_factory.getbasetemp() / "offline" / uuid4().hex
+
+    @cache
+    def folder(name):
+        path = root / name
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    return folder
+
+
 @pytest.fixture(autouse=True)
-def no_real_fl_opened(request, tmp_path_factory, monkeypatch):
+def no_real_fl_opened(request, tmp_path_factory, monkeypatch, offline_dir):
     """The fast suite never hands a file to the FL Studio open on this computer."""
     if request.node.get_closest_marker("e2e") is not None:
         return
@@ -121,26 +147,22 @@ def no_real_fl_opened(request, tmp_path_factory, monkeypatch):
     monkeypatch.setattr(attach, "open_in_fl", refuse)
     monkeypatch.setattr(attach, "app_data_root", lambda: tmp_path_factory.getbasetemp() / "attach")
     monkeypatch.setattr(notes, "app_data_root", lambda: tmp_path_factory.getbasetemp() / "notes")
-    editing = tmp_path_factory.mktemp("editing")  # one FL's process ID stands for a different FL in every test
-    monkeypatch.setattr(editor, "app_data_root", lambda: editing)
+    monkeypatch.setattr(editor, "app_data_root", lambda: offline_dir("editing"))
 
 
 @pytest.fixture(autouse=True)
-def _no_real_sound_folders(tmp_path_factory, monkeypatch):
+def _no_real_sound_folders(offline_dir, monkeypatch):
     """fl-mcp-install's sound steps must never reach the network or a real sound
     folder from a test: an install_all test would otherwise download 360 MB, and
     the steps remove files their manifests do not list. A search never reads this
     machine's real sound index either. Nor does an install_all test compile librosa's
     stretch into this machine's numba cache (test_session_loading tests that step itself)."""
-    root = tmp_path_factory.mktemp("sounds")
-    search = tmp_path_factory.mktemp("sound-search")
-    user = tmp_path_factory.mktemp("user-sounds")
-    monkeypatch.setattr(sound_packs, "sound_library_dir", lambda: root)
-    monkeypatch.setattr(sound_search, "sound_search_dir", lambda: search)
-    monkeypatch.setattr(sounds, "sound_search_dir", lambda: search)
-    monkeypatch.setattr(sounds, "user_sounds_dir", lambda: user)
-    monkeypatch.setattr(user_sounds, "user_sounds_dir", lambda: user)
-    monkeypatch.setattr(user_sounds, "sound_search_dir", lambda: search)
+    monkeypatch.setattr(sound_packs, "sound_library_dir", lambda: offline_dir("sounds"))
+    monkeypatch.setattr(sound_search, "sound_search_dir", lambda: offline_dir("sound-search"))
+    monkeypatch.setattr(sounds, "sound_search_dir", lambda: offline_dir("sound-search"))
+    monkeypatch.setattr(sounds, "user_sounds_dir", lambda: offline_dir("user-sounds"))
+    monkeypatch.setattr(user_sounds, "user_sounds_dir", lambda: offline_dir("user-sounds"))
+    monkeypatch.setattr(user_sounds, "sound_search_dir", lambda: offline_dir("sound-search"))
 
     def offline(url: str) -> bytes:
         raise OSError(f"no network in tests: {url}")
@@ -148,15 +170,13 @@ def _no_real_sound_folders(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(sound_packs, "download", offline)
     monkeypatch.setattr(sound_search, "download", offline)
     monkeypatch.setattr(install, "warm", lambda: InstallStep(status="OK", detail="not in tests"))
-    clients = tmp_path_factory.mktemp("mcp-clients")
     real_client_configs = install.mcp_client_configs
-    monkeypatch.setattr(install, "mcp_client_configs", lambda: real_client_configs(clients, env={}))
+    monkeypatch.setattr(install, "mcp_client_configs", lambda: real_client_configs(offline_dir("mcp-clients"), env={}))
 
 
 @pytest.fixture(autouse=True)
-def _no_real_log_folder(tmp_path_factory, monkeypatch):
-    folder = tmp_path_factory.mktemp("logs")
-    monkeypatch.setattr(logs, "log_dir", lambda: folder)
+def _no_real_log_folder(offline_dir, monkeypatch):
+    monkeypatch.setattr(logs, "log_dir", lambda: offline_dir("logs"))
 
 
 @pytest.fixture
