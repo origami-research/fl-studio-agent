@@ -707,6 +707,7 @@ def test_doctor_names_the_fl_that_answered_in_a_song_without_a_bridge(tmp_path, 
     (True, None, "still starting, wait", "restart FL"),
     (None, 180, "Stop and tell the user", "quit FL and run fl-mcp-install"),
     (False, 180, "Close any dialog", "quit FL and run fl-mcp-install"),
+    (False, None, "Close any dialog", "quit FL and run fl-mcp-install"),
 ])
 def test_doctor_silent_controller_fix_fits_what_is_known(tmp_path, monkeypatch, ready, open_for, first, last):
     """Issue #508: with FL's MIDI settings as setup left them, running setup again repairs nothing. It is named
@@ -722,7 +723,8 @@ def test_doctor_silent_controller_fix_fits_what_is_known(tmp_path, monkeypatch, 
     monkeypatch.setattr(link_mod, "RECYCLE_HELLO_WAIT_SECONDS", 120.0)
     monkeypatch.setattr(state_mod.device_plan, "midi_ready", lambda major: ready)
     host = SimpleNamespace(installation=SimpleNamespace(major=26))
-    session, _ = make_session(control=FakeControl(hello=None))
+    silent = FakeControl(hello=None)
+    session, store = make_session(control=silent)
     session.link._wall = lambda: 1000.0
     monkeypatch.setattr(session.link, "hello", lambda **_: None)
 
@@ -732,6 +734,14 @@ def test_doctor_silent_controller_fix_fits_what_is_known(tmp_path, monkeypatch, 
     assert "dialog" in plane.fix and plane.fix.index(first) < plane.fix.index(last)
     assert ("fl-mcp-install" in plane.fix) == (ready is not True)
     assert (f"open for {open_for} s" in plane.detail) == (open_for is not None)
+    assert not silent.frames and not store.writes
+    if ready is False:
+        # Without a hello, even a session expecting licensed FL may be talking to a trial.
+        assert "trial cannot open a song it saved" in plane.fix
+        assert "until FL is unlocked" in plane.fix
+        assert plane.fix.index("trial") < plane.fix.index("loses unsaved changes") < plane.fix.index("save the song")
+        assert plane.fix.index("the user decides") < plane.fix.index("quit FL")
+        assert "Refresh device list" not in plane.fix
 
 
 @pytest.mark.parametrize(("running", "announced", "fault"), [

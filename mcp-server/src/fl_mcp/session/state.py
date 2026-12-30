@@ -421,7 +421,9 @@ def _silent_controller(session: FLSession, host: profile.Host | None) -> tuple[s
     setup = "save the song, quit FL and run fl-mcp-install, which assigns the controller and turns on FL's MIDI output"
     if ready is False:
         return f"{detail}; FL's MIDI settings are not as setup left them", (
-            f"Close any dialog in FL, then check again. If it stays silent, {setup}, then open FL again."
+            "Close any dialog in FL, then check again. If it stays silent, stop and tell the user. "
+            "FL's standard trial cannot open a song it saved until FL is unlocked. Quitting loses unsaved changes. "
+            f"If the user decides to continue, they can {setup}, then open FL again."
         )
     fix = session.link.not_answering("ctl.hello", DOCTOR_RECYCLE_SECONDS, "it cannot be reached").fix
     if ready is None:
