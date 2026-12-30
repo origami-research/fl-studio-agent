@@ -9,6 +9,7 @@ import hashlib
 import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -488,6 +489,68 @@ _FL_PERSISTED_DEVICES = {
     r"MIDI output\Microsoft GS Wavetable Synth": {"Port": "-1", "Sync": "0", "SendAllNotesOff": "1", "IDString": "-"},
     r"MIDI output\Microsoft MIDI Mapper": {"Port": "-1", "Sync": "0", "SendAllNotesOff": "1", "IDString": "-"},
 }
+
+
+_MIDI_ON = {"General": {"Enable MIDI output": "1"}, r"General\StepSeqForm": {"AutoSwitchChanFilter": "0"}}
+
+
+@pytest.mark.parametrize(("key", "value", "ready"), [
+    (None, None, True),  # with all that FL adds to these keys by itself
+    ("General", None, False),  # FL replies nowhere without the switch
+    ("General", {"Enable MIDI output": "0"}, False),
+    (r"Devices\MIDI input\FLMCP Req", {"ScriptFolder": "", "Port": "-1"}, False),
+    (r"Devices\MIDI output\FLMCP Res", {"Port": "-1"}, False),
+])
+def test_midi_ready_reads_what_a_running_fl_was_set_up_with(monkeypatch, key, value, ready):
+    from fl_mcp.fl import device_plan
+
+    root = rf"{IL}\FL Studio 26"
+    reg = _FakeRegistry()
+    reg.keys = {rf"{root}\{name}": dict(values) for name, values in _MIDI_ON.items()}
+    reg.keys |= {rf"{root}\Devices\{name}": dict(values) for name, values in _FL_PERSISTED_DEVICES.items()}
+    if key is not None and value is None:
+        del reg.keys[rf"{root}\{key}"]
+    elif key is not None:
+        reg.keys[rf"{root}\{key}"] |= value
+    before = json.dumps(reg.keys)
+    monkeypatch.setattr(device_plan.sys, "platform", "win32")
+    monkeypatch.setattr(install, "CurrentUserRegistry", lambda: reg)
+
+    assert device_plan.midi_ready(26) is ready
+    assert device_plan.midi_ready(25) is None  # that FL has no settings to read
+    assert json.dumps(reg.keys) == before
+
+
+def test_midi_ready_on_a_mac_reads_the_same_facts(reg):
+    from fl_mcp.fl import device_plan
+
+    assert device_plan.midi_ready(26) is None  # no file
+    reg.write_text(FRESH)
+    assert device_plan.midi_ready(26) is False
+    assert install.configure_midi((26,)).status == "OK"
+    assert device_plan.midi_ready(26) is True
+    reg.write_text("not xml")
+    assert device_plan.midi_ready(26) is None
+
+
+@pytest.mark.parametrize(("found", "ready"), [
+    (SimpleNamespace(installation=SimpleNamespace(major=25)), 25),  # the FL that runs, whatever else is installed
+    (SimpleNamespace(installation=None), None),
+    (OSError("closed meanwhile"), None),
+])
+def test_midi_ready_is_asked_of_the_fl_that_is_open(monkeypatch, found, ready):
+    from fl_mcp.fl import device_plan
+
+    def inspect(app):
+        if isinstance(found, OSError):
+            raise found
+        assert app == Path("/the/open/FL")
+        return found
+
+    monkeypatch.setattr(device_plan, "running_fl_app", lambda pid: {77: Path("/the/open/FL")}[pid])
+    monkeypatch.setattr(device_plan.profile, "inspect_host", inspect)
+    monkeypatch.setattr(device_plan, "midi_ready", lambda major: major)
+    assert device_plan.open_fl_midi_ready(77) == ready
 
 
 def test_device_plan_only_targets_verified_host_even_with_newer_preferences():

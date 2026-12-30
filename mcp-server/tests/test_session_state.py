@@ -701,26 +701,37 @@ def test_doctor_names_the_fl_that_answered_in_a_song_without_a_bridge(tmp_path, 
     assert report.project_session is None
 
 
-def test_doctor_silent_wire_fix_names_the_dialog_then_setup(tmp_path, monkeypatch):
-    """Ports self-heal (hot-plug, docs/21 A12), so a silent wire is a blocking
-    dialog, a missing controller assignment, or FL's MIDI output switched off;
-    setup repairs the last two and needs FL closed."""
+@pytest.mark.parametrize(("ready", "open_for", "first", "last"), [
+    (True, 180, "Stop and tell the user", "opens the song again"),
+    (True, 30, "still starting, wait", "restart FL"),
+    (True, None, "still starting, wait", "restart FL"),
+    (None, 180, "Stop and tell the user", "quit FL and run fl-mcp-install"),
+    (False, 180, "Close any dialog", "quit FL and run fl-mcp-install"),
+])
+def test_doctor_silent_controller_fix_fits_what_is_known(tmp_path, monkeypatch, ready, open_for, first, last):
+    """Issue #508: with FL's MIDI settings as setup left them, running setup again repairs nothing. It is named
+    when they differ, or could not be read."""
     from fl_mcp.session import link as link_mod
-    from fl_mcp.session import state as state_mod
 
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(state_mod, "fl_process_running", lambda: True)
-    # The probe recycles the silent wire (FL "running"); make_session's
-    # factory hands back another silent fake, exactly like the old monolith.
-    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [413, 414])
-    monkeypatch.setattr(link_mod, "RECYCLE_HELLO_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(state_mod, "fl_pids", lambda: [413])
+    for module in (state_mod, link_mod):
+        monkeypatch.setattr(module, "known_fl_pids", lambda: [413])
+    monkeypatch.setattr(link_mod, "process_started", lambda pid: None if open_for is None else 1000.0 - open_for)
+    monkeypatch.setattr(link_mod, "RECYCLE_HELLO_WAIT_SECONDS", 120.0)
+    monkeypatch.setattr(state_mod.device_plan, "midi_ready", lambda major: ready)
+    host = SimpleNamespace(installation=SimpleNamespace(major=26))
     session, _ = make_session(control=FakeControl(hello=None))
+    session.link._wall = lambda: 1000.0
+    monkeypatch.setattr(session.link, "hello", lambda **_: None)
 
-    report = session.doctor()
+    plane = state_mod._control_plane_status(session, {"fl_pid": 413, "fl_pid_alive": True}, host)
 
-    assert report.control_plane.connected is False
-    assert "dialog" in report.control_plane.fix.lower()
-    assert "quit FL and run fl-mcp-install" in report.control_plane.fix
+    assert (plane.connected, plane.fault) == (False, "controller_silent")
+    assert "dialog" in plane.fix and plane.fix.index(first) < plane.fix.index(last)
+    assert ("fl-mcp-install" in plane.fix) == (ready is not True)
+    assert (f"open for {open_for} s" in plane.detail) == (open_for is not None)
 
 
 @pytest.mark.parametrize(("running", "announced", "fault"), [

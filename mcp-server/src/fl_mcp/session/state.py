@@ -16,6 +16,7 @@ from fl_mcp.contract import FLLicense
 from fl_mcp.controller_version import CONTROLLER_BUILD
 from fl_mcp.core.carriers import spool
 from fl_mcp.fl import bridge as plugins
+from fl_mcp.fl import device_plan
 from fl_mcp.fl.paths import InvalidPreferences, fl_user_data_dir, log_dir, matches_fl_app
 from fl_mcp.fl.process import (
     ProcessListUnreadable,
@@ -262,7 +263,7 @@ def doctor(session: FLSession, *, clock: Callable[[], float] = time.time) -> Doc
         note_plane = failed_probe("note plane", exc)
 
     try:
-        control_plane = _control_plane_status(session, liveness)
+        control_plane = _control_plane_status(session, liveness, host)
         if liveness_error is not None:
             control_plane = failed_probe("bridge PID liveness", liveness_error)
     except Exception as exc:  # noqa: BLE001 - doctor must report failed probes
@@ -410,7 +411,27 @@ def _bridge_install(host: profile.Host | None) -> BridgeInstall:
         return BridgeInstall(installed=False, path="unknown", source=f"probe failed: {exc}")
 
 
-def _control_plane_status(session: FLSession, liveness: dict[str, int | bool | None]) -> PlaneStatus:
+def _silent_controller(session: FLSession, host: profile.Host | None) -> tuple[str, str]:
+    """What is known of an FL whose controller has not said hello, and the way back that fits it."""
+    detail = "FL Studio is running but the controller script has not said hello"
+    open_for = session.link.unanswered_for()
+    if open_for is not None:
+        detail += f"; FL has been open for {open_for:.0f} s"
+    ready = device_plan.midi_ready(host.installation.major) if host and host.installation else None
+    setup = "save the song, quit FL and run fl-mcp-install, which assigns the controller and turns on FL's MIDI output"
+    if ready is False:
+        return f"{detail}; FL's MIDI settings are not as setup left them", (
+            f"Close any dialog in FL, then check again. If it stays silent, {setup}, then open FL again."
+        )
+    fix = session.link.not_answering("ctl.hello", DOCTOR_RECYCLE_SECONDS, "it cannot be reached").fix
+    if ready is None:
+        return f"{detail}; FL's MIDI settings could not be read", f"{fix} If a restart does not help, {setup}."
+    return detail, fix
+
+
+def _control_plane_status(
+    session: FLSession, liveness: dict[str, int | bool | None], host: profile.Host | None,
+) -> PlaneStatus:
     try:
         wire = session.link.wire()
     except errors.ToolError as exc:
@@ -484,14 +505,8 @@ def _control_plane_status(session: FLSession, liveness: dict[str, int | bool | N
                 fix="Close any FL Studio dialogs, let the project load, then check the connection again.",
                 **liveness,
             )
-        return PlaneStatus(
-            connected=False,
-            fault="controller_silent",
-            detail="FL Studio is running but the controller script has not said hello",
-            fix=f"{errors.WAKE_CONTROLLER} If it stays silent, save the song, quit FL and run fl-mcp-install, which "
-            "assigns the controller and turns on FL's MIDI output, then open FL again.",
-            **liveness,
-        )
+        detail, fix = _silent_controller(session, host)
+        return PlaneStatus(connected=False, fault="controller_silent", detail=detail, fix=fix, **liveness)
     return PlaneStatus(
         connected=False,
         fault="fl_closed",

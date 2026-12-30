@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from fl_mcp import errors
 from fl_mcp.controller_version import CONTROLLER_BUILD, CONTROLLER_PROTOCOL_VERSION
 from fl_mcp.core.carriers.wire import ControlUnavailable
+from fl_mcp.fl import device_plan
 from fl_mcp.fl.process import known_fl_pids, process_started
 from fl_mcp.schemas import ControlResponse, HelloEvent
 
@@ -187,6 +188,7 @@ class ControlLink:
         # Known only while exactly one FL runs; with several, that wait stands.
         self._answered_pid: int | None = None
         self._answered_at = float("-inf")
+        self._heard_pid: int | None = None  # the last FL a hello came from, whether or not it answered after that
         self._pid_checked_at = float("-inf")
         self._hello: HelloEvent | None = None
         self._controller_id: str | None = None
@@ -229,7 +231,25 @@ class ControlLink:
             return errors.fl_stopped_answering(unchanged)
         if self.controlled_pid() is None and len(known_fl_pids() or ()) > 1:
             return errors.several_fl_studios()
+        open_for = self.unanswered_for()
+        if open_for is not None and open_for >= RECYCLE_HELLO_WAIT_SECONDS:
+            log.warning("controller_silent: FL has been open for %.0f s and never answered this session; "
+                        "replies on these ports: %s", open_for, self._reply_counts())
+            running = known_fl_pids() or []
+            set_up = device_plan.open_fl_midi_ready(running[0]) if len(running) == 1 else None
+            return errors.fl_never_answered(open_for, unchanged, set_up=set_up)
         return errors.control_plane_unavailable(op, timeout)
+
+    def unanswered_for(self) -> float | None:
+        """How long the one FL open has run without this session hearing anything from it. None when it was heard,
+        when none or several are open, or when the time cannot be told."""
+        pids = known_fl_pids() or []
+        if len(pids) != 1 or pids[0] in (self._heard_pid, self._answered_pid):
+            return None
+        if self._answered_pid is None and self._answered_at > float("-inf"):
+            return None  # an FL answered, and nothing showed which
+        started = process_started(pids[0])
+        return None if started is None else max(0.0, self._wall() - started)
 
     def diagnostics(self) -> list[dict[str, str | int]]:
         """Local, bounded evidence. Never retain operations, arguments, IDs or error text."""
@@ -252,10 +272,17 @@ class ControlLink:
             self._history.append({
                 "phase": phase, "result": result,
                 "elapsed_ms": round((time.monotonic() - start) * 1000), "budget_ms": round(timeout * 1000),
-                "dropped": getattr(self.control, "dropped_frames", 0),
-                "unmatched": getattr(self.control, "orphan_replies", 0),
-                "duplicates": getattr(self.control, "duplicate_replies", 0),
+                **self._reply_counts(),
             })
+
+    def _reply_counts(self) -> dict[str, str | int]:
+        """What arrived on the open ports and answered nothing. ``unmatched`` is a reply that came too late, or one
+        to another engine on the same ports; all zero on a silent FL means nothing came back (issue #508)."""
+        return {
+            "dropped": getattr(self.control, "dropped_frames", 0),
+            "unmatched": getattr(self.control, "orphan_replies", 0),
+            "duplicates": getattr(self.control, "duplicate_replies", 0),
+        }
 
     def _exchange(self, op: str, *, timeout: float, args: list[Any] | None = None) -> ControlResponse:
         control = self.wire()
@@ -273,6 +300,13 @@ class ControlLink:
         return self._observe(hello)
 
     def _observe(self, hello: HelloEvent) -> HelloEvent:
+        if hello.fl_pid is not None and hello.fl_pid != self._heard_pid:
+            self._heard_pid = hello.fl_pid
+            started = process_started(hello.fl_pid)
+            # After a slow start this tells a script FL loaded late from one that was loaded and not heard (issue #508).
+            log.info("first hello from FL %d: open for %s s, its controller script loaded for %s s", hello.fl_pid,
+                     "?" if started is None else round(self._wall() - started),
+                     "?" if hello.loaded_for is None else round(hello.loaded_for))
         if re.fullmatch(r"trial(?:\s+v[0-9]+(?:\.[0-9]+)*(?:\s+\[build [0-9]+\])?)?",
                         hello.fl_ver.strip(), re.IGNORECASE | re.ASCII):
             self.trial_observed = True
@@ -418,7 +452,7 @@ class ControlLink:
             # the same two fresh identity replies as the first live read.
             hello = self._connect(force=True, recycle_limit=recycle_limit)
             if hello is None:
-                raise errors.control_plane_unavailable("ctl.hello", LIVE_ANSWER_SECONDS)
+                raise self.not_answering("ctl.hello", LIVE_ANSWER_SECONDS, "nothing was changed")
             if self.stale_controller:
                 raise errors.controller_mismatch()
         else:
@@ -719,7 +753,7 @@ class ControlLink:
         # Some readers call the link directly. The first answer too has to come from a load of the script that is known.
         self.wire()
         if (self._controller_id is None or self.stale_controller) and self.hello(recycle_limit=timeout) is None:
-            raise errors.control_plane_unavailable(op, timeout)
+            raise self.not_answering(op, timeout, "this was not sent")
         if self.stale_controller:
             raise errors.controller_mismatch()
         args = global_index_args(op, args)

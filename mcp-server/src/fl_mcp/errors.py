@@ -207,6 +207,20 @@ def control_plane_unavailable(op: str, timeout: float) -> ToolError:
     )
 
 
+def fl_never_answered(open_for: float, unchanged: str, *, set_up: bool | None) -> ToolError:
+    """The one FL open has run for longer than a start takes and its controller never answered (issue #508). Asking
+    again does not bring it back: in the five starts seen, only starting FL again did. A restart alone does
+    not repair MIDI settings that differ from setup's (``set_up`` False), so setup is then named too."""
+    setup = "" if set_up is not False else "runs fl-mcp-install, because FL's MIDI settings are not as setup left them, "
+    return ToolError(
+        "control_plane_unavailable",
+        f"FL Studio has been open for {open_for / 60:.0f} min and has not answered once, so {unchanged}.",
+        f"Stop and tell the user. {WAKE_CONTROLLER} Do that once. If FL still does not answer, the user saves the "
+        f"song, closes FL Studio, {setup}and opens the song again. FL's trial cannot open a song it saved, so there a restart "
+        "loses what was changed since the song was opened, and the user decides.",
+    )
+
+
 def control_outcome_unknown() -> ToolError:
     """Delivery began but no trustworthy reply arrived. Never repeat a change blindly."""
     return ToolError(

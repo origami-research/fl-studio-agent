@@ -346,6 +346,105 @@ def test_a_new_session_says_when_several_fls_keep_it_from_choosing(monkeypatch, 
         session.pattern(1)
 
 
+def _silent_fl(monkeypatch, *, open_for: float | None, running=(4242,), set_up: bool | None = True):
+    """FL Studio open for ``open_for`` seconds, with a controller that never says a word."""
+    now = 1_000_000.0
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: list(running))
+    monkeypatch.setattr(link_mod, "process_started", lambda pid: None if open_for is None else now - open_for)
+    monkeypatch.setattr(link_mod, "RECYCLE_HELLO_WAIT_SECONDS", 120.0)
+    silent = FakeControl(hello=None)
+    silent.pid = None if len(running) > 1 else running[0]
+    monkeypatch.setattr(link_mod.device_plan, "open_fl_midi_ready", lambda pid: set_up)
+    session, store = make_session(control=silent)
+    clock = FakeClock()
+    session.link._clock, session.link._sleep, session.link._wall = clock, clock.sleep, lambda: now
+    session.link._control_factory = lambda: silent
+    return session, store, silent, clock
+
+
+@pytest.mark.parametrize("set_up", [True, False, None], ids=["set up", "not set up", "unreadable"])
+@pytest.mark.parametrize("cold", [False, True], ids=["loopMIDI's ports", "the engine's own ports"])
+@pytest.mark.parametrize("ask", [
+    lambda link: link.confirm_host(), lambda link: link.request("mixer.setCurrentTempo", [90], timeout=8.0),
+], ids=["identity", "request"])
+def test_an_fl_open_for_minutes_that_never_answered_gets_one_way_back(monkeypatch, caplog, ask, cold, set_up):
+    """Issue #508: 5 of 867 starts never answered and only another start of FL helped. The advice to wait and
+    retry had no end."""
+    session, store, silent, clock = _silent_fl(monkeypatch, open_for=180, set_up=set_up)
+    silent.announces_hello = cold
+    with pytest.raises(errors.ToolError) as excinfo:
+        ask(session.link)
+
+    failed = excinfo.value
+    assert failed.category == "control_plane_unavailable" and not failed.retryable
+    assert "open for 3 min and has not answered once" in failed.message
+    assert "still starting" not in failed.fix and "Do that once" in failed.fix
+    assert failed.fix.index("Refresh device list") < failed.fix.index("saves the song, closes FL Studio, ")
+    assert ("runs fl-mcp-install" in failed.fix) == (set_up is False)  # a restart alone repairs no settings
+    assert "trial cannot open a song it saved" in failed.fix
+    assert "controller_silent" in caplog.text
+    assert {op for op, _ in silent.calls} <= {"ctl.hello", "ping"}, "an edit was sent to an FL that never answered"
+    assert store.writes == [] and clock() <= 5 + 120 + 8 + 8
+
+
+@pytest.mark.parametrize("late", [0, 3], ids=["nothing came back", "replies came too late"])
+def test_the_log_tells_an_fl_that_never_replied_from_one_whose_replies_came_late(monkeypatch, caplog, late):
+    """A traced start on 2026-12-30 replied ten times and none arrived in time; the log could not say which it was."""
+    session, _, silent, _ = _silent_fl(monkeypatch, open_for=180)
+    silent.orphan_replies = late
+    with pytest.raises(errors.ToolError, match="has not answered once"):
+        session.link.confirm_host()
+
+    line, = {r.getMessage() for r in caplog.records if "controller_silent" in r.getMessage()}
+    assert f"'unmatched': {late}" in line
+
+
+@pytest.mark.parametrize(("open_for", "running", "says"), [
+    (119, (4242,), "did not answer in time"),  # it can still be starting
+    (None, (4242,), "did not answer in time"),  # nothing shows how long it has been open
+    (180, (4242, 5151), "More than one FL Studio is open"),
+])
+def test_an_fl_is_not_called_silent_from_its_start_without_proof(monkeypatch, open_for, running, says):
+    session, *_ = _silent_fl(monkeypatch, open_for=open_for, running=running)
+    assert session._ensure_hello() is None
+    assert says in session.link.not_answering("ctl.save", 8.0, "nothing was saved").message
+
+
+def test_an_fl_that_was_heard_is_not_called_silent_from_its_start(monkeypatch):
+    session, _, control, _ = _silent_fl(monkeypatch, open_for=180)
+    link = session.link
+    control.hello = HELLO.model_copy(update={"fl_pid": 4242})
+    control.handlers["ctl.hello"] = control.handlers["ping"] = _silence
+    assert link._await_hello(1.0).fl_pid == 4242  # a greeting, and then nothing
+    assert link.unanswered_for() is None
+    assert "did not answer in time" in link.not_answering("ctl.save", 8.0, "nothing was saved").message
+    link.stopped_answering = True
+    assert "stopped answering" in link.not_answering("ctl.save", 8.0, "nothing was saved").message
+
+    link.stopped_answering = False
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [5151])  # started again, and this one is silent
+    assert link.unanswered_for() == 180
+    assert "has not answered once" in link.not_answering("ctl.save", 8.0, "nothing was saved").message
+
+
+def test_an_answer_from_an_fl_nobody_named_proves_no_silence(monkeypatch):
+    session, *_ = _silent_fl(monkeypatch, open_for=180)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [4242, 5151])
+    session.link._answered(1.0)
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [4242])
+    assert session.link.unanswered_for() is None
+
+
+def test_the_log_tells_a_late_script_from_one_that_was_not_heard(monkeypatch, caplog):
+    session, _, control, _ = _silent_fl(monkeypatch, open_for=72)
+    caplog.set_level("INFO", logger=link_mod.__name__)
+    for loaded in (58.4, 60.0):
+        control.hello = HELLO.model_copy(update={"fl_pid": 4242, "loaded_for": loaded})
+        session.link._await_hello(1.0)
+    said = [r.getMessage() for r in caplog.records if "first hello" in r.getMessage()]
+    assert said == ["first hello from FL 4242: open for 72 s, its controller script loaded for 58 s"]
+
+
 def test_silent_wire_does_not_recycle_when_fl_is_closed(monkeypatch):
     silent = FakeControl(hello=None)
     calls: list[bool] = []

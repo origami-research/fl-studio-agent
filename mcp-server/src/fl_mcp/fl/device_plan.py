@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from fl_mcp import profile
 
 from . import bridge, client_pins, install
 from . import paths as flpaths
+from .process import running_fl_app
 
 
 class PlanError(OSError):
@@ -63,6 +65,30 @@ def registry_plan(registry: install.FLRegistry, major: int) -> list[dict]:
         result.append({"key": path, "before": before, "after": after,
                        "existed": not missing, "parents": missing[1:]})
     return result
+
+
+def midi_ready(major: int) -> bool | None:
+    """Whether FL's settings assign the controller and let it reply, read only. None when they cannot be read.
+    FL adds values of its own to these keys, and lists our reply port as an input again, so only what setup
+    writes is compared."""
+    try:
+        if sys.platform != "win32":
+            data = _read(install.reg_xml_path())
+            state = install._reg_xml_state((data or b"").decode(), major)
+            return None if state == "invalid" else state == "ok"
+        rows = registry_plan(install.CurrentUserRegistry(), major)
+    except (OSError, ValueError, LookupError):
+        return None
+    return all(row["before"].get(name) == value for row in rows for name, value in (row["after"] or {}).items())
+
+
+def open_fl_midi_ready(pid: int) -> bool | None:
+    """``midi_ready`` for the FL Studio this process runs. None when that cannot be told."""
+    try:
+        installed = profile.inspect_host(running_fl_app(pid)).installation
+    except (OSError, subprocess.SubprocessError, IndexError, RuntimeError):
+        return None
+    return midi_ready(installed.major) if installed else None
 
 
 def _midi_xml(original: bytes | None, major: int) -> bytes:
