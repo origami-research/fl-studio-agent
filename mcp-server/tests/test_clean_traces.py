@@ -109,9 +109,10 @@ def trial_fl() -> FakeControl:
                 for i, name in enumerate(["Master", *TEMPLATE_CHANNELS])
             ],
             "transport.stop": lambda args: None,
-            "ctl.record": lambda args: state.update(meters=args[0]["meters"]) or {"job": 1},
+            "ctl.record": lambda args: state.update(meters=args[0]["meters"], first=args[0]["start"]) or {"job": 1},
             "ctl.job": lambda args: {
-                "id": 1, "phase": "done", "peaks": [[t, 0.5 if t in (0, 1) else 0.0] for t in state["meters"]],
+                "id": 1, "phase": "done", "first": state["first"],
+                "peaks": [[t, 0.5 if t in (0, 1) else 0.0] for t in state["meters"]],
             },
         },
     )

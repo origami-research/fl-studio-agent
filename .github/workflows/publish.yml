@@ -8,7 +8,8 @@ name: publish
 # the downloads, uploads to PyPI and waits for smoke and registration.
 # The tested Mac and Windows Bridges and evidence.json come from this repository's
 # prerelease candidate-<tag>. The Mac one must be what this runner's tools build,
-# byte for byte, or the publisher refuses it.
+# byte for byte before any owner signing. Only the owner signs, before qualification.
+# The runner verifies the pinned handoff and never receives a signing key.
 #
 # Secrets (repository Actions secrets, never printed):
 #   PYPI_API_TOKEN       the PyPI token for fl-studio-agent
@@ -27,6 +28,9 @@ on:
       wheel_sha256:
         description: SHA-256 of the reviewed wheel pinned by Desktop
         required: true
+      mac_signing_sha256:
+        description: For a signed Mac Bridge, reviewed SHA-256 of the owner's mac-signing.json
+        required: false
       resume:
         description: finish an interrupted publication of the same commit
         type: boolean
@@ -61,6 +65,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           COMMIT: ${{ inputs.commit }}
           WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
+          MAC_SIGNING_SHA256: ${{ inputs.mac_signing_sha256 }}
           RESUME: ${{ inputs.resume && '--resume' || '' }}
           OSS_PRIVATE_REMOTE: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
           GH_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
@@ -70,8 +75,10 @@ jobs:
           # its token check before any upload or push: a dry run of everything that needs macOS.
           [ -z "$GH_TOKEN" ] || gh auth setup-git
           scripts/oss/build-public-mirror.sh "$RUNNER_TEMP/mirror.git"
+          mac_args=()
+          if [ -n "$MAC_SIGNING_SHA256" ]; then mac_args=(--mac-signing-sha256 "$MAC_SIGNING_SHA256"); fi
           scripts/oss/publish-public-mirror.sh --repo origami-research/fl-studio-agent --tag "$TAG" \
             --commit "$COMMIT" --wheel-sha256 "$WHEEL_SHA256" \
             --windows-bridge "$RUNNER_TEMP/candidate/fl-mcp-bridge-windows-x64.dll" --evidence "$RUNNER_TEMP/candidate/evidence.json" \
             --mac-bridge "$RUNNER_TEMP/candidate/fl-mcp-bridge-macos-universal.dylib" \
-            --mirror "$RUNNER_TEMP/mirror.git" --i-approve-publication $RESUME
+            --mirror "$RUNNER_TEMP/mirror.git" --i-approve-publication "${mac_args[@]}" $RESUME

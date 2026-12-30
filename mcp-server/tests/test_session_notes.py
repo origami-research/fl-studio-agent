@@ -144,8 +144,10 @@ def song_records(project: Path, channel: int = 0) -> list[flp.NoteRecord]:
 def kernel_track(session, channel: int = 0) -> sdk.Track:
     """A track whose reads and writes cross the kernel's wire, which carries only Note's fields."""
     class Kernel:
-        def read_notes(self, target):
-            return [Note(**n.model_dump()) for n in session.read_notes(target)]
+        def read_notes(self, *args):
+            call = wire.encode_call("read_notes", args, {})
+            notes = session.read_notes(**wire.decode_call(wire.parse_from_kernel(wire.encode(call))))
+            return [Note(**n.model_dump()) for n in notes]
 
         def write_notes(self, *args):
             call = wire.encode_call("write_notes", args, {})
@@ -187,6 +189,20 @@ def test_a_note_copied_to_another_roll_gets_fls_defaults(project):
     first = song_records(project, 1)[0]
     assert first == flp.NoteRecord(53, 0, 1, 1.0, pan=1, channel=1, midi_channel=3)
     assert song_records(project) == [SLID]
+
+
+def test_a_replace_cannot_assign_a_slide_to_the_wrong_duplicate(project):
+    flpkit.write_notes(project, [SLID, BENT], channel=0, pattern=1, mode="replace")
+    session, _, spool = song_session(project)
+    track = kernel_track(session)
+    original = track.notes()
+    # These look identical across the kernel wire. Their positions select different settings.
+    user_saves(spool, BENT, SLID)
+    saved = project.read_bytes()
+    original[0].key += 1
+    with pytest.raises(WriteRejected, match="changed"):
+        track.write(original, mode="replace")
+    assert not spool.edits and project.read_bytes() == saved
 
 
 @pytest.mark.parametrize("lost", [
@@ -261,6 +277,67 @@ def test_replacing_from_an_old_read_cannot_erase_a_later_addition(project):
     assert project.read_bytes() == current
     assert [n.key for n in track.notes()] == [53, 65]
     assert spool.edits == ["add_notes", "add_notes"]
+
+
+@pytest.mark.parametrize("changed", ["channel", "pattern"])
+def test_a_track_read_does_not_return_the_new_occupants_notes(project, changed):
+    control = live_template()
+    control.handlers.update({
+        "patterns.patternMax": lambda _: 1,
+        "patterns.getPatternName": lambda _: "Verse",
+        "patterns.getPatternLength": lambda _: 16,
+        "channels.getChannelName": lambda _: "808 Kick",
+    })
+    session, _, spool = song_session(project, control)
+    track = sdk.FL(session).pattern().track("808 Kick")
+    assert track.notes() == []
+    user_saves(spool, Note(65, 1, 1))
+    op = "channels.getChannelName" if changed == "channel" else "patterns.getPatternName"
+    control.handlers[op] = lambda _: "Different"
+    with pytest.raises(errors.ToolError, match="Different") as refused:
+        track.notes()
+    assert refused.value.category == "unknown_target" and not refused.value.retryable
+    assert session.seen.notes(TARGET) == [] and not spool.edits
+
+
+@pytest.mark.parametrize("read_first", [True, False])
+def test_a_merge_readback_does_not_authorize_erasing_a_note_added_during_the_save(project, read_first):
+    session, _, spool = song_session(project)
+    track = kernel_track(session)
+    if read_first:
+        assert track.notes() == []
+
+    def draws_then_saves(_):
+        spool.live[1, 0].append(Note(65, 1, 1))
+        spool.save()
+
+    session.link.control.handlers["ctl.save"] = draws_then_saves
+    assert track.write([Note(60, 0, 1)]).total == 2
+    session.link.control.handlers["ctl.save"] = spool.save
+    saved = project.read_bytes()
+    with pytest.raises(WriteRejected, match="changed"):
+        track.write([], mode="replace")
+    assert spool.edits == ["add_notes"] and project.read_bytes() == saved
+    assert keys(track.notes()) == [(60, 0), (65, 1)]
+    assert track.write([], mode="replace").total == 0
+
+
+def test_a_merge_readback_does_not_authorize_erasing_a_changed_setting(project):
+    session, _, spool = song_session(project)
+    track = kernel_track(session)
+    user_saves(spool, SLID)
+    assert len(track.notes()) == 1
+
+    def bends_then_saves(_):
+        spool.live[1, 0][0] = BENT
+        spool.save()
+
+    session.link.control.handlers["ctl.save"] = bends_then_saves
+    assert track.write([Note(60, 1, 1)]).total == 2
+    session.link.control.handlers["ctl.save"] = spool.save
+    with pytest.raises(WriteRejected, match="changed"):
+        track.write([], mode="replace")
+    assert spool.edits == ["add_notes"] and song_records(project)[0] == BENT
 
 
 @pytest.mark.parametrize("replacement", [[], [Note(60, 0, 1)]], ids=["clear", "fresh"])

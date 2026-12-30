@@ -8,6 +8,23 @@ trap 'rm -rf "$root"' EXIT
 cd "$root"
 mkdir -p bin home mirror.git/{scripts,mcp-server,docs/releases,native/bridge} scripts/oss native/scripts docs/oss files/release records harness/live
 cp "$here"/{check_release.py,evidence.py,publish-public-mirror.sh} scripts/oss/
+# Keep the real verifier and receipt checks. Replace only the two Mac inspections.
+cp "$here/mac_bridge.py" scripts/oss/bridge_fixture.py
+cat > scripts/oss/mac_bridge.py <<'VERIFY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bridge_fixture as bridge
+assert sys.argv[1] == "verify"
+bridge.check_original = lambda path, data: {"arm64": "linker ad hoc", "x86_64": "unsigned"}
+def check_signed(path, data, team, identity):
+    assert data == b"signed mac\n"
+    with Path("events").open("a") as log:
+        print("verified signed mac", file=log)
+    return {"arm64": "time", "x86_64": "time"}
+bridge.check_signed = check_signed
+bridge.main(sys.argv[1:])
+VERIFY
 # The real suite is not published, so the publisher is rehearsed against a small one.
 cat > harness/live/suite.py <<'SUITE'
 BUILDS = {"1.0": "1.0.0.10", "2.0": "2.0.0.20"}
@@ -32,7 +49,7 @@ echo "Status: $status" > "$OSS_VERIFICATION_REPORT"
 echo "Public commit: $FAKE_SHA" >> "$OSS_VERIFICATION_REPORT"
 echo "Wheel SHA-256: $(cat files/digest)" >> "$OSS_VERIFICATION_REPORT"
 if [ "$CASE" = tampered ]; then echo changed > "$OSS_VERIFIED_DIST/test.whl"; fi
-if [ "$CASE" = released-other-mac ]; then echo other > "$OSS_VERIFIED_DIST/fl-mcp-bridge-macos-universal.dylib"; fi
+if [ "$CASE" = released-other-mac ] || [ "$CASE" = signed-other-build ]; then echo other > "$OSS_VERIFIED_DIST/fl-mcp-bridge-macos-universal.dylib"; fi
 VERIFY
 # Stands in for the finished-library check, which needs macOS and a real library.
 cat > native/scripts/check_shipped_bridge.sh <<'CHECK'
@@ -41,6 +58,7 @@ echo "check $sha" >> events
 case "$CASE" in
   check-fails|resume-check-fails) echo "sha256 $sha"; exit 1 ;;
   check-cannot-run) exit 2 ;;
+  signed-mutated) echo changed > "$1"; echo "sha256 $sha" ;;
   check-other-file) echo "sha256 ${sha//?/0}" ;;
   *) echo "sha256 $sha" ;;
 esac
@@ -311,8 +329,14 @@ rehearse() {
     no-mac-file) mac=(--mac-bridge none.dylib) ;;
     swapped-mac|resume-swapped-mac) mac=(--mac-bridge other.dylib) ;;
     other-build) echo other > tested.dylib ;;
+    signed-unpinned) mac=(--mac-bridge signed/tested.dylib) ;;
+    signed-*) mac=(--mac-bridge signed/tested.dylib --mac-signing-sha256 "$receipt_pin") ;;
   esac
   case "$scenario" in
+    signed-unpinned) refusal="supply the reviewed --mac-signing-sha256" ;;
+    signed-other-build) refusal="Mac rebuild differs" ;;
+    signed-swapped) refusal="different signed Mac Bridge" ;;
+    signed-mutated) refusal="Mac Bridge changed during checks" ;;
     record-*|untested-bridge) refusal="^NOT PROVEN in real FL Studio" ;;
     no-mac-*) refusal="^refusing: no tested Mac Bridge file" ;;
     swapped-mac|resume-swapped-mac|other-build) refusal="^refusing: --mac-bridge is not what this source builds" ;;
@@ -393,3 +417,35 @@ for scenario in released-other-mac released-other-bridge missing corrupt partial
 done
 rm -r release
 rehearse interrupted pass "test.whl test.tar.gz " --resume
+
+# An interrupted release packages only the approved final bytes. The record stays private.
+mkdir signed
+echo 'signed mac' > signed/tested.dylib
+python3 -I - "$fake_sha" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+asset = Path("files/release/fl-mcp-bridge-macos-universal.dylib")
+before = hashlib.sha256(asset.read_bytes()).hexdigest()
+asset.write_bytes(Path("signed/tested.dylib").read_bytes())
+after = hashlib.sha256(asset.read_bytes()).hexdigest()
+sums = asset.with_name("SHA256SUMS")
+sums.write_text(sums.read_text().replace(before, after))
+Path("signed/mac-signing.json").write_text(json.dumps(dict(
+    tag="v1.2.3", commit=sys.argv[1], compiler_sha256=before, signed_sha256=after,
+    team="A123456789", identity="A" * 40, before={"arm64": "linker ad hoc", "x86_64": "unsigned"},
+    secure_timestamps={"arm64": "time", "x86_64": "time"}), indent=2, sort_keys=True) + "\n")
+PY
+receipt_pin=$(shasum -a 256 signed/mac-signing.json | cut -d' ' -f1)
+for scenario in signed-unpinned signed-other-build signed-mutated; do
+  rehearse "$scenario" fail "" --resume
+  unpublished
+done
+echo swapped > signed/tested.dylib
+rehearse signed-swapped fail "" --resume
+unpublished
+echo 'signed mac' > signed/tested.dylib
+rm -r release
+rehearse signed-resume pass "" --resume
+grep -qx "verified signed mac" events
+grep -qx "check $(shasum -a 256 signed/tested.dylib | cut -d' ' -f1)" events

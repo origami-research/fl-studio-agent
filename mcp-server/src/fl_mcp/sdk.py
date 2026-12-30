@@ -1593,7 +1593,7 @@ class Track:
         """The notes on this track's pattern, read as fl's own description says: those in
         the song FL opened, with this session's writes applied."""
         target = Target(pattern=self.pattern, channel=self.channel)
-        notes = self._fl._session.read_notes(target)
+        notes = self._fl._session.read_notes(target, self._check)
         revision = roll_revision(notes)
         self._last_read = target, revision
         return _from_roll(self.pattern, self.channel, notes, revision)

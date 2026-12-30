@@ -7,11 +7,8 @@
 #include <unistd.h>
 
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <mutex>
 #include <thread>
 
 namespace bridge_udp {
@@ -78,19 +75,13 @@ std::string BuildFrame(const std::string &token_hex, const std::string &payload)
   return frame;
 }
 
-// Everything the receive thread touches. Co-owned (shared_ptr) by the thread
-// and the transport so a detached thread can never dangle: whichever side
-// finishes last frees it. The thread closes the socket fd on exit - it is the
-// fd's owner - so Stop() never races a close against a concurrent recvfrom.
+// Everything the receive thread touches. The transport owns it and joins the thread before freeing it.
 struct UdpTransport::Shared {
   int fd = -1;
   int port = 0;
   std::string token_hex;
   std::atomic<bool> stop{false};
   bridge_core::CommandQueue queue;
-  std::mutex exit_mu;
-  std::condition_variable exit_cv;
-  bool exited = false;
   std::atomic<std::uint64_t> received{0};
   std::atomic<std::uint64_t> accepted{0};
   std::atomic<std::uint64_t> rejected_frame{0};
@@ -112,7 +103,7 @@ struct UdpTransport::Shared {
       if (ready <= 0) continue;  // timeout or EINTR: re-check stop and wait again
       struct sockaddr_in src;
       socklen_t src_len = sizeof(src);
-      ssize_t n = recvfrom(fd, buffer.data(), buffer.size(), 0,
+      ssize_t n = recvfrom(fd, buffer.data(), buffer.size(), MSG_DONTWAIT,
                            reinterpret_cast<struct sockaddr *>(&src), &src_len);
       if (n < 0) continue;
       received.fetch_add(1, std::memory_order_relaxed);
@@ -141,20 +132,14 @@ struct UdpTransport::Shared {
       accepted.fetch_add(1, std::memory_order_relaxed);
       queue.Push(std::move(datagram));
     }
-    close(fd);
-    {
-      std::lock_guard<std::mutex> lock(exit_mu);
-      exited = true;
-    }
-    exit_cv.notify_all();
   }
 };
 
-UdpTransport::UdpTransport(std::shared_ptr<Shared> shared) : shared_(std::move(shared)) {}
+UdpTransport::UdpTransport(std::unique_ptr<Shared> shared) : shared_(std::move(shared)) {}
 
 std::unique_ptr<UdpTransport> UdpTransport::Start(const std::vector<std::string> &roots,
                                                   std::size_t queue_capacity) {
-  auto shared = std::make_shared<Shared>(queue_capacity);
+  auto shared = std::make_unique<Shared>(queue_capacity);
 
   shared->token_hex = RandomTokenHex();
   if (shared->token_hex.size() != kTokenHexLen) return nullptr;
@@ -203,35 +188,30 @@ std::unique_ptr<UdpTransport> UdpTransport::Start(const std::vector<std::string>
     return nullptr;
   }
 
-  std::unique_ptr<UdpTransport> transport(new UdpTransport(shared));
+  std::unique_ptr<UdpTransport> transport(new UdpTransport(std::move(shared)));
   transport->port_file_paths_ = std::move(published);
-  std::thread([shared]() { shared->ReceiveLoop(); }).detach();
+  transport->receiver_ = std::thread(&Shared::ReceiveLoop, transport->shared_.get());
   return transport;
 }
 
-UdpTransport::~UdpTransport() { Stop(kJoinTimeoutMs); }
+UdpTransport::~UdpTransport() { Stop(); }
 
-void UdpTransport::Stop(int join_timeout_ms) {
-  if (stopped_) return;
-  stopped_ = true;
+void UdpTransport::Stop() {
   // Unpublish first so no new client traffic targets a dying transport.
   for (const std::string &path : port_file_paths_) unlink(path.c_str());
+  port_file_paths_.clear();
   shared_->stop.store(true, std::memory_order_relaxed);
-  std::unique_lock<std::mutex> lock(shared_->exit_mu);
-  stopped_cleanly_ = shared_->exit_cv.wait_for(lock, std::chrono::milliseconds(join_timeout_ms),
-                                               [this] { return shared_->exited; });
-  // The thread was started detached and co-owns `shared_`, so there is nothing
-  // to join: if it has not exited by the deadline we simply walk away and it
-  // frees the shared state on its next poll cycle (at most kPollIntervalMs
-  // out). FL's GUI thread is never held hostage (docs/22 s2).
+  // FL unloads the library right after this. A signal that the thread is about to
+  // end is not enough: its last instructions would run in unmapped memory.
+  if (receiver_.joinable()) receiver_.join();
+  if (shared_->fd >= 0) close(shared_->fd);
+  shared_->fd = -1;
 }
-
-bool UdpTransport::stopped_cleanly() const { return stopped_cleanly_; }
 
 bridge_core::CommandQueue &UdpTransport::queue() { return shared_->queue; }
 
 bool UdpTransport::SendAck(const std::string &reply_to, const std::string &payload) {
-  if (stopped_ || reply_to.size() != sizeof(struct sockaddr_in)) return false;
+  if (shared_->fd < 0 || reply_to.size() != sizeof(struct sockaddr_in)) return false;
   std::string frame = BuildFrame(shared_->token_hex, payload);
   struct sockaddr_in dest;
   memcpy(&dest, reply_to.data(), sizeof(dest));

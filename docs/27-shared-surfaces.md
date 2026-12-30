@@ -77,7 +77,7 @@ The profile is the single home for version-specific facts. Loading order is expl
 ## 5. Edits by the user
 
 FL has no push for score edits.
-`Seen` (`store.py`) keeps the notes the caller last read or wrote in each roll. A replace or clear compares them with FL's notes now, as FL stores them, and is refused when they differ, until the caller reads the roll again. No clock is involved. Any edit, adding included, is refused after a change `fl` has no record of making, until a new run reads the song ([ENGINE-STOP-ON-CHANGE](design-decisions.md#engine-stop-on-change)).
+`Seen` (`store.py`) keeps the notes the caller last read or wrote in each roll. A replace or clear compares them with FL's notes now, as FL stores them, and is refused when they differ, until the caller reads the roll again. No clock is involved. Any edit, adding included, is refused after a change `fl` has no record of making, until a new run reads the song ([ENGINE-CHECK-SONG-BEFORE-USE](design-decisions.md#engine-check-song-before-use)).
 
 ## 6. Bridge wire additions
 

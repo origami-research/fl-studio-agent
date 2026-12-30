@@ -15,9 +15,9 @@ std::unique_ptr<UdpTransport> UdpTransport::Start(const std::vector<std::string>
   return nullptr;
 }
 
+struct UdpTransport::Shared {};  // never made: there is no receive thread here
 UdpTransport::~UdpTransport() = default;
-void UdpTransport::Stop(int) {}
-bool UdpTransport::stopped_cleanly() const { return false; }
+void UdpTransport::Stop() {}
 bridge_core::CommandQueue &UdpTransport::queue() {
   std::terminate();  // Start() always returns null, so this is unreachable.
 }

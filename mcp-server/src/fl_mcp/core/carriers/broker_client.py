@@ -50,6 +50,27 @@ class BrokerControl:
         pids = bridged_pids(self._session_spool_root)
         return pids[0] if len(pids) == 1 else None
 
+    def announced_controller(self, pid: int) -> str | None:
+        """Ask only an existing broker for what arrived before this run. Never start one."""
+        try:
+            endpoint = _read_endpoint(self._endpoint.port_file)
+            if endpoint is None:
+                return None
+            with (
+                socket.create_connection((endpoint.host, endpoint.port), timeout=0.5) as conn,
+                conn.makefile("r", encoding="utf-8") as reader,
+            ):
+                if not authenticate(conn, reader, endpoint):
+                    return None
+                conn.sendall((json.dumps({"kind": "announcement", "pid": pid}) + "\n").encode())
+                reply = json.loads(reader.readline(MAX_BROKER_LINE_BYTES))
+                if isinstance(reply, dict) and reply.get("kind") == "announcement":
+                    load = reply.get("controller_id")
+                    return load if isinstance(load, str) else None
+        except (OSError, ValueError, RecursionError):
+            return None
+        return None
+
     def is_live(self) -> bool:
         return self._hello is not None and self.target_pid() == self._pid
 

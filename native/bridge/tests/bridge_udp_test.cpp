@@ -374,14 +374,7 @@ int main() {
       CHECK(stats.rejected_oversize == 1);
       CHECK(transport->queue().Drain(10).empty());
 
-      // Shutdown: bounded, clean, unpublished.
-      auto t0 = std::chrono::steady_clock::now();
-      transport->Stop(bridge_udp::kJoinTimeoutMs);
-      auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                         std::chrono::steady_clock::now() - t0)
-                         .count();
-      CHECK(elapsed <= bridge_udp::kJoinTimeoutMs + 100);
-      CHECK(transport->stopped_cleanly());
+      transport->Stop();
       CHECK(ReadFile(preferred + "/" + bridge_udp::kPortFileName).empty());
     }
   }

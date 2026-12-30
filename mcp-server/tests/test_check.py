@@ -203,6 +203,22 @@ def test_only_the_bars_asked_for_are_heard(loop_mode, song, playing):
     assert second["Kick"].sounded is True
 
 
+def test_a_bar_over_before_the_first_meter_reading_is_unknown(song, playing):
+    control = playing({1: 0.5}, loop_mode=1)
+    control.handlers.update(bars(96, per_bar=0.25))
+    control.fl.step = 12  # the first reading would be at tick 24, in the next bar
+    with pytest.raises(errors.ToolError, match="Which channels sound in bars 1-1 is unknown") as exc:
+        seeded(control, song).check(1, 1)
+    assert not exc.value.retryable and not control.fl.playing
+
+
+def test_one_meter_reading_just_inside_a_short_bar_counts(song, playing):
+    control = playing({1: 0.5}, loop_mode=1)
+    control.handlers.update(bars(96, per_bar=0.25))
+    control.fl.step = 11
+    assert by_name(seeded(control, song).check(1, 1))["Kick"].sounded is True
+
+
 def test_a_song_that_ends_inside_the_bars_is_heard_to_its_end(song, playing):
     control = playing({1: hit(1500), 4: hit(0)}, loop_mode=1)
     ch = by_name(seeded(control, song).check(4, 2))

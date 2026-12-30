@@ -46,7 +46,7 @@ except ImportError:
 SCRIPT_VER = "0.2.15"
 # The sha256 of this file with these 64 characters as zeros: which script FL has in memory.
 # Regenerate with `python -m fl_mcp.controller_version`.
-SCRIPT_BUILD = "0dd6fe85b64213bf7ea08d4a8b428905aaf63861c5fbb12f2cdd40be197408a0"
+SCRIPT_BUILD = "c1eb0558c8cb9f15a3d76e1e27bb8ab7eb44e0b01e55376391390defb49c7d02"
 # Address one loaded song in one controller lifetime, even on PID reuse.
 # This is a routing label on the shared wire, never a credential.
 _INSTANCE = os.urandom(16).hex()
@@ -1134,7 +1134,6 @@ def _hello_fields():
         "hold": _hold,
         "loaded_for": round(time.monotonic() - _LOADED, 3),
         "ppq": general.getRecPPQ(),
-        "tempo": mixer.getCurrentTempo(),
     }
 
 

@@ -211,15 +211,18 @@ int main(int argc, char **argv) {
   says(false, "saves=", "while FL writes");
   fs::rename(saved.string() + "~", saved);
   says(true, "saves=" + number + " 4\nsong_file=" + saved.string() + "\nsong_size=4\n", "after a save");
-  // FL unloads the library with the song it leaves. The next song's Bridge must not pass for that one.
-  Call<void>(25);
-  dlclose(lib);
-  if (dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD)) Stop("the library stayed loaded");
-  lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-  if (!lib) Stop(dlerror());
-  create = reinterpret_cast<void *(*)(void *, P)>(dlsym(lib, "CreatePlugInstance"));
-  plugin = create(&host, 7);
-  Tick(6);
+  // FL unloads the library with the song it leaves. A Bridge thread still in it would crash FL, but only
+  // sometimes, so many songs follow. The next song's Bridge must not pass for that one.
+  for (int song_change = 0; song_change < 30; ++song_change) {
+    Call<void>(25);
+    dlclose(lib);
+    if (dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD)) Stop("the library stayed loaded");
+    lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!lib) Stop(dlerror());
+    create = reinterpret_cast<void *(*)(void *, P)>(dlsym(lib, "CreatePlugInstance"));
+    plugin = create(&host, 7);
+    Tick(6);
+  }
   const std::string next_song = ask(0);
   if (atoll(next_song.c_str()) <= 0 || atoll(next_song.c_str()) == atoll(number.c_str())) {
     ++bad; printf("FAIL saves: the next song's Bridge answered \"%s\", the last song's was number %s\n", next_song.c_str(), number.c_str());

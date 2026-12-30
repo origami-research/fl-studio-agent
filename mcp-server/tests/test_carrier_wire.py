@@ -167,6 +167,60 @@ def host_wire(request, rig, monkeypatch, tmp_path):
         assert not worker.is_alive()
 
 
+@pytest.mark.parametrize("announced", [False, True])
+@pytest.mark.parametrize("switch", [False, True])
+def test_first_contact_checks_the_load_announced_before_the_request(host_wire, monkeypatch, tmp_path, switch, announced):
+    """Real MIDI framing on direct and broker ports. Nothing has requested a hello yet."""
+    control, incoming, outgoing, root = host_wire
+    pid = os.getpid()
+    monkeypatch.setattr(wire, "fl_pids", lambda: [pid])
+    monkeypatch.setattr(spool_mod, "spool_roots", lambda: [])  # no Bridge for this run
+    fields = (26, 1, 5, 5384, "Producer Edition")
+    monkeypatch.setattr(script, "ui", types.SimpleNamespace(getVersion=lambda mode=4: fields[mode]))
+    monkeypatch.setattr(script, "general", types.SimpleNamespace(
+        getRecPPQ=lambda: 96, getUndoHistoryPos=lambda: 0, getUndoHistoryCount=lambda: 0,
+        getUndoHistoryLast=lambda: 0, getChangedFlag=lambda: 0,
+    ))
+    monkeypatch.setattr(script, "_read_steps", lambda: (1, []))
+    monkeypatch.setattr(script, "midi", types.SimpleNamespace(PL_LoadOk=100))
+    monkeypatch.setattr(script, "device", types.SimpleNamespace(midiOutSysex=incoming.deliver))
+    monkeypatch.setattr(script, "_INSTANCE", "1" * 32)
+    monkeypatch.setattr(script, "mixer", types.SimpleNamespace(
+        getCurrentTempo=lambda: pytest.fail("an identity check read the tempo")))
+    sent = []
+
+    def send(frame):
+        sent.append(decode_frame(bytes(frame))[1]["op"])
+        script.OnSysEx(types.SimpleNamespace(sysex=bytes(frame)))
+        script.OnIdle()
+
+    monkeypatch.setattr(outgoing, "send_message", send)
+    assert control.announced_controller(pid) is None
+    if announced:
+        script.OnInit()
+    assert control.announced_controller(pid + 1) is None
+    session, _ = make_session(control=control, session_spool_root=root)
+    requested = session.song_at_request()
+    assert requested.controller_id == (script._INSTANCE if announced else None) and requested.epoch is None
+    assert not sent
+    if not announced:
+        script.OnInit()
+    if switch:
+        script.OnProjectLoad(100)
+    if not announced:
+        with pytest.raises(errors.SongIdentified) as stopped:
+            session.follow_song(requested)
+        assert not stopped.value.retryable and session.link.controller_id == script._INSTANCE
+        session.follow_song(session.song_at_request())
+    elif switch:
+        with pytest.raises(errors.ToolError, match="opened another song"):
+            session.follow_song(requested)
+    else:
+        session.follow_song(requested)
+        assert session.link.controller_id == script._INSTANCE
+    assert sent and set(sent) == {"ctl.hello"}
+
+
 @pytest.mark.usefixtures("known_install")
 @pytest.mark.parametrize("change", [
     "stable", "unknown-build", "wrong-build", "same-build-restart", "trial", "loading", "loaded", "failed",

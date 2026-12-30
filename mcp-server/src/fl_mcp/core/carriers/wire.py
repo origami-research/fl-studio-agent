@@ -181,6 +181,12 @@ class MidiControl:
         """Address this FL and no other."""
         self._pid = pid
 
+    def announced_controller(self, pid: int) -> str | None:
+        """A candidate only. A fresh reply still has to name this load of the script."""
+        with self._state_lock:
+            hello = self._hello
+            return hello.controller_id if hello is not None and hello.fl_pid == pid else None
+
     def target_pid(self) -> int | None:
         """A direct wire broadcasts, so it addresses one FL: the first it sent to, while that one runs."""
         if self._pid is not None and pid_alive(self._pid):

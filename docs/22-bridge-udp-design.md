@@ -49,11 +49,9 @@ Threat model: the socket thread wedges, the server floods us, the server dies mi
 - **Heartbeat.** The existing `bridge_heartbeat.txt` (written every tick) already proves the tick path is alive.
   UDP liveness is proven end to end by the `ping` op: it is answered from the DRAIN (tick) side, not the socket thread, so a pong proves socket thread -> queue -> tick -> ack, i.e. the whole pipeline - not merely that a thread exists.
   A wedged FL (modal dialog, frozen GUI) stops pongs while the port file still exists; the client treats missing pongs as "bridge down, use the file spool".
-- **Clean shutdown from `DestroyObject`.** `DestroyObject` is a `(G)` call and `delete this` - the plugin must not block FL's GUI thread waiting on a thread that might be wedged, and the thread must not touch freed memory.
-  Sequence: set the atomic stop flag, `close()` the socket, then wait on a condition variable ("thread exited") with a 300 ms deadline; if the thread exited, `join()` it; otherwise `detach()`.
-  To make detach SAFE rather than a dangling-pointer gamble, all state the thread touches (socket fd, stop flag, queue, exit cv) lives in a single `std::shared_ptr` block co-owned by the thread; after detach the thread keeps its own reference and exits on its next 200 ms poll cycle, freeing the block itself.
-  **Tradeoff, stated:** a detached thread can outlive the plugin by up to one poll interval and is leaked if the process dies first - that is acceptable; blocking FL's GUI thread indefinitely on `join()` is not.
-  The port file is removed before the wait, so no new client traffic targets a dying transport.
+- **Clean shutdown from `DestroyObject`.** FL unloads the library together with the song, right after `DestroyObject`, so the socket thread must have ended by then: a detached thread, or one that only signalled that it is about to end, crashes FL in unmapped code.
+  Sequence: remove the port file so no new traffic targets a dying transport, set the atomic stop flag, `join()` the thread, `close()` the socket.
+  The join is bounded because the thread waits in one place, its `poll()` of at most 200 ms; `recvfrom` never blocks and the thread makes no host calls.
 - **Crash containment.** The socket thread's loop body catches nothing - it has nothing to catch: no allocation beyond `std::string`/`std::vector` (failure raises `std::bad_alloc`, and the existing tick-level `try/catch` in `bridge.cpp` already contains executor-side throws).
   The thread performs no host calls, so a bug there can corrupt at most our own queue, never FL's state.
 
@@ -150,7 +148,7 @@ Mock-host (ASan/UBSan, no FL):
 - Executor equivalence: the same command bytes via the UDP drain and via the file spool produce identical host dispatches, ledger entries, and result fields.
 - Datagram failures: wrong magic, wrong token, non-loopback source, oversize, malformed JSON - each dropped/acked per protocol and counted, none reaching the host.
 - Idempotency: duplicate datagram re-acks without re-execution; ledger shared with a file-spool apply of the same id.
-- Shutdown: `Stop()` joins within its deadline with the socket idle and mid-traffic; port file removed.
+- Shutdown: no thread is left when `Stop()` returns; port file removed. `bridge_shipped_check` unloads the finished library and loads it again.
 - Real-socket round trip: a test client sends `ping` and `add_notes` through a live `UdpTransport` and receives authenticated acks.
 
 Python (`bridge_wire.py`): discovery from the port file, token validation on acks, retransmit-until-ack, timeout raising the spool's own error, oversize routing to the caller's fallback, and a fake bridge responder that speaks the ack shape byte-for-byte.

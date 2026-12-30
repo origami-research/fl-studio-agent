@@ -237,6 +237,12 @@ class ControlBroker:
 
     def _handle(self, req: dict[str, Any]) -> dict[str, Any]:
         try:
+            if req.get("kind") == "announcement":
+                # A local observation only. Never open, recycle or send anything on the ports.
+                current = self._wire
+                pid = req.get("pid")
+                load = current.announced_controller(pid) if current and type(pid) is int else None
+                return {"kind": "announcement", "controller_id": load}
             if req.get("kind") == "broker_hello":
                 offered = req.get("version")
                 # Early v1 clients added a source fingerprint and expect their

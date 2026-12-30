@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import weakref
+from collections.abc import Iterator
 from functools import cache
 from pathlib import Path
 from xml.parsers.expat import ExpatError
@@ -402,6 +403,39 @@ def open_in_fl(app: Path, path: Path) -> None:
     )
 
 
+def _spawn_fl(project: Path, spool_root: Path | None) -> subprocess.Popen[bytes]:
+    env = os.environ.copy()
+    env[ENV_AGENT_PROJECT] = str(project)
+    if spool_root is not None:
+        env[ENV_SPOOL_ROOT] = str(spool_root)
+    if sys.platform not in {"darwin", "win32"}:
+        raise OSError(f"FL launch is unsupported on {sys.platform}")
+    return subprocess.Popen(
+        [str(fl_executable()), str(project)],
+        env=env,
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+@contextlib.contextmanager
+def windows_dev_launch(project: Path, spool_root: Path) -> Iterator[subprocess.Popen[bytes]]:
+    """Retain the Windows process handle, even if startup fails before the first heartbeat."""
+    with fl_launch_lock():
+        if fl_pids():
+            raise OSError("Close FL Studio before starting a disposable dev session.")
+        child = _spawn_fl(project, spool_root)
+    try:
+        yield child
+    finally:
+        # Popen terminates the original process by handle. Never look up a replacement by PID.
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=5)
+
+
 def launch_fl(
     project: Path,
     *,
@@ -417,20 +451,7 @@ def launch_fl(
     the Bridge heartbeat is the authoritative process identity.
     """
     with fl_launch_lock():
-        env = os.environ.copy()
-        env[ENV_AGENT_PROJECT] = str(project)
-        if spool_root is not None:
-            env[ENV_SPOOL_ROOT] = str(spool_root)
-        if sys.platform not in {"darwin", "win32"}:
-            raise OSError(f"FL launch is unsupported on {sys.platform}")
-        subprocess.Popen(
-            [str(fl_executable()), str(project)],
-            env=env,
-            start_new_session=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        _spawn_fl(project, spool_root)
         if spool_root is None:
             return None
         pid = wait_for_bridge_pid(

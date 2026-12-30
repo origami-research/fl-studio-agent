@@ -647,9 +647,8 @@ void _stdcall Bridge::DestroyObject() {
   // rather than tearing down underneath itself.
   state_->alive.store(false);
   --gLiveInstances;
-  // ~TickState runs ~UdpTransport, whose Stop() waits at most kJoinTimeoutMs
-  // for the socket thread before detaching (docs/22 s2) - bounded no matter how
-  // wedged the socket is.
+  // ~TickState runs ~UdpTransport, which joins the socket thread: FL unloads
+  // this library next. That thread waits only in its poll (docs/22 s2).
   delete this;
 }
 

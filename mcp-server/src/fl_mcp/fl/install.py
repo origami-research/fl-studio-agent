@@ -213,7 +213,7 @@ def _is_opencode_v2(root_map: Mapping[str, object]) -> bool:
 def _read_client_config(spec: McpClientSpec) -> tuple[str, dict]:
     """A client's settings file and what it says. ValueError: not the shape this client writes."""
     try:
-        raw = spec.path.read_text(encoding="utf-8")
+        raw = spec.path.read_bytes().decode("utf-8")  # Keep exact line endings for backup and comparison.
         doc = tomllib.loads(raw) if spec.fmt == "toml" else json.loads(raw)
     except (OSError, tomllib.TOMLDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"could not parse ({exc})") from exc
@@ -233,6 +233,10 @@ def _client_servers(spec: McpClientSpec, doc: Mapping[str, object]) -> tuple[dic
 
 def _install_one_mcp_client(spec: McpClientSpec, uvx_cmd: str) -> tuple[Literal["ok", "warn", "fail"], str]:
     path = spec.path
+    try:
+        target = path.resolve()
+    except (OSError, RuntimeError) as exc:
+        return "warn", f"{spec.label} ({path}): cannot resolve settings ({exc})"
     existed = path.is_file()
     raw, doc = "", {}
     if existed:
@@ -263,7 +267,7 @@ def _install_one_mcp_client(spec: McpClientSpec, uvx_cmd: str) -> tuple[Literal[
         rendered = json.dumps({**doc, spec.root_key: next_root}, indent=2) + "\n"
 
     try:
-        _rewrite(path, rendered)
+        _rewrite(path, target, raw.encode("utf-8") if existed else None, rendered)
         readback = path.read_text(encoding="utf-8")
         stored = tomllib.loads(readback) if spec.fmt == "toml" else json.loads(readback)
     except OSError as exc:
@@ -312,12 +316,16 @@ def _warn(detail: str) -> InstallStep:
     return InstallStep(status="WARN", detail=detail)
 
 
-def _rewrite(path: Path, text: str) -> None:
-    """Swap in a complete new settings file, keeping the old one beside it as ``.bak``.
-    A linked file (dotfiles) stays a link: the file it points at is replaced."""
-    if path.is_file():
-        _place(path.with_name(f"{path.name}.bak"), path.read_bytes())
-    _place(path.resolve(), text.replace("\n", os.linesep).encode("utf-8"))
+def _rewrite(path: Path, target: Path, before: bytes | None, text: str) -> None:
+    """Back up and replace only the settings we read. Keep dotfile links intact."""
+    def verify() -> None:
+        if path.resolve() != target or (target.read_bytes() if target.is_file() else None) != before:
+            raise OSError("Settings changed during setup. Rerun fl-mcp-install.")
+
+    if before is not None:
+        _place(path.with_name(f"{path.name}.bak"), before, verify=verify)
+    data = text.replace("\r\n", "\n").replace("\n", os.linesep).encode("utf-8")
+    _place(target, data, verify=verify)
 
 
 def _restore_device(dest: Path, staged: os.stat_result, data: bytes, before: bytes | None) -> None:

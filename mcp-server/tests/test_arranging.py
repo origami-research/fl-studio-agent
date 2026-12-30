@@ -3,7 +3,9 @@
 from types import SimpleNamespace
 
 import pytest
+import sdk_fakes
 from sdk_fakes import StudioFake
+from session_fakes import bars
 
 from fl_mcp import errors, manual, sdk, theory
 from fl_mcp.kernel.cell import new_namespace, run_cell
@@ -408,6 +410,30 @@ def test_placement_rechecks_the_live_playlist_and_the_channel_names(fl):
     with pytest.raises(ValueError, match="fresh plan"):
         plan.place(7)
     assert len(fl.patterns) == 2 and len(fl.playlist) == 2
+
+
+def test_equal_section_lengths_do_not_hide_a_shifted_bar(fl, monkeypatch):
+    # Bars 5 and 6 change to 3/4 and 5/4. Bar 7 still starts on beat 24, but
+    # the second repetition of the loop would start on beat 20 instead of 19.
+    plan = fl.arrange(1, [section()])
+
+    def marked(ppq):
+        answers = bars(ppq)
+        original = answers["arrangement.currentTimeHint"]
+
+        def hint(args):
+            tick = args[1]
+            if 19 * ppq <= tick < 24 * ppq:
+                step, rest = divmod(tick - 19 * ppq, ppq // 4)
+                return f"6:{step + 1}:{rest}"
+            return original(args)
+
+        return {**answers, "arrangement.currentTimeHint": hint}
+
+    monkeypatch.setattr(sdk_fakes, "bars", marked)
+    with pytest.raises(ValueError, match="time signature"):
+        plan.place(5)
+    assert len(fl.patterns) == 2 and len(fl.playlist) == 1
 
 
 def test_an_unexpected_readback_stops_before_placement(fl, monkeypatch):

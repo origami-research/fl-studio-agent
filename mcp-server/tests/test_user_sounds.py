@@ -14,6 +14,7 @@ from session_fakes import make_session
 
 from fl_mcp import errors, sdk, sound_index, sound_model, user_sounds
 from fl_mcp import sounds as sounds_mod
+from fl_mcp.core import shared_file
 
 
 def _unit(i: int) -> np.ndarray:
@@ -91,6 +92,34 @@ def env_dirs(tmp_path, monkeypatch):
     monkeypatch.setattr(user_sounds, "sound_search_dir", lambda: search)
     monkeypatch.setattr(user_sounds, "app_data_root", lambda: app_data)
     return {"stock": stock, "packs": packs, "search": search, "user": user_store, "app_data": app_data}
+
+
+@pytest.mark.parametrize("command", ["add", "remove"])
+def test_sample_folder_changes_wait_for_the_previous_writer(command, env_dirs, monkeypatch, capsys):
+    store = env_dirs["user"]
+    original = env_dirs["stock"]
+    user_sounds.add_root(original, name="Stock", index=False)
+    args = ["remove", "Stock"] if command == "remove" else ["add", str(env_dirs["packs"]), "--name", "Kit", "--no-index"]
+    monkeypatch.setattr(shared_file, "LOCK_SECONDS", 0)
+    with shared_file.locked(store / "roots.json"):
+        assert user_sounds.main([*args, "--json"]) == 1
+        failure = json.loads(capsys.readouterr().out)
+        assert not failure["ok"] and "locked" in failure["error"]
+        assert user_sounds.load_roots() == {"Stock": original.resolve()}
+        user_sounds.save_roots({"Stock": original.resolve(), "Other": env_dirs["search"]})
+
+    assert user_sounds.main(args) == 0
+    assert set(user_sounds.load_roots()) == ({"Other"} if command == "remove" else {"Stock", "Other", "Kit"})
+
+
+def test_sample_cli_reports_an_unreadable_registry_without_replacing_it(env_dirs, capsys):
+    path = env_dirs["user"] / "roots.json"
+    path.parent.mkdir()
+    path.write_text("{torn", encoding="utf-8")
+    assert user_sounds.main(["add", str(env_dirs["packs"]), "--no-index", "--json"]) == 1
+    failure = json.loads(capsys.readouterr().out)
+    assert not failure["ok"] and "roots.json" in failure["error"] and "delete" not in failure["error"]
+    assert path.read_text(encoding="utf-8") == "{torn"
 
 
 def test_cli_add_list_sync_remove_and_alias_deduplication(tmp_path, env_dirs, monkeypatch, capsys):

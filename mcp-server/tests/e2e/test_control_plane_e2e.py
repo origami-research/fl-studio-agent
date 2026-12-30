@@ -1,10 +1,13 @@
 """Closed-loop control-plane e2e against real FL (see conftest.live_fl).
 
-Each test writes via the control plane and asserts against FL's own read-back.
+Check the control plane against FL's own read-back.
 Run: FL_E2E=1 uv run pytest tests/e2e -m e2e
 """
 
 import pytest
+
+from fl_mcp import errors, sdk
+from fl_mcp.session.live import HISTORY
 
 pytestmark = pytest.mark.e2e
 
@@ -63,8 +66,23 @@ def test_plugin_parameter_index_round_trips(live_fl):
     )
 
 
-def test_undo_round_trips(live_fl):
-    _ok(live_fl.session.control.send_request("general.undo", timeout=3.0))
+def test_undo_and_draft_leave_fl_history_alone(live_fl, monkeypatch):
+    control = live_fl.session.control
+
+    def history():
+        probe = _ok(control.send_request("state.undo_probe", timeout=3.0))
+        return tuple(probe[key] for key in HISTORY)
+
+    fl = sdk.FL(live_fl.session)
+    before = history()
+    with monkeypatch.context() as guard:
+        guard.setattr(control, "send_request", lambda *_a, **_kw: pytest.fail("refusal sent a command to FL"))
+        for call in (fl.undo, fl.draft):
+            with pytest.raises(errors.ToolError, match="Nothing was changed") as refused:
+                call()
+            assert refused.value.category == "unsupported_in_live_session"
+            assert not refused.value.retryable
+    assert history() == before
 
 
 def test_session_snapshot_shape(live_fl):

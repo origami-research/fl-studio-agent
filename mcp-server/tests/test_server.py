@@ -67,7 +67,7 @@ class _FakeSession:
         self.editor = Editor()
         self.sent = 0
 
-    def ticking_song(self) -> None:
+    def song_at_request(self) -> None:
         """No FL is open."""
 
     def hand_back(self) -> None:

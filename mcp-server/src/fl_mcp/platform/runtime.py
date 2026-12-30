@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -48,15 +47,25 @@ class Platform(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class BrokerFactory:
+    """Constructing a client opens no ports. An existing broker may already have heard this FL."""
+
+    root: Path | None
+
+    def __call__(self) -> "ControlCarrier":
+        from fl_mcp.core.carriers.broker_client import BrokerControl
+
+        return BrokerControl(self.root)
+
+
 class MacPlatform:
     """CoreMIDI virtual ports and the Seatbelt sandbox."""
 
     def control_factory(self, root: Path | None = None) -> Callable[[], "ControlCarrier"]:
         # CoreMIDI binds the first device of each name. A private pair for a
         # doctor, editor or SDK client can silently steal or miss FL's replies.
-        from fl_mcp.core.carriers.broker_client import BrokerControl
-
-        return partial(BrokerControl, root)
+        return BrokerFactory(root)
 
     def wire_factory(self) -> Callable[[], "ControlCarrier"]:
         return MidiControl
@@ -74,9 +83,7 @@ class WindowsPlatform:
     def control_factory(self, root: Path | None = None) -> Callable[[], "ControlCarrier"]:
         if root is None:
             return windows_midi_control
-        from fl_mcp.core.carriers.broker_client import BrokerControl
-
-        return partial(BrokerControl, root)
+        return BrokerFactory(root)
 
     def wire_factory(self) -> Callable[[], "ControlCarrier"]:
         return windows_midi_control

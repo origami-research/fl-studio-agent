@@ -213,6 +213,8 @@ def _ruler(session: FLSession, tick: int) -> tuple[int, int, int]:
         bar, step, rest = map(int, shown.split(":"))
     except ValueError:
         raise errors.fl_api_error("arrangement.currentTimeHint", f"returned {shown!r}, not bar:step:tick") from None
+    if bar < 1 or step < 1 or rest < 0:
+        raise errors.fl_api_error("arrangement.currentTimeHint", f"returned an invalid song position {shown!r}")
     return bar, step, rest
 
 
@@ -226,7 +228,18 @@ def bar_start(session: FLSession, bar: int, loop_mode: int = FL_LOOP_MODE_SONG) 
     if _ruler(session, tick) != (bar, 1, 0):  # a signature marker moved it
         ticks = range(bar * FL_MAX_BAR_BEATS * ppq)
         tick = bisect.bisect_left(ticks, bar, key=lambda t: _ruler(session, t)[0])
+        if tick == len(ticks) or _ruler(session, tick) != (bar, 1, 0):
+            raise errors.fl_api_error("arrangement.currentTimeHint", f"could not locate the start of bar {bar}")
     return tick / ppq
+
+
+def bars_match(session: FLSession, first: int, start: float, bars: int, beats_per_bar: float) -> bool:
+    """Check each planned downbeat against the song ruler, including the section's end."""
+    ppq = _live_int(session, "general.getRecPPQ")
+    return all(
+        _ruler(session, round((start + offset * beats_per_bar) * ppq)) == (first + offset, 1, 0)
+        for offset in range(1, bars + 1)
+    )
 
 
 def bar_count(session: FLSession, beats: float, loop_mode: int = FL_LOOP_MODE_SONG) -> int:

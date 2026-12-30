@@ -167,6 +167,10 @@ class FakeControl:
             raise errors.control_plane_unavailable("hello", timeout)
         return self.hello
 
+    def announced_controller(self, pid: int) -> str | None:
+        # OnInit and every successful OnProjectLoad announce the load on these open ports.
+        return self.hello.controller_id if self.hello and self.hello.fl_pid == pid else None
+
     def target_pid(self) -> int:
         return self.pid
 

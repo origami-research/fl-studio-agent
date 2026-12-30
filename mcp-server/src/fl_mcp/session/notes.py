@@ -276,7 +276,9 @@ def _before_write(
         can_save = session.fl_license is not FLLicense.TRIAL and not isinstance(session.read_song(), SongFile)
         if can_save or before != []:
             before, saved = saved_roll(session, target)
-        if seen is not None and not same_notes(seen, before, ppq):
+        # A source index also selects hidden settings. Two notes identical on the
+        # kernel wire can trade places without changing the roll's public revision.
+        if seen is not None and not same_notes(seen, before, ppq, ordered=expected_revision is not None):
             raise roll_changed(target)
     if expected_revision is not None and (before is None or roll_revision(before) != expected_revision):
         raise roll_changed(target)
@@ -550,16 +552,25 @@ def _project_notes(session: FLSession, target: Target, what: str = "these notes"
 SLIDE = 0x0008  # of a record's flags
 
 
-def _settings(notes: Sequence[Note], ppq: int) -> Counter[flp.NoteRecord]:
+def _settings(notes: Sequence[Note], ppq: int) -> list[flp.NoteRecord]:
     """The notes with every setting a score carries. FL puts in the channel itself and renumbers the groups."""
-    return Counter(
+    return [
         replace(r, channel=0, group=0, flags=r.flags & SLIDE) for r in flp.note_records(notes, ppq)
-    )
+    ]
 
 
-def same_notes(a: Sequence[Note], b: Sequence[Note], ppq: int) -> bool:
+def same_notes(a: Sequence[Note], b: Sequence[Note], ppq: int, *, ordered: bool = False) -> bool:
     """Compared as FL stores them, so FL's rounding is no difference."""
-    return _settings(a, ppq) == _settings(b, ppq)
+    left, right = _settings(a, ppq), _settings(b, ppq)
+    return left == right if ordered else Counter(left) == Counter(right)
+
+
+def seen_after_merge(seen: list[Note], added: Sequence[Note], after: list[Note], ppq: int) -> list[Note]:
+    """FL can round the additions. A save with extra notes or changed originals
+    confirms the merge, but the caller has never seen those other changes."""
+    if len(after) == len(seen) + len(added) and Counter(_settings(seen, ppq)) <= Counter(_settings(after, ppq)):
+        return after
+    return seen
 
 
 def _verify_roll(

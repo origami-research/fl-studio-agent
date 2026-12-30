@@ -43,7 +43,15 @@ def test_a_signature_marker_moves_the_songs_bars_but_not_a_patterns(tmp_path):
 @pytest.mark.parametrize("ruler", [
     {"general.getRecPPB": lambda args: 0, "arrangement.currentTimeHint": marked},
     {"general.getRecPPB": lambda args: 192, "arrangement.currentTimeHint": lambda args: ""},
+    {"general.getRecPPB": lambda args: 192, "arrangement.currentTimeHint": lambda args: "1:01:00"},
+    {"general.getRecPPB": lambda args: 192, "arrangement.currentTimeHint": lambda args: "2:02:00"},
 ])
 def test_a_bar_fl_cannot_answer_for_is_refused(tmp_path, ruler):
     with pytest.raises(errors.ToolError, match=r"getRecPPB|currentTimeHint"):
         controls.bar_start(session(tmp_path, ruler), 2)
+
+
+def test_a_missing_bar_number_does_not_make_a_song_zero_bars_long(tmp_path):
+    fl = session(tmp_path, {"arrangement.currentTimeHint": lambda args: "0:00:00"})
+    with pytest.raises(errors.ToolError, match="currentTimeHint"):
+        controls.bar_count(fl, 4)

@@ -135,7 +135,7 @@ class FakeSession(FLSession):
     def song_changed(self) -> bool:
         return False
 
-    def ticking_song(self) -> None:
+    def song_at_request(self) -> None:
         """No Bridge ticks behind this session."""
 
     def follow_song(self, asked_in) -> None:
@@ -191,7 +191,7 @@ class FakeSession(FLSession):
         name = next((c.name for c in self._channels if c.index == target.channel), f"Channel {target.channel}")
         return WriteResult(wrote=len(notes), track=name, pattern=target.pattern, mode=mode, total=len(after))
 
-    def read_notes(self, target: Target) -> list[Note]:
+    def read_notes(self, target: Target, check=None) -> list[Note]:
         return self.store.notes_at(target) or []
 
     def tempo(self) -> float:

@@ -48,7 +48,7 @@ jobs:
         run: cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
       - name: Build Bridge and mock-host tests
         run: cmake --build native/build -j 4
-      - name: Run mock-host tests
+      - name: Run mock-host tests, vtable check and finished library check
         run: ctest --test-dir native/build --output-on-failure
       - name: The library is universal
         run: |
@@ -58,5 +58,3 @@ jobs:
           case " $archs " in *" x86_64 "*) ;; *) echo "missing x86_64"; exit 1 ;; esac
       - name: Check the macOS 14 minimum and C++ imports in both slices
         run: bash scripts/oss/check-macos-bridge.sh "native/build/FL MCP Bridge_x64.dylib"
-      - name: Only FL's controller script can change a song through it
-        run: native/scripts/check_shipped_bridge.sh "native/build/FL MCP Bridge_x64.dylib"

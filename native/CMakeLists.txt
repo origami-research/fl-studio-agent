@@ -280,10 +280,6 @@ if(APPLE)
     # process can. The release runs the same script on the file it is about to publish.
     add_test(NAME bridge_shipped_check
         COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_shipped_bridge.sh" "$<TARGET_FILE:bridge>")
-elseif(WIN32)
-    # Mach-O vtable scraping is macOS-only. This is the same FPC-shaped mock
-    # ABI check, compiled with Windows pointer layout and executed under MSVC.
-    add_test(NAME bridge_abi_check COMMAND bridge_abi_test)
 endif()
 
 # Differential-test shim: same PollOnce + mock host, driven by the Python suite

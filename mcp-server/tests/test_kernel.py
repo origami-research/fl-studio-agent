@@ -19,7 +19,7 @@ import threading
 import time
 import zipfile
 from collections.abc import Iterator
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
@@ -621,12 +621,15 @@ def test_an_error_outside_the_fl_surface_gets_no_fix_line():
     assert "Fix:" not in result.traceback
 
 
-def test_renders_land_in_the_read_only_renders_folder(host, workspace):
+def test_renders_land_in_the_read_only_renders_folder(host, workspace, session):
     """The server writes renders; the kernel names only the file, so it cannot aim a server write."""
     result = host.run("path = fl.render('../../escape.wav')\nstr(path), path.read_bytes()[:4]")
     assert result.result == repr((str(workspace.renders / "escape.wav"), b"RIFF"))
-    for bad in ("/", "notes.txt"):
+    result = host.run("str(fl.render('sub/Mix 2.wav'))")
+    assert result.result == repr(str(workspace.renders / "Mix 2.wav"))
+    for bad in ("/", "notes.txt", "a:b.wav", r"C:\mix.wav", r"\\host\share\mix.wav"):
         assert "use a plain file name" in host.run(f"fl.render({bad!r})").traceback
+    assert [r["output"].name for r in session.renders] == ["escape.wav", "Mix 2.wav"]
 
 
 @pytest.mark.parametrize("name", ["NUL.wav", "com1.wav", "a:b.wav", "mix.txt", ".wav", "../x"])
@@ -635,8 +638,15 @@ def test_render_names_that_could_reach_a_device_or_stream_are_refused(workspace,
         workspace.output_path(Path(name))
 
 
+@pytest.mark.parametrize("name", ["a:b.wav", r"C:\mix.wav", r"\\host\share\mix.wav", "mix:take.wav"])
+def test_windows_render_paths_cannot_disguise_a_different_file(workspace, name):
+    with pytest.raises(ToolError, match="plain file name"):
+        workspace.output_path(PureWindowsPath(name))
+
+
 def test_a_plain_render_name_maps_into_renders(workspace):
     assert workspace.output_path(Path("sub/Mix 2.wav")) == workspace.renders / "Mix 2.wav"
+    assert workspace.output_path(PureWindowsPath(r"sub\Mix 2.wav")) == workspace.renders / "Mix 2.wav"
 
 
 def test_wire_methods_are_exactly_what_the_sdk_calls_on_its_session():

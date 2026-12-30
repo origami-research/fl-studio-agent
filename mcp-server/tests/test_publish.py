@@ -51,4 +51,5 @@ def test_the_publisher_takes_only_the_tested_mac_bridge():
     passed = {line.removeprefix("passed ") for line in result.stdout.splitlines()}
     assert {"fresh", "no-mac-bridge", "no-mac-file", "swapped-mac", "other-build", "check-fails", "check-cannot-run",
             "check-other-file", "resume-swapped-mac", "resume-check-fails", "released-other-mac",
-            "released-other-bridge", "complete"} <= passed
+            "released-other-bridge", "complete", "signed-unpinned", "signed-other-build", "signed-mutated",
+            "signed-swapped", "signed-resume"} <= passed

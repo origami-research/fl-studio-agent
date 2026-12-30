@@ -16,7 +16,7 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -224,6 +224,16 @@ def save_roots(roots: Mapping[str, Path], store_dir: Path | None = None) -> Path
     target = base / ROOTS_FILE
     shared_file.write_object(target, {"roots": {alias: str(path) for alias, path in sorted(roots.items())}})
     return target
+
+
+@contextlib.contextmanager
+def _edit_roots(base: Path) -> Iterator[dict[str, Path]]:
+    """Keep another registration from landing between the read and the replacement."""
+    base.mkdir(parents=True, exist_ok=True)
+    with shared_file.locked(base / ROOTS_FILE):
+        roots = load_roots(base)
+        yield roots
+        save_roots(roots, base)
 
 
 def user_sample_dirs(store_dir: Path | None = None) -> tuple[Path, ...]:
@@ -493,28 +503,27 @@ def add_root(
     """Register ``path`` under ``User/<Alias>/...`` and optionally sync ``user-index.npz``."""
     base = user_sounds_dir() if store_dir is None else store_dir
     resolved = validate_sample_root(path)
-    roots = load_roots(base)
-    existing_alias = next((k for k, v in roots.items() if _resolved_if_exists(v) == resolved), None)
+    with _edit_roots(base) as roots:
+        existing_alias = next((k for k, v in roots.items() if _resolved_if_exists(v) == resolved), None)
 
-    if name is not None:
-        alias = validate_alias(name)
-        conflict = next(
-            (k for k, v in roots.items() if k.casefold() == alias.casefold() and _resolved_if_exists(v) != resolved),
-            None,
-        )
-        if conflict is not None:
-            raise ValueError(f"alias {conflict!r} is already registered to {roots[conflict]}")
-        if existing_alias is not None and existing_alias != alias:
-            del roots[existing_alias]
-            if not index:
-                _prune_prefix(base / USER_INDEX_FILE, f"{USER_DIR}/{existing_alias}/")
-    elif existing_alias is not None:
-        alias = existing_alias
-    else:
-        alias = default_alias(resolved, roots)
+        if name is not None:
+            alias = validate_alias(name)
+            conflict = next(
+                (k for k, v in roots.items() if k.casefold() == alias.casefold() and _resolved_if_exists(v) != resolved),
+                None,
+            )
+            if conflict is not None:
+                raise ValueError(f"alias {conflict!r} is already registered to {roots[conflict]}")
+            if existing_alias is not None and existing_alias != alias:
+                del roots[existing_alias]
+                if not index:
+                    _prune_prefix(base / USER_INDEX_FILE, f"{USER_DIR}/{existing_alias}/")
+        elif existing_alias is not None:
+            alias = existing_alias
+        else:
+            alias = default_alias(resolved, roots)
 
-    roots[alias] = resolved
-    save_roots(roots, base)
+        roots[alias] = resolved
     files = len(walk_root(alias, resolved))
     if not index:
         return {
@@ -549,23 +558,22 @@ def remove_root(
 ) -> dict[str, Any]:
     """Unregister a sample root by alias or folder path and prune its rows from ``user-index.npz``."""
     base = user_sounds_dir() if store_dir is None else store_dir
-    roots = load_roots(base)
-    matched = next((k for k in roots if k == alias_or_path), None)
-    if matched is None:
-        matched = next((k for k in roots if k.casefold() == alias_or_path.casefold()), None)
-    if matched is None:
-        wanted_resolved = _resolved_if_exists(alias_or_path)
-        for alias, root in roots.items():
-            if str(root) == alias_or_path or (
-                wanted_resolved is not None and _resolved_if_exists(root) == wanted_resolved
-            ):
-                matched = alias
-                break
-    if matched is None:
-        raise ValueError(f"no registered user sample folder matching {alias_or_path!r}")
+    with _edit_roots(base) as roots:
+        matched = next((k for k in roots if k == alias_or_path), None)
+        if matched is None:
+            matched = next((k for k in roots if k.casefold() == alias_or_path.casefold()), None)
+        if matched is None:
+            wanted_resolved = _resolved_if_exists(alias_or_path)
+            for alias, root in roots.items():
+                if str(root) == alias_or_path or (
+                    wanted_resolved is not None and _resolved_if_exists(root) == wanted_resolved
+                ):
+                    matched = alias
+                    break
+        if matched is None:
+            raise ValueError(f"no registered user sample folder matching {alias_or_path!r}")
 
-    removed_path = roots.pop(matched)
-    save_roots(roots, base)
+        removed_path = roots.pop(matched)
     pruned = _prune_prefix(base / USER_INDEX_FILE, f"{USER_DIR}/{matched}/")
     return {
         "ok": True,
@@ -679,11 +687,13 @@ def main(argv: list[str] | None = None) -> int:
                     f"({report['indexed']} indexed, {report['reused']} reused, {report['removed']} removed, "
                     f"{report['skipped']} skipped; mode: {report['mode']})"
                 )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, shared_file.Unreadable) as exc:
+        # The mailbox recovery advice in str(Unreadable) would tell users to delete their registry.
+        message = exc.message if isinstance(exc, shared_file.Unreadable) else str(exc)
         if as_json:
-            print(json.dumps({"ok": False, "error": str(exc)}))
+            print(json.dumps({"ok": False, "error": message}))
         else:
-            print(f"fl-mcp-samples: {exc}", file=sys.stderr)
+            print(f"fl-mcp-samples: {message}", file=sys.stderr)
         return 1
     return 0
 

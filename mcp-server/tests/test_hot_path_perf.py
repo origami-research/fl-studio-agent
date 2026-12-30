@@ -137,10 +137,10 @@ def test_persistent_kernel_writer_handles_burst_rpcs_and_local_audio_end_to_end(
         def hand_back(self) -> None:
             return None
 
-        def ticking_song(self) -> None:
+        def song_at_request(self) -> None:
             return None
 
-        def follow_song(self, asked_in: str | None) -> None:
+        def follow_song(self, requested: None) -> None:
             pass
 
         def stay_in_song(self) -> bool:

@@ -237,6 +237,19 @@ def control_outcome_unknown() -> ToolError:
     )
 
 
+class SongIdentified(ToolError):
+    """First contact established a load too late to authorize this request."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "operation_unsafe",
+            "I identified the open song only after this request began. I read no music, changed nothing and did not save.",
+            "Stop here. Do not retry automatically. Tell the user to check the open song in FL Studio "
+            "and ask again if it is the one they want.",
+            refused="song_changed",
+        )
+
+
 def another_song() -> ToolError:
     """FL loaded a song, or restarted, after this run first reached it. Controller calls and
     Bridge edits carry the identity of the song they were meant for, so none reached the new one."""

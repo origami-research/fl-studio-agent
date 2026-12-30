@@ -462,7 +462,7 @@ def host_session(fl, chosen: Path):
     session.host_file = chosen
 
     def next_run():
-        session.follow_song(session.ticking_song())
+        session.follow_song(session.song_at_request())
 
     return session, next_run
 
@@ -478,7 +478,7 @@ def test_a_copy_opened_after_the_hosts_file_is_never_read_from_it(fl, seen):
     copy = fl.save("Song", fl.projects / "Backup", keys=(67,))
     fl.control.hello = NEXT_CONTROLLER
     fl.open("Song", epoch=OTHER_EPOCH, file=copy if seen else None)
-    session.follow_song(OTHER_EPOCH)  # asked for after the second song was open
+    session.follow_song(session.song_at_request())  # asked for after the second song was open
 
     if seen:
         assert keys(session.read_notes(TARGET)) == [67] and session.project == copy
@@ -498,7 +498,7 @@ def test_the_hosts_file_counts_once_fl_is_seen_to_open_it(fl, seen):
 
     fl.control.hello = NEXT_CONTROLLER
     fl.open("Song", epoch=OTHER_EPOCH, file=mine if seen else None)
-    session.follow_song(OTHER_EPOCH)
+    session.follow_song(session.song_at_request())
 
     if seen:
         assert keys(session.read_notes(TARGET)) == [67] and session.live.file.is_open()

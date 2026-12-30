@@ -317,6 +317,163 @@ def switch_after_asking(fl, monkeypatch, switch) -> None:
     monkeypatch.setattr(fl.host, "_run_cell", run_cell)
 
 
+@pytest.mark.parametrize("switched", [False, True])
+@pytest.mark.parametrize("call", ["fl.tempo", "fl.set_tempo(140)"])
+def test_first_contact_identifies_the_song_and_stops_the_request(fl, monkeypatch, switched, call):
+    fl.session.control = None  # direct ports still closed, no Bridge
+    assert ok(fl, "1 + 1") == "2" and fl.session.control is None and not fl.wire.frames
+
+    def open_second():
+        fl.wire.hello, fl.wire.bpm = OTHER_SONG, 137
+
+    if switched:
+        switch_after_asking(fl, monkeypatch, open_second)
+    else:
+        open_second()
+    result = fl.host.run(call)
+    assert result.outcome == "error" and result.refused == "song_changed" and not result.actions
+    assert "check the open song in FL Studio" in result.traceback and "ask again" in result.traceback
+    assert fl.wire.frames == ["ctl.hello"] and not fl.wire.calls and not fl.wire.saves
+
+    # Even a listener that missed the announcement can use the verified reply on a new request.
+    monkeypatch.setattr(fl.wire, "announced_controller", lambda pid: None)
+    assert fl.session.song_at_request().controller_id == OTHER_SONG.controller_id
+    assert ok(fl, call) == ("137.0" if call == "fl.tempo" else "140.0")
+    assert fl.wire.edits == ([] if call == "fl.tempo" else [140])
+
+
+def test_catching_first_contact_cannot_retry_read_edit_or_save(fl):
+    fl.session.control = None
+    result = fl.host.run(
+        "for call in (fl.save, lambda: fl.tempo, lambda: fl.set_tempo(140), fl.save):\n"
+        "    try:\n"
+        "        call()\n"
+        "    except Exception as exc:\n"
+        "        print(exc.retryable)\n"
+        "'done'"
+    )
+    assert result.stdout == "False\n" * 4 and not result.actions, result
+    assert result.outcome == "error" and result.result is None and result.refused == "song_changed"
+    assert "Do not retry automatically" in result.traceback and "ask again" in result.traceback
+    assert fl.wire.frames == ["ctl.hello"] and not fl.wire.calls and not fl.wire.saves
+
+
+def test_a_connection_failure_is_not_a_song_identification(fl, monkeypatch):
+    fl.session.control = None
+
+    def unavailable():
+        raise link_mod.ControlUnavailable("missing port")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fl.session.link, "_control_factory", unavailable)
+        result = fl.host.run("fl.tempo")
+    assert result.outcome == "error" and "missing port" in result.traceback and result.refused is None
+    assert fl.session.link.controller_id is None and not fl.wire.frames
+    assert fl.host.run("fl.tempo").refused == "song_changed" and not fl.wire.calls
+    assert ok(fl, "fl.tempo") == "120.0"
+
+
+def test_first_contact_does_not_open_a_hold_or_run_the_code(fl):
+    fl.session.control = None
+    with pytest.raises(ToolError, match="ask again") as stopped:
+        fl.host.run("raise AssertionError", hold="message")
+    assert not stopped.value.retryable and stopped.value.refused == "song_changed"
+    assert fl.wire.frames == ["ctl.hello"] and fl.session.link.hold is None
+    assert ok(fl, "fl.tempo") == "120.0"
+
+
+@pytest.mark.parametrize("during_handshake", [False, True])
+def test_first_contact_cannot_bind_a_different_fl(fl, monkeypatch, during_handshake):
+    fl.session.control = None
+
+    def switch():
+        fl.wire.hello = OTHER_FL
+        return fl.wire
+
+    if during_handshake:
+        monkeypatch.setattr(fl.session.link, "_control_factory", switch)
+    else:
+        switch_after_asking(fl, monkeypatch, switch)
+    result = fl.host.run("fl.set_tempo(140)")
+    assert result.outcome == "error" and "opened another song" in result.traceback
+    assert fl.session.link.controller_id is None and not fl.wire.calls
+    assert fl.session.song_at_request().controller_id is None
+
+
+def test_a_song_identified_on_first_contact_must_still_match_the_next_request(fl, monkeypatch):
+    fl.session.control = None
+    assert fl.host.run("fl.tempo").outcome == "error"
+    switch_after_asking(fl, monkeypatch, lambda: setattr(fl.wire, "hello", OTHER_SONG))
+    result = fl.host.run("fl.set_tempo(140)")
+    assert result.outcome == "error" and "opened another song" in result.traceback
+    assert not fl.wire.calls
+    assert ok(fl, "fl.tempo") == "120.0"
+
+
+@pytest.mark.parametrize("start", ["one", "bound", "empty", "closed"])
+def test_a_run_cannot_read_or_edit_a_new_load_in_the_same_process_without_a_bridge(fl, monkeypatch, start):
+    if start in ("bound", "closed"):
+        ok(fl, "fl.tempo")
+    pids = [] if start in ("empty", "closed") else [HELLO.fl_pid]
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: pids)
+    monkeypatch.setattr(fl.wire, "target_pid", lambda: pids[0] if pids else None)
+    before = len(fl.wire.frames)
+    assert ok(fl, "1 + 1") == "2" and len(fl.wire.frames) == before
+    at = len(fl.wire.calls)
+
+    def switch():
+        pids[:] = [HELLO.fl_pid]
+        fl.wire.hello = OTHER_SONG
+        fl.wire.bpm = 137
+
+    switch_after_asking(fl, monkeypatch, switch)
+    result = fl.host.run(
+        "for call in (lambda: fl.tempo, lambda: fl.set_tempo(140)):\n"
+        "    try:\n"
+        "        call()\n"
+        "    except Exception:\n"
+        "        print('refused')"
+    )
+    assert result.stdout == "refused\nrefused\n" and not result.actions, result
+    assert not fl.wire.calls[at:] and not fl.wire.edits
+    assert ok(fl, "fl.tempo") == "137.0"
+
+
+@pytest.mark.parametrize("first", ["one", "two", "unknown"])
+def test_a_run_never_moves_to_another_fl_before_its_first_call(fl, monkeypatch, first):
+    """The first FL has no Bridge. It closes before the kernel calls fl, leaving only the second."""
+    pids = {"one": [HELLO.fl_pid], "two": [HELLO.fl_pid, OTHER_FL.fl_pid], "unknown": None}[first]
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: pids)
+    monkeypatch.setattr(fl.wire, "target_pid", lambda: pids[0] if pids and len(pids) == 1 else None)
+    assert ok(fl, "1 + 1") == "2" and not fl.wire.frames
+
+    def switch():
+        nonlocal pids
+        pids = [OTHER_FL.fl_pid]
+        fl.wire.hello = OTHER_FL
+
+    switch_after_asking(fl, monkeypatch, switch)
+    result = fl.host.run("fl.set_tempo(140)")
+    assert fl.wire.edits == [] and result.outcome == "error", result
+    why = {"one": "opened another song", "two": "More than one FL Studio", "unknown": "lost the connection"}
+    assert why[first] in result.traceback
+    assert ok(fl, "fl.tempo") == "120.0"
+
+
+@pytest.mark.parametrize("reports_after", [1.5, 60])
+def test_a_first_read_does_not_show_the_song_opened_during_a_run(fl, songs, monkeypatch, reports_after):
+    def switch():
+        songs.open(reports_after=reports_after)
+        fl.wire.bpm = 137
+
+    switch_after_asking(fl, monkeypatch, switch)
+    result = fl.host.run("fl.tempo")
+    assert result.outcome == "error", result
+    assert not any(op == "mixer.getCurrentTempo" for op, _ in fl.wire.calls)
+    songs.sleep(60)
+    assert ok(fl, "fl.tempo") == "137.0"
+
+
 @pytest.mark.parametrize("first_run", [True, False])
 @pytest.mark.parametrize("reports_after", [0, 1.5, 60])
 def test_a_song_opened_before_the_runs_first_call_is_not_edited(fl, songs, monkeypatch, first_run, reports_after):

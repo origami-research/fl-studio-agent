@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from fl_mcp import errors, flp, scene, stem_model
@@ -149,6 +150,15 @@ def create_session(
     return session
 
 
+@dataclass(frozen=True)
+class RunSong:
+    """What was visible before the run waited for the kernel. None for a PID means no FL."""
+
+    pid: int | None
+    epoch: str | None
+    controller_id: str | None
+
+
 class FLSession:
     """Everything below the SDK talks to FL through this one object."""
 
@@ -276,15 +286,28 @@ class FLSession:
             raise errors.another_song()
         self.confirm_song(self._proven[0], hello)
 
-    def ticking_song(self) -> str | None:
+    def song_at_request(self) -> RunSong | errors.ToolError:
+        """Before the kernel starts. Defer any refusal until the code actually uses FL."""
+        try:
+            pid = self.link.controlled_pid(require_unambiguous=True)
+            epoch = self._ticking_epoch(bridge_report(pid, clock=self._clock))
+            load = self.link.announced_controller(pid) if pid is not None and epoch is None else None
+            return RunSong(pid, epoch, load)
+        except errors.ToolError as exc:
+            return exc
+
+    @staticmethod
+    def _ticking_epoch(heartbeat: Heartbeat) -> str | None:
+        ticking = heartbeat_live(heartbeat) and heartbeat.age <= attach.TICKING_SECONDS
+        return heartbeat.project_epoch if ticking else None
+
+    def _ticking_song(self) -> str | None:
         """The epoch of the open song's Bridge, or None when none ticks. Asks FL nothing."""
         try:
-            heartbeat = self._report()
+            return self._ticking_epoch(self._report())
         except ProcessListUnreadable as exc:
             log.warning("%s", exc.message)
             return None
-        ticking = heartbeat_live(heartbeat) and heartbeat.age <= attach.TICKING_SECONDS
-        return heartbeat.project_epoch if ticking else None
 
     def confirm_song(self, epoch: str, hello: HelloEvent) -> None:
         """Prove that the Bridge with ``epoch`` and the controller that said ``hello`` are in the same
@@ -306,13 +329,21 @@ class FLSession:
             heartbeat = self._report()
         raise errors.lost_song()
 
-    def follow_song(self, asked_in: str | None) -> None:
-        """Work on the song FL has open now, at the first fl call of a run. ``asked_in`` is the
-        ``ticking_song`` when the run was asked for: a song opened since then is refused. Every later
-        call of the run stays bound to this song, so no edit reaches a song it was not meant for."""
+    def follow_song(self, requested: RunSong | errors.ToolError | None) -> None:
+        """At a run's first fl call, follow a change between runs but refuse one since the request."""
+        if isinstance(requested, errors.ToolError):
+            raise requested
+        if requested is not None and requested.pid is None:
+            raise errors.lost_song()
+        asked_in = requested.epoch if requested else None
         bound = self.transport.project_epoch
         changed = self._song_changed_once_loaded()
-        if asked_in is not None and self.ticking_song() not in (None, asked_in):
+        if (changed and requested and asked_in is None and self._proven is not None
+                and requested.controller_id == self.link.controller_id == self._proven[1]):
+            # FL can pause the Bridge while reloading the script. Only the Bridge already
+            # paired with the requested controller may prove continuity after the new hello.
+            asked_in = self._proven[0]
+        if asked_in is not None and self._ticking_song() not in (None, asked_in):
             raise errors.another_song()
         if changed and self._proven == (asked_in, self.link.controller_id):
             # A new controller beside the bound song: its script was reloaded, or the song was loaded
@@ -335,6 +366,18 @@ class FLSession:
                 self._sleep(attach.POLL_SECONDS)
         if asked_in is not None:
             self.transport.bind_project(asked_in)
+        # Even a read can reach the next song while the previous Bridge's last report is still fresh.
+        if requested is not None:
+            assert requested.pid is not None  # checked before looking for a change
+            hello = self.link.confirm_request(requested.pid)
+            if asked_in is not None:
+                self.confirm_song(asked_in, hello)
+            elif requested.controller_id is None:
+                # A first reply identifies what is open now, even if FL switched songs while
+                # the kernel started. Only a new request can use this load as its starting point.
+                raise errors.SongIdentified()
+            elif hello.controller_id != requested.controller_id:
+                raise errors.another_song()
         self.learn_song_file()
 
     def _song_changed_once_loaded(self) -> bool | None:
@@ -342,7 +385,7 @@ class FLSession:
         Beside a ticking Bridge it is the ports that are silent, and waiting longer would not help."""
         started = self._monotonic()
         while True:
-            loading = not self.link.stopped_answering and self.ticking_song() is None
+            loading = not self.link.stopped_answering and self._ticking_song() is None
             changed = self.song_changed()
             waited = self._monotonic() - started
             if changed is not None or waited >= (LOADING_SECONDS if loading else LIVE_ANSWER_SECONDS):
@@ -517,22 +560,28 @@ class FLSession:
         with self._write_guard("write_notes", bridge=True):
             return self._write_roll(target, notes, mode, check)
 
+    def _check_roll(self, target: Target, check: RollCheck, call: str) -> None:
+        if check.pattern and arrangement.check_pattern(self, check.pattern) != target.pattern:
+            raise errors.invalid_argument(call, "select the intended pattern again")
+        if check.channel and controls.channel_index(self, check.channel) != target.channel:
+            raise errors.invalid_argument(call, "select the intended channel again")
+
     def _write_roll(
         self, target: Target, notes: list[EditedNote | Note], mode: NoteWriteMode, check: RollCheck
     ) -> WriteResult:
         """One roll's write, inside the caller's write guard."""
-        if check.pattern and arrangement.check_pattern(self, check.pattern) != target.pattern:
-            raise errors.invalid_argument("Track.write", "select the intended pattern again")
-        if check.channel and controls.channel_index(self, check.channel) != target.channel:
-            raise errors.invalid_argument("Track.write", "select the intended channel again")
+        self._check_roll(target, check, "Track.write")
         # A replacement is refused if the user changed the roll since the caller read or wrote it.
         changed = mode == "merge" and self.note_writer.changed(target)
         track = check.channel.name if check.channel else self.track_name(target.channel)
+        seen = self.seen.notes(target)
+        merge_ppq = self.note_writer.ppq() if mode == "merge" else None
         after = self.note_writer.write(
-            target, notes, mode, seen=self.seen.notes(target), expected_revision=check.revision
+            target, notes, mode, seen=seen, expected_revision=check.revision
         )
         if after is not None and not changed:
-            self.seen = self.seen.read(target.pattern, target.channel, {(target.pattern, target.channel): after})
+            known = after if merge_ppq is None else note_ops.seen_after_merge(seen or [], notes, after, merge_ppq)
+            self.seen = self.seen.read(target.pattern, target.channel, {(target.pattern, target.channel): known})
         return self._write_result(track, target, mode, len(notes), after)
 
     def check_overwrites(self) -> None:
@@ -560,9 +609,10 @@ class FLSession:
             )
         return read
 
-    def read_notes(self, target: Target) -> list[Note]:
+    def read_notes(self, target: Target, check: RollCheck = RollCheck()) -> list[Note]:
         self._ready_notes()
         notes = note_ops.read_notes(self, target)
+        self._check_roll(target, check, "Track.notes")
         self.seen = self.seen.read(target.pattern, target.channel, {(target.pattern, target.channel): notes})
         return notes
 

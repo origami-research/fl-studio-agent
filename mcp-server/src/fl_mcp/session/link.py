@@ -18,6 +18,7 @@ from fl_mcp.controller_version import CONTROLLER_BUILD, CONTROLLER_PROTOCOL_VERS
 from fl_mcp.core.carriers.wire import ControlUnavailable
 from fl_mcp.fl import device_plan
 from fl_mcp.fl.process import ExitWatch, known_fl_pids, process_started
+from fl_mcp.platform.runtime import BrokerFactory
 from fl_mcp.schemas import ControlResponse, HelloEvent
 
 _Reply = TypeVar("_Reply", HelloEvent, ControlResponse)
@@ -32,6 +33,7 @@ class ControlCarrier(Protocol):
 
     def is_live(self) -> bool: ...
     def target_pid(self) -> int | None: ...
+    def announced_controller(self, pid: int) -> str | None: ...
     def hold(self, pid: int) -> None: ...
     def await_hello(self, timeout: float = ...) -> HelloEvent: ...
     def send_request(self, op: str, args: list[Any] | None = ..., kwargs: dict[str, Any] | None = ..., timeout: float = ...) -> ControlResponse: ...
@@ -331,16 +333,34 @@ class ControlLink:
             "Check which FL Studio is open, then reconnect to start a fresh session.",
         )
 
-    def controlled_pid(self) -> int | None:
+    def controlled_pid(self, *, require_unambiguous: bool = False) -> int | None:
         """The FL Studio process this session controls: the one it bound, else the only one open.
-        None when no FL is open, or several are and none is bound."""
-        if self._target_pid is not None:
+        When none is bound and several are open, refuse at run start and report None to other callers."""
+        # A remembered target can have exited. For a run, take the wire's current view
+        # or a fresh listing. song_changed still has to approve a restart.
+        if self._target_pid is not None and not require_unambiguous:
             return self._target_pid
         named = self.control.target_pid() if self.control is not None else None
         if named is not None:
             return named
         pids = known_fl_pids()  # asked before the first use of the wire: reading must not open the ports
+        if require_unambiguous:
+            if pids is None:
+                raise errors.lost_song()
+            if self._target_pid in pids:
+                return self._target_pid
+            if len(pids) > 1:
+                raise errors.several_fl_studios()
         return pids[0] if pids is not None and len(pids) == 1 else None
+
+    def announced_controller(self, pid: int) -> str | None:
+        """The last load heard from this FL, without asking FL or opening ports."""
+        control = self.control
+        if control is None and isinstance(self._control_factory, BrokerFactory):
+            control = self._control_factory()
+        if control is not None and (load := control.announced_controller(pid)):
+            return load
+        return self._controller_id if self._host and self._host[1] == pid else None
 
     def ask(self) -> HelloEvent | None:
         """Which controller answers now, or None: none is bound yet, or FL did not say."""
@@ -436,6 +456,23 @@ class ControlLink:
     def fl_version(self) -> tuple[int, int, int, int] | None:
         """The version the FL Studio of this session reported, or None before it did."""
         return None if self._host is None else self._host[0]
+
+    def confirm_request(self, pid: int) -> HelloEvent:
+        """A failed first handshake must not leave another FL bound for the next request."""
+        first = self._host is None
+        if first and self.controlled_pid(require_unambiguous=True) != pid:
+            raise errors.another_song()
+        try:
+            hello = self.confirm_host()
+            if hello.fl_pid != pid:
+                raise errors.another_song()
+        except errors.ToolError:
+            # The ports may have bound a controller before the last identity check failed.
+            if first and self._controller_id is not None:
+                self._target_pid = None
+                self.reconnect()
+            raise
+        return hello
 
     def confirm_host(self, *, recycle_limit: float | None = None) -> HelloEvent:
         """Read FL's identity from the recipient, bypassing both carrier caches. Any version is accepted; the

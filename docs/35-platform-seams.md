@@ -33,8 +33,9 @@ ctest --test-dir native/build-windows -C Release --output-on-failure
 Get-Item 'native/build-windows/Release/FL MCP Bridge_x64.dll'
 ```
 
-`bridge_abi_check` uses the FPC-shaped mock on Windows. The Mach-O vtable
-reader remains a macOS check because it reads Mach-O symbol layout.
+Windows runs six CTest checks, including the FPC-shaped mock in `bridge_abi_test`.
+macOS runs ten, including the Mach-O vtable reader in `bridge_abi_check`
+and both slices of the finished library in `bridge_shipped_check`.
 
 No Bridge that ships has the `wp_*` discovery passes. `FL_LAB_DISCOVERY` builds
 them into one for a throwaway FL, on macOS only: the mmap-backed capture and the

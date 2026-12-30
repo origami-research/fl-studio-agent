@@ -112,6 +112,24 @@ def test_hello_round_trips_and_marks_live(broker, tmp_path):
     assert control.is_live() is True
 
 
+def test_a_new_session_can_hear_the_open_broker_without_starting_one_or_asking_fl(broker, monkeypatch):
+    from fl_mcp.platform import MacPlatform
+    from fl_mcp.session import create_session
+
+    path, wire = broker
+    monkeypatch.setattr("fl_mcp.core.carriers.broker_client.default_endpoint",
+                        lambda _: control_broker.default_endpoint(path))
+    monkeypatch.setattr("fl_mcp.session.link.known_fl_pids", lambda: [42])
+    monkeypatch.setattr(BrokerControl, "_start_broker", lambda _: pytest.fail("started a broker"))
+    monkeypatch.setattr(wire, "announced_controller", {42: "a" * 32}.get, raising=False)
+    session = create_session(platform=MacPlatform(), prewarm=False)
+    try:
+        assert session.song_at_request().controller_id == "a" * 32
+        assert session.control is None and not wire.calls
+    finally:
+        session.close()
+
+
 def test_two_sessions_share_one_broker_without_crosstalk(broker, tmp_path):
     sock, wire = broker
     a = BrokerControl(session_with_pid(tmp_path, 100), endpoint=sock)

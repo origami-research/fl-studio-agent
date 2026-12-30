@@ -14,6 +14,7 @@ flpkit 0.8.1 was published on 2026-09-06; the engine now depends on the released
 ## Step 7, mechanised: every release
 
 Releases run on a fresh macOS runner, not on a developer Mac (owner rule of 2026-10-27: no test suites on the owner's Mac).
+For an independently authorized signed candidate, follow [the owner step](#owner-step-for-a-new-signed-mac-bridge) at the compiler boundary below.
 After the release commit is merged, build what will be published and try it in real FL Studio. The publisher refuses to publish anything else, and has no option to skip this:
 
 ```bash
@@ -26,9 +27,14 @@ live candidate /tmp/release/public /tmp/release/dist/*.whl --installer flstudio_
 bash /tmp/release/public/native/scripts/fetch_sdk.sh
 cmake -S /tmp/release/public/native -B /tmp/release/mac -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
 cmake --build /tmp/release/mac --target bridge
+# Unsigned example. For a signed candidate stop here, before Mac checks or release hashes.
+# Follow the owner step and skip the copy below. Transfer the signed dylib and adjacent
+# mac-signing.json to /tmp/release/live/ and verify the pair there before running both checks.
 cp "/tmp/release/mac/FL MCP Bridge_x64.dylib" /tmp/release/live/fl-mcp-bridge-macos-universal.dylib
 bash /tmp/release/public/native/scripts/check_shipped_bridge.sh /tmp/release/live/fl-mcp-bridge-macos-universal.dylib
 bash scripts/oss/check-macos-bridge.sh /tmp/release/live/fl-mcp-bridge-macos-universal.dylib
+# Signed variant only. Add /tmp/release/live/mac-signing.json after the dylib, before the trailing comment.
+# Upload it only with this private candidate. Keep it out of public assets and SHA256SUMS.
 gh release create candidate-vX.Y.Z --prerelease --notes "Tested, not published" /tmp/release/live/evidence.json \
   /tmp/release/live/fl-mcp-bridge-windows-x64.dll /tmp/release/live/fl-mcp-bridge-macos-universal.dylib  # in the private repository
 ```
@@ -37,6 +43,11 @@ Then start the `publish` workflow by hand; starting it is the publication approv
 
 ```bash
 # After review of the filtered main commit and the Desktop wheel pin
+# Signed variant only. Use the independently reviewed record digest, never a digest
+# from the downloaded candidate. This workflow input requires no new secret.
+# Append one of these argument lists to the same dispatch. Reuse all files and pins on resume.
+# Initial publish   -f mac_signing_sha256="$REVIEWED_MAC_SIGNING_SHA256"
+# Resume            -f mac_signing_sha256="$REVIEWED_MAC_SIGNING_SHA256" -f resume=true
 gh workflow run publish.yml --ref main -f tag=vX.Y.Z \
   -f commit="$REVIEWED_PUBLIC_COMMIT" -f wheel_sha256="$REVIEWED_WHEEL_SHA256"
 ```
@@ -50,13 +61,17 @@ The workflow runs the same two commands a release machine would:
 
 ```bash
 scripts/oss/build-public-mirror.sh <mirror.git>
+# Signed variant only. Keep mac-signing.json beside the --mac-bridge file.
+# Append one of these argument lists to the same publisher command.
+# Initial publish   --mac-signing-sha256 "$REVIEWED_MAC_SIGNING_SHA256"
+# Resume            --mac-signing-sha256 "$REVIEWED_MAC_SIGNING_SHA256" --resume
 scripts/oss/publish-public-mirror.sh --repo origami-research/fl-studio-agent --tag vX.Y.Z --mirror <mirror.git> \
   --commit "$REVIEWED_PUBLIC_COMMIT" --wheel-sha256 "$REVIEWED_WHEEL_SHA256" \
   --windows-bridge fl-mcp-bridge-windows-x64.dll --mac-bridge fl-mcp-bridge-macos-universal.dylib \
   --evidence evidence.json --i-approve-publication
 ```
 
-`--mac-bridge` is required, also with `--resume`. The verification builds the library again only to compare: the two must be equal byte for byte, so build the file with the compiler and SDK of the machine that publishes it (the `publish` workflow's runner, if that is where it runs). After packing and before the first push the publisher runs `native/scripts/check_shipped_bridge.sh` on the packed file, for both processors: FL's song changes only when its controller script asks. A missing file, other bytes, or a check that fails or cannot run stops the release with nothing pushed.
+`--mac-bridge` is required, also with `--resume`. The verification builds the library again only to compare: the compiler outputs must be equal byte for byte, so build the file with the compiler and SDK of the machine that publishes it (the `publish` workflow's runner, if that is where it runs). After packing and before the first push the publisher runs `native/scripts/check_shipped_bridge.sh` on the packed file, for both processors: FL's song changes only when its controller script asks. A missing file, other bytes, or a check that fails or cannot run stops the release with nothing pushed.
 
 Before a release, bump `version` in `mcp-server/pyproject.toml`, run `python3 scripts/install_links.py` (it regenerates `server.json` and the bundle manifest with the new version) and `uv run fl-mcp-contract > ../contracts/fl-mcp.json` from `mcp-server/` (the contract carries the version), relock with `uv lock`, and add the release notes at `docs/releases/vX.Y.Z.md`, all merged on main.
 
@@ -75,6 +90,29 @@ So the script refuses when the rebuilt `main` does not descend from the publishe
 Only add allowlist entries for paths that never existed in history; rewriting public history is a separate owner decision.
 
 The publisher requires a fresh PASS, a clean removal set, release notes, a matching version tag, the approval flag and no `docs/oss/PUBLICATION-HOLD`. It never touches the private repository's refs.
+
+### Owner step for a new signed Mac Bridge
+
+Development only. Signing needs separate approval and contacts Apple's timestamp service. Use a new matched release after 0.1.53 and a fresh private folder. Never sign a download, an installed file or a previously qualified candidate. Leave the builder and publisher without signing credentials.
+
+1. Stop after `cmake --build`, before the copy, final hashes or proof. Review the new tag, public commit and original SHA-256 from the trusted build record. Independently approve the Bridge team's ten-character ID and the exact Developer ID Application leaf fingerprint (40 uppercase hex digits). Keep the key in the owner's login Keychain.
+2. On the owner's Mac, place only the original at `build/FL MCP Bridge_x64.dylib` under that folder. From there, in a local terminal, use the reviewed script with Python 3.11 or newer.
+
+   ```bash
+   python3 -IB "$SOURCE/scripts/oss/mac_bridge.py" sign-local --tag "$TAG" --commit "$REVIEWED_PUBLIC_COMMIT" \
+     --compiler-sha256 "$REVIEWED_COMPILER_SHA256" --team "$BRIDGE_TEAM" --identity "$CERTIFICATE_SHA1"
+   ```
+
+3. Retain the original and `signed-mac/`. Review `mac-signing.json` there and record its SHA-256 separately with the release approvals. It binds the pre- and post-signing hashes, source, tag and publisher. Never derive approval from a received candidate. On failure stop, inspect the attempt and use a fresh directory for any authorized retry.
+4. Transfer the two output files together. Before proof, run the same script's `verify` command on the recipient. Here `$MAC` names the final `fl-mcp-bridge-macos-universal.dylib` and `$ORIGINAL` the compiler file.
+
+   ```bash
+   python3 -IB "$SOURCE/scripts/oss/mac_bridge.py" verify --tag "$TAG" --commit "$REVIEWED_PUBLIC_COMMIT" \
+     --compiler "$ORIGINAL" --candidate "$MAC" --receipt "$(dirname "$MAC")/mac-signing.json" \
+     --receipt-sha256 "$REVIEWED_MAC_SIGNING_SHA256"
+   ```
+
+5. Use that final file at the live candidate path for both Mac checks above, all qualification, the release manifest and Desktop evidence. Include the adjacent record **only** in the private candidate. Supply the separately reviewed digest as the manual workflow input `mac_signing_sha256` or the publisher argument `--mac-signing-sha256`. Resume with the same files and pins. Never re-sign on resume. The publisher checks the original against its fresh rebuild and rechecks each final slice against the pinned leaf, team and secure timestamp. Keep the wheel pin, Windows evidence, public download and source checks unchanged.
 
 ### Recover an interrupted release
 

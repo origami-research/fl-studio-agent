@@ -34,7 +34,8 @@ Tier 2 - the full live window (~20 minutes budgeted):
 FL_E2E=1 .venv/bin/python -m pytest tests/e2e -m e2e -q
 ```
 
-Expected: the control-plane e2e (6 tests), the live matrix (6 tests, one FL boot, projects opened sequentially), then the render gate (1 test, FL closed, a WAV appears next to the tmp project).
+Expected: the control-plane e2e (7 tests), the live matrix (6 tests, one FL boot, projects opened sequentially), then the render gate (1 test, FL closed, a WAV appears next to the tmp project).
+The Undo check asks the SDK to refuse Undo and draft, blocks outgoing commands during both calls and compares FL's history before and after.
 Every live matrix test re-runs the tier-1 cycle first, so a file-lane defect fails before FL is asked to testify.
 
 ## Trimming a short window

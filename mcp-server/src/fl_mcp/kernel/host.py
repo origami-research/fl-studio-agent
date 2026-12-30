@@ -33,6 +33,7 @@ from fl_mcp.kernel.launch import KernelProcess, Launcher, Workspace
 from fl_mcp.kernel.probe import loopback_listener
 from fl_mcp.schemas import EditorReport, SavedSong
 from fl_mcp.session import FLSession
+from fl_mcp.session.facade import RunSong
 from fl_mcp.session.state import editor_report
 
 log = logging.getLogger(__name__)
@@ -192,10 +193,11 @@ class _Kernel:
 class _Cell:
     """What one cell's fl calls did in FL, and the budget and song of the run it belongs to."""
 
-    def __init__(self, session: FLSession | None, run_budget: RunBudget, song: str | None) -> None:
+    def __init__(self, session: FLSession | None, run_budget: RunBudget, song: RunSong | ToolError | None) -> None:
         self.budget = run_budget
         self.song = song
         self.reached_fl = False
+        self.stop: wire.WireError | None = None
         self.sent = session.sent if session is not None else 0
         self.refused: errors.Refusal | None = None  # why an edit was turned away
         self.actions = ActionLog(session.track_name if session is not None else None)
@@ -344,7 +346,7 @@ class KernelHost:
         """
         run_budget = RunBudget.starting_now(self._run_budget)
         # The run is for the song open now, not the one open once the kernel and FL are ready.
-        open_song = self._session.ticking_song() if self._session is not None else None
+        open_song = self._session.song_at_request() if self._session is not None else None
         waited = "waiting for the kernel (another call, or its start) used"
         if not self._lock.acquire(timeout=self._run_budget):
             raise budget.did_not_run(run_budget, waited)
@@ -376,6 +378,11 @@ class KernelHost:
             )
             if self._session is None:
                 return result
+            if cell.stop is not None and result.outcome == "ok":
+                # Catching the first-contact refusal cannot turn it into a successful step.
+                result = result.model_copy(update={
+                    "outcome": "error", "result": None, "traceback": str(cell.stop.to_tool_error()),
+                })
             if result.outcome == "error" and self._session.sent == cell.sent:
                 result = result.with_refused(cell.refused)
             return result.with_song_changed(self._session.live.changed_in_message()) if self._hold else result
@@ -557,6 +564,8 @@ class KernelHost:
     # -- the fl surface ---------------------------------------------------------------
 
     def _serve_call(self, call: wire.Call, cell: _Cell) -> wire.Reply:
+        if cell.stop is not None:
+            return wire.Reply(id=call.id, error=cell.stop)
         started = time.monotonic()
         try:
             value = self._dispatch(call, cell)
@@ -566,7 +575,10 @@ class KernelHost:
                 "fl.%s refused after %.1f s: %s: %s",
                 call.method, time.monotonic() - started, exc.category, exc.message,
             )  # fmt: skip
-            return wire.Reply(id=call.id, error=wire.WireError.from_tool_error(exc))
+            error = wire.WireError.from_tool_error(exc)
+            if isinstance(exc, errors.SongIdentified):
+                cell.stop = error
+            return wire.Reply(id=call.id, error=error)
         except Exception as exc:  # the RPC boundary: logged here, reported to the cell as its error
             log.exception("kernel call %s failed after %.1f s", call.method, time.monotonic() - started)
             return wire.Reply(

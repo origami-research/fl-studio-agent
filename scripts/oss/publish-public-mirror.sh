@@ -6,13 +6,14 @@
 #
 # Usage:
 #   scripts/oss/publish-public-mirror.sh --repo owner/name --tag vX.Y.Z --commit SHA --wheel-sha256 DIGEST \
-#     --windows-bridge FILE --mac-bridge FILE --evidence FILE --i-approve-publication [--mirror PATH] [--resume]
+#     --windows-bridge FILE --mac-bridge FILE --evidence FILE --i-approve-publication [--mirror PATH] [--mac-signing-sha256 DIGEST] [--resume]
 #
 # The evidence is the record of the live suite (harness/live): this commit's wheel and Windows Bridge, every case
 # passed in real FL Studio on every required version. Nothing is published without it.
 #
 # --mac-bridge is the Mac library already built from this mirror and tested. Those bytes are published. The library
-# this run's verification builds is only compared with them and thrown away, so both need the same build tools.
+# this run builds must reproduce the compiler output exactly. For a signed candidate, the independent
+# --mac-signing-sha256 pins the owner's record of that output and the final timestamped file.
 # native/scripts/check_shipped_bridge.sh asks the packed file, on both processors, before anything is pushed. It needs
 # macOS. FL's song changes only when its controller script asks.
 #
@@ -26,16 +27,17 @@
 # upload Python after they read back. --resume takes the same files and rechecks what is already published.
 set -euo pipefail
 REPO=""; TAG=""; APPROVED=0; RESUME=0; MIRROR="${HOME}/Documents/Code/fl-studio-mcp-public.git"
-DIST_NAME="fl-studio-agent"; MAIN_SHA=""; WHEEL_SHA=""; BRIDGE=""; MAC_BRIDGE=""; EVIDENCE=""
+DIST_NAME="fl-studio-agent"; MAIN_SHA=""; WHEEL_SHA=""; BRIDGE=""; MAC_BRIDGE=""; MAC_SIGNING=""; EVIDENCE=""
 while [ $# -gt 0 ]; do case "$1" in
   --repo) REPO="$2"; shift 2 ;; --tag) TAG="$2"; shift 2 ;; --mirror) MIRROR="$2"; shift 2 ;;
   --commit) MAIN_SHA="$2"; shift 2 ;; --wheel-sha256) WHEEL_SHA="$2"; shift 2 ;;
   --windows-bridge) BRIDGE="$2"; shift 2 ;; --mac-bridge) MAC_BRIDGE="$2"; shift 2 ;;
+  --mac-signing-sha256) MAC_SIGNING="${2:?missing Mac signing record digest}"; shift 2 ;;
   --evidence) EVIDENCE="$2"; shift 2 ;;
   --resume) RESUME=1; shift ;;
   --i-approve-publication) APPROVED=1; shift ;; *) echo "unknown argument: $1"; exit 2 ;; esac; done
 [ -n "$REPO" ] && [ -n "$TAG" ] && [ -f "$BRIDGE" ] && [ -f "$EVIDENCE" ] && [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ && "$WHEEL_SHA" =~ ^[0-9a-f]{64}$ ]] || {
-  echo "usage: --repo owner/name --tag vX.Y.Z --commit SHA --wheel-sha256 DIGEST --windows-bridge FILE --mac-bridge FILE --evidence FILE --i-approve-publication [--mirror PATH] [--resume]"; exit 2; }
+  echo "usage: --repo owner/name --tag vX.Y.Z --commit SHA --wheel-sha256 DIGEST --windows-bridge FILE --mac-bridge FILE --evidence FILE --i-approve-publication [--mirror PATH] [--mac-signing-sha256 DIGEST] [--resume]"; exit 2; }
 [ -f "$MAC_BRIDGE" ] || { echo "refusing: no tested Mac Bridge file; pass --mac-bridge FILE (docs/oss/launch-checklist.md)"; exit 2; }
 [ "$APPROVED" = 1 ] || { echo "refusing: publication is one-way; pass --i-approve-publication after the owner's explicit go"; exit 2; }
 [ "$REPO" = origami-research/fl-studio-agent ] || { echo "refusing: this is not the installer's release repository"; exit 2; }
@@ -84,12 +86,21 @@ cp "$MAC_BRIDGE" "$WORK/assets/$MAC"
 cp "$BRIDGE" "$WORK/assets/$WIN"
 MAC_SHA="$(sha256 "$WORK/assets/$MAC")"; BRIDGE_SHA="$(sha256 "$WORK/assets/$WIN")"
 python3 -I "$HERE/scripts/oss/evidence.py" "$EVIDENCE" "$MAIN_SHA" "${ARTIFACTS[0]}" "$WORK/assets/$WIN" || { echo "refusing: run the live suite on this wheel and Bridge (docs/oss/launch-checklist.md)"; exit 2; }
-[ "$(sha256 "$WORK/dist/$MAC")" = "$MAC_SHA" ] || { echo "refusing: --mac-bridge is not what this source builds with these tools; publish the file built and tested from this commit, with the tools that built it"; exit 2; }
+MAC_RECORD="$(dirname "$MAC_BRIDGE")/mac-signing.json"
+if [ -n "$MAC_SIGNING" ]; then
+  python3 -I "$HERE/scripts/oss/mac_bridge.py" verify --tag "$TAG" --commit "$MAIN_SHA" \
+    --compiler "$WORK/dist/$MAC" --candidate "$WORK/assets/$MAC" \
+    --receipt "$MAC_RECORD" --receipt-sha256 "$MAC_SIGNING" || exit 2
+else
+  [ ! -e "$MAC_RECORD" ] || { echo "refusing: supply the reviewed --mac-signing-sha256"; exit 2; }
+  [ "$(sha256 "$WORK/dist/$MAC")" = "$MAC_SHA" ] || { echo "refusing: --mac-bridge is not what this source builds with these tools; publish the file built and tested from this commit, with the tools that built it"; exit 2; }
+fi
 bash "$HERE/native/scripts/check_shipped_bridge.sh" "$WORK/assets/$MAC" > "$WORK/check.txt" 2>&1 || {
   cat "$WORK/check.txt"; echo "refusing: the Mac Bridge did not pass native/scripts/check_shipped_bridge.sh, or it could not run; fix what it printed above"; exit 2; }
 grep -qx "sha256 $MAC_SHA" "$WORK/check.txt" || { cat "$WORK/check.txt"; echo "refusing: the check did not say it tested $MAC_SHA; run it again on the file you pass"; exit 2; }
 bash "$HERE/scripts/oss/check-macos-bridge.sh" "$WORK/assets/$MAC" || {
   echo "refusing: the Mac Bridge does not run on macOS 14, or that could not be checked; build it with the command in docs/oss/launch-checklist.md"; exit 2; }
+[ "$(sha256 "$WORK/assets/$MAC")" = "$MAC_SHA" ] || { echo "refusing: Mac Bridge changed during checks"; exit 2; }
 echo "Mac Bridge $MAC_SHA: passed its checks, both processors"
 cp "$WORK/public/native/bridge/NOTICE.txt" "$WORK/assets/BRIDGE-NOTICE.txt"
 echo "$MAIN_SHA" > "$WORK/assets/SOURCE_COMMIT"

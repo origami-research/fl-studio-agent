@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, StringConstraints, TypeAdapter
 from .midi_export import save_midi
 from .schemas import Note, PianoRoll, PlacedClip
 from .session.arrangement import PATTERN_NAME_MAX
-from .session.controls import bar_count, bar_start
+from .session.controls import bar_count, bar_start, bars_match
 
 if TYPE_CHECKING:
     from .sdk import FL, Pattern
@@ -205,13 +205,13 @@ def place(fl: FL, sections: tuple[Section, ...], bar: int) -> list[PlacedClip]:
     origin = bar_start(session, start)
     if origin < last:
         raise ValueError(f"Choose bar {bar_count(session, last) + 1} or later, after the existing clips")
-    # Each section's pattern is its bars long, so the song's bars there must be that long too.
-    end = 0.0
+    # A short bar and a long one can still add up to the planned section length.
+    beat = origin
     for section in sections:
-        end += section.bars * section.beats_per_bar
-        if bar_start(session, start + section.start_bar - 1 + section.bars) - origin != end:
+        if not bars_match(session, start + section.start_bar - 1, beat, section.bars, section.beats_per_bar):
             raise ValueError(f"The time signature of the song changes, or has changed, in the bars of {section.name}. "
                              "Plan the arrangement again, or choose bars that keep the project's time signature")
+        beat += section.bars * section.beats_per_bar
     used = {clip.pattern for clip in playlist}
     clips = []
     for section in sections:

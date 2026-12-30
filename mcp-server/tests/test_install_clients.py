@@ -687,3 +687,46 @@ def test_a_linked_settings_file_stays_a_link_and_keeps_its_mode(client_home):
     assert codex_cfg.is_symlink() and "fl-studio" in dotfile.read_text(encoding="utf-8")
     assert dotfile.stat().st_mode & 0o777 == 0o640
     assert codex_cfg.with_name("config.toml.bak").read_text(encoding="utf-8") == 'model = "mine"\n'
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_setup_keeps_settings_saved_while_it_stages_the_update(client_home, monkeypatch, existing):
+    config = client_home / ".cursor/mcp.json"
+    config.parent.mkdir()
+    if existing:
+        config.write_bytes(b'{"other": 1}\r\n')
+    saved = b'{"other": 2}\r\n'
+    sync = install.os.fsync
+
+    def concurrent_save(fd):
+        sync(fd)
+        if not existing or config.with_name("mcp.json.bak").exists():
+            config.write_bytes(saved)
+
+    monkeypatch.setattr(install.os, "fsync", concurrent_save)
+    step = install.install_mcp_clients()
+
+    assert config.read_bytes() == saved
+    assert step.status == "WARN" and "changed" in step.detail
+    if existing:
+        assert config.with_name("mcp.json.bak").read_bytes() == b'{"other": 1}\r\n'
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows needs a privilege to link")
+def test_setup_does_not_follow_a_retargeted_settings_link(client_home, monkeypatch):
+    config = client_home / ".codex/config.toml"
+    config.parent.mkdir()
+    first, second = client_home / "first", client_home / "second"
+    first.write_bytes(b"")
+    second.write_bytes(b"")
+    config.symlink_to(first)
+    render = install._upsert_toml_server
+
+    def switch(*args):
+        config.unlink()
+        config.symlink_to(second)
+        return render(*args)
+
+    monkeypatch.setattr(install, "_upsert_toml_server", switch)
+    assert install.install_mcp_clients().status == "WARN"
+    assert config.resolve() == second and first.read_bytes() == second.read_bytes() == b""

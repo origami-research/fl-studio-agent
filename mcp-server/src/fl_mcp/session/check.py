@@ -105,6 +105,12 @@ def _listen(
     status = jobs.run(session, spec, seconds, f"the meter check of {span}", unknown)
     if status["phase"] == "failed":
         raise unknown(f"FL stopped or moved before {span} had played: {status.get('error')}.")
+    if status.get("first") is None:  # The initial zero peaks are not measurements.
+        raise errors.ToolError(
+            "control_plane_unavailable",
+            f"FL took no meter reading in {span}. Which channels sound in {span} is unknown.",
+            "Tell the user the requested bars could not be measured.",
+        )
     answer = status.get("peaks")
     try:
         peaks = {track: float(peak) for track, peak in answer}
