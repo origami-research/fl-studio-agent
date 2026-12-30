@@ -334,7 +334,8 @@ class FLSession:
         if isinstance(requested, errors.ToolError):
             raise requested
         if requested is not None and requested.pid is None:
-            raise errors.lost_song()
+            self.link.wire()  # raises when a port is missing, which opening FL would not cure
+            raise errors.fl_not_open()
         asked_in = requested.epoch if requested else None
         bound = self.transport.project_epoch
         changed = self._song_changed_once_loaded()

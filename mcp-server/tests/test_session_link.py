@@ -387,6 +387,31 @@ def test_an_fl_open_for_minutes_that_never_answered_gets_one_way_back(monkeypatc
     assert store.writes == [] and clock() <= 5 + 120 + 8 + 8
 
 
+@pytest.mark.parametrize("cold", [False, True], ids=["loopMIDI's ports", "the engine's own ports"])
+@pytest.mark.parametrize("ask", [
+    lambda link: link.confirm_host(), lambda link: link.request("mixer.setCurrentTempo", [90], timeout=8.0),
+], ids=["identity", "request"])
+@pytest.mark.parametrize("silent_first", [0, 3], ids=["held at once", "held after a silence"])
+def test_an_fl_another_session_keeps_busy_is_not_called_silent_from_its_start(monkeypatch, ask, cold, silent_first):
+    """A real FL opened a song for 15 s on 2026-12-30 while one session waited for it. A second session got to ask it
+    nothing, and told the user to close an FL that was working."""
+    session, store, control, _ = _silent_fl(monkeypatch, open_for=780)
+    control.announces_hello = cold
+    looks = iter(range(100))
+
+    def await_hello(timeout=5.0):
+        raise (errors.control_plane_unavailable if next(looks) < silent_first else errors.control_plane_busy)("ctl.hello", timeout)
+    control.await_hello = await_hello
+    with pytest.raises(errors.ToolError, match="stayed busy") as busy:
+        ask(session.link)
+    assert busy.value.retryable and store.writes == []
+
+    del control.await_hello  # the fake's own: silence
+    session.link._waited_at = float("-inf")
+    with pytest.raises(errors.ToolError, match="has not answered once"):  # it had its two minutes to answer, and did not
+        ask(session.link)
+
+
 @pytest.mark.parametrize("late", [0, 3], ids=["nothing came back", "replies came too late"])
 def test_the_log_tells_an_fl_that_never_replied_from_one_whose_replies_came_late(monkeypatch, caplog, late):
     """A traced start on 2026-12-30 replied ten times and none arrived in time; the log could not say which it was."""

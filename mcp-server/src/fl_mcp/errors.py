@@ -271,6 +271,15 @@ def lost_song() -> ToolError:
     )
 
 
+def fl_not_open() -> ToolError:
+    """No FL ran when the request came, so it was made for no song, also not for one opened since."""
+    return ToolError(
+        "control_plane_unavailable",
+        "FL Studio was not open when this request began. Nothing was changed.",
+        "Tell the user to open the song in FL Studio and ask again.",
+    )
+
+
 def fl_stopped_answering(unchanged: str) -> ToolError:
     """FL answered this session, is still running, and no longer answers (issue #290)."""
     return ToolError(

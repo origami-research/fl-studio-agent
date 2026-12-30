@@ -166,6 +166,7 @@ class ControlLink:
         self.control = None
         self._prove_song = prove_song
         self.port_error = None
+        self._held: errors.ToolError | None = None  # the last look for FL never asked it: another session held the wire
         self._control_factory = factory
         self._clock = clock
         self._history: deque[dict[str, str | int]] = deque(maxlen=24)
@@ -225,6 +226,8 @@ class ControlLink:
         stopped, several open and none chosen, or one not answering yet."""
         if self.port_error is not None:
             return self.port_error
+        if self._held is not None:
+            return self._held
         if self.stopped_answering:
             return errors.fl_stopped_answering(unchanged)
         if self.controlled_pid() is None and len(known_fl_pids() or ()) > 1:
@@ -606,6 +609,7 @@ class ControlLink:
         ):
             return self._hello
         hello: HelloEvent | None = None
+        self._held = None
         try:
             # FL may still be attaching newly created ports at 200 ms. Give
             # the original ports the same first wait as a replacement pair.
@@ -633,6 +637,7 @@ class ControlLink:
                 # report "not connected yet" and let the caller retry; never
                 # recycle, and never crash the server on an unbound name.
                 log.debug("control wire busy before the first hello: %s", exc.message)
+                self._held = exc
                 return None
             log.debug("control hello probe failed: %s", exc.message)
         else:
@@ -713,6 +718,7 @@ class ControlLink:
                     hello = self._settle_ports(hello, min(deadline, self._clock() + LIVE_ANSWER_SECONDS))
             except errors.ToolError as exc:
                 if exc.category != "control_plane_unavailable":
+                    self._held = exc if exc.category == "control_plane_busy" else None
                     return None
                 last_error = exc
             else:

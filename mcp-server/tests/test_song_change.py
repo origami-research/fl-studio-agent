@@ -358,7 +358,8 @@ def test_catching_first_contact_cannot_retry_read_edit_or_save(fl):
     assert fl.wire.frames == ["ctl.hello"] and not fl.wire.calls and not fl.wire.saves
 
 
-def test_a_connection_failure_is_not_a_song_identification(fl, monkeypatch):
+@pytest.mark.parametrize("fl_open", [True, False])
+def test_a_connection_failure_is_not_a_song_identification(fl, monkeypatch, fl_open):
     fl.session.control = None
 
     def unavailable():
@@ -366,6 +367,8 @@ def test_a_connection_failure_is_not_a_song_identification(fl, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(fl.session.link, "_control_factory", unavailable)
+        if not fl_open:
+            patch.setattr(link_mod, "known_fl_pids", list)
         result = fl.host.run("fl.tempo")
     assert result.outcome == "error" and "missing port" in result.traceback and result.refused is None
     assert fl.session.link.controller_id is None and not fl.wire.frames
@@ -431,10 +434,10 @@ def test_a_run_cannot_read_or_edit_a_new_load_in_the_same_process_without_a_brid
         "for call in (lambda: fl.tempo, lambda: fl.set_tempo(140)):\n"
         "    try:\n"
         "        call()\n"
-        "    except Exception:\n"
-        "        print('refused')"
+        "    except Exception as exc:\n"
+        "        print('refused', 'FL Studio was not open when this request began' in str(exc))"
     )
-    assert result.stdout == "refused\nrefused\n" and not result.actions, result
+    assert result.stdout == f"refused {start in ('empty', 'closed')}\n" * 2 and not result.actions, result
     assert not fl.wire.calls[at:] and not fl.wire.edits
     assert ok(fl, "fl.tempo") == "137.0"
 
