@@ -20,7 +20,7 @@ The [engine decisions](design-decisions.md) govern those stops and which file ca
 | The tempo changed to 142 BPM | A | Read `fl.tempo` on both sides. |
 | A channel was added or routed to insert 3 | A | Read `fl.channels` again. Compare the channel list and `mixer_track`. A name alone cannot establish the instrument or preset. |
 | A mixer level, mute, solo or send changed | A | Read `fl.mixer` afresh. Compare the track, send target and level where applicable. |
-| An EQ was added or a parameter changed | A | Compare effect slots and plugin names on the intended insert. Read the named parameter with `effect.params()` or `channel.params()` where exposed. |
+| An EQ was added or a parameter changed | A | Compare slots and plugin names on the intended insert, including non-Master tracks. Read `fl.mixer[n].effect(slot).params()` for exposed effect values or `channel.params()` for the instrument. |
 | A pattern was created | A | Compare numbers, names and lengths in `fl.patterns`. A rename alone does not show creation. |
 | A kick lands on every beat, or a clip moved | A with verified files | Compare saved notes by pattern and channel, or playlist clips in the same arrangement and time window. Check the file evidence below. |
 | An automation curve played as requested | B | `AutomationTake.points` reports playback during the operation. It cannot independently establish all later automation links. |
