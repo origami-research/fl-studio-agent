@@ -92,25 +92,14 @@ if [ "$failed" -eq 0 ]; then
     run_phase "native tests" ctest --test-dir native/build
 fi
 
-cd "$checkout/mcp-server"
-printf '\n==> pytest\n'
-if uv run pytest -q 2>&1 | tee "$pytest_log"; then
-    printf '    PASS: pytest\n'
+printf '\n==> pytest and ruff\n'
+if bash scripts/check.sh 2>&1 | tee "$pytest_log"; then
+    printf '    PASS: pytest and ruff\n'
 else
-    printf '    FAIL: pytest\n' >&2
+    printf '    FAIL: pytest and ruff\n' >&2
     failed=1
 fi
-
-pytest_summary="$(tail -n 20 "$pytest_log" | grep -Eo '[0-9]+ passed(, [0-9]+ skipped)?' | tail -n 1 || true)"
-if [[ "$pytest_summary" =~ ([0-9]+)[[:space:]]passed ]]; then
-    pytest_passed="${BASH_REMATCH[1]}"
-fi
-if [[ "$pytest_summary" =~ ,[[:space:]]([0-9]+)[[:space:]]skipped ]]; then
-    pytest_skipped="${BASH_REMATCH[1]}"
-else
-    pytest_skipped="0"
-fi
-
-run_phase "ruff" uvx ruff check ..
+pytest_passed="$(sed -nE 's/^pytest: ([0-9]+) passed.*/\1/p' "$pytest_log")"
+pytest_skipped="$(sed -nE 's/^pytest: .* ([0-9]+) skipped.*/\1/p' "$pytest_log")"
 summary
 exit "$failed"

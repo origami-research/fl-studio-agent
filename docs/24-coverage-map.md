@@ -6,6 +6,8 @@ North star: an agent that **produces** music in FL (not just arranges MIDI notes
 
 Capability acquisition is governed by the [capability acquisition model](33-capability-acquisition-model.md): classify each gap as `.flp` data or a live host call before choosing work.
 
+For the evidence needed to score a change, see [what an evaluator can verify](39-read-surface-gradeability.md).
+
 ## Legend
 - Coverage: `live` (no reload) / `file` (flpkit, may need reload) / `read-only` / `NONE`
 - Care: T1 (core, now) .. T5 (meta/enabler)

@@ -50,6 +50,7 @@ Status tags: **current** describes the shipped system, **research** records evid
 - [37-oss-launch-decision.md](37-oss-launch-decision.md) - owner decision 2026-09-05: Bridge open, MIT, existing open-core boundary; what is still unauthorized
 - [36-engine-contract.md](36-engine-contract.md) - **current** the generated MCP contract (`contracts/fl-mcp.json`) and the model's manual, explained.
 - [38-python-kernel.md](38-python-kernel.md) - **current** the `run` kernel, its OS boundary (AppContainer on Windows, Seatbelt on macOS), and the Windows box contract.
+- [39-read-surface-gradeability.md](39-read-surface-gradeability.md) - **research** which outcomes an evaluator can verify independently.
 - [model-text-standard.md](model-text-standard.md) - **current** rules for every text a model reads.
 - [sdk-reference.md](sdk-reference.md) - **current** SDK reference, generated from the SDK's docstrings ([36](36-engine-contract.md#the-models-manual)).
 - [releases/](releases/) - release notes, one file per tag (the release workflow publishes them).
