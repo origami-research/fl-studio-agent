@@ -88,6 +88,11 @@ def _header(size: int, data: bytes = b"") -> tuple[Header, Any]:
     return Header(data=ctypes.addressof(memory), length=size), memory
 
 
+# A failed unprepare leaves Windows free to read both the header and its data
+# even after close fails. Keep only those buffers alive for the process lifetime.
+_unreturned: list[tuple[Header, Any]] = []
+
+
 class WindowsPorts:
     """The request port, opened to send, and the response port, opened to read."""
 
@@ -129,26 +134,32 @@ class WindowsPorts:
         self._next = (self._next + 1) % BUFFERS
         return message
 
-    def send(self, message: bytes) -> None:
+    def send(self, message: bytes, deadline: float | None = None) -> None:
         buffer = header, _ = _header(len(message), message)
         size, until = ctypes.sizeof(Header), time.monotonic() + SEND_SECONDS
+        if deadline is not None:
+            until = min(until, deadline)
         self._call("midiOutPrepareHeader", self._out, header, size)
         self._unsent.append(buffer)
         self._call("midiOutLongMsg", self._out, header, size)
         while (code := self._mm.midiOutUnprepareHeader(self._out, header, size)) == _STILL_PLAYING:
-            if time.monotonic() > until:
-                raise PortFailed(f"Windows had not sent the message after {SEND_SECONDS:g} s")
-            time.sleep(0.001)
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                raise PortFailed("Windows still held the message at the send deadline")
+            time.sleep(min(0.001, remaining))
         if code:
             raise PortFailed(f"midiOutUnprepareHeader failed with Windows MIDI error {code}")
         self._unsent.pop()
 
     def close(self) -> None:
-        """A port that fails to close is already gone, so what Windows answers here changes nothing."""
+        """Reclaim timed-out sends once, without waiting or resetting other MIDI traffic."""
         if self._in:
             self._mm.midiInReset(self._in)
             for header, _ in self._buffers:
                 self._mm.midiInUnprepareHeader(self._in, header, ctypes.sizeof(Header))
             self._mm.midiInClose(self._in)
         if self._out:
+            for buffer in self._unsent:
+                if self._mm.midiOutUnprepareHeader(self._out, buffer[0], ctypes.sizeof(Header)):
+                    _unreturned.append(buffer)
             self._mm.midiOutClose(self._out)

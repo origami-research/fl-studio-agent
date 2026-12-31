@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ctypes
+import weakref
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +17,7 @@ from fl_mcp.fl_scripts.flmcp_codec import (
     decode_frame,
     encode_message,
 )
+from fl_mcp.session.link import HELLO_PROBE_SECONDS
 
 NAMES = {"Out": ["Microsoft GS Wavetable Synth", "FLMCP Req", "FLMCP Res"], "In": ["FLMCP Req", "FLMCP Res"]}
 HELLO = {"script_ver": "0.2.1", "fl_ver": "Trial v26.1.6", "ppq": 96}
@@ -156,6 +159,51 @@ def test_a_send_windows_never_finishes_ends_in_time(windows, monkeypatch):
     assert len(control._ports._unsent) == 1  # Windows may still read it
     dll.playing = False
     assert control.send_request("ping").ok
+
+
+@pytest.mark.parametrize("stuck", [True, False], ids=["hello", "partial edit"])
+def test_transmission_spends_only_the_request_budget(windows, monkeypatch, stuck):
+    dll, control = windows(playing=stuck)
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def finish(*args):
+        advance(HELLO_PROBE_SECONDS)
+        return 0
+
+    monkeypatch.setattr(winmm, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    monkeypatch.setattr(wire, "time", SimpleNamespace(monotonic=lambda: now, sleep=wire.time.sleep))
+    if not stuck:
+        dll.midiOutUnprepareHeader = finish
+    with pytest.raises(ToolError) as failed:
+        if stuck:
+            control.await_hello(timeout=HELLO_PROBE_SECONDS)
+        else:
+            control.send_request("ctl.bound", ["x" * 900], timeout=HELLO_PROBE_SECONDS)
+    assert not failed.value.retryable and not control._pending
+    assert len(dll.named("midiOutLongMsg")) == 1
+    assert now == pytest.approx(HELLO_PROBE_SECONDS)
+
+
+@pytest.mark.parametrize("playing", [True, False], ids=["still queued", "returned before close"])
+def test_closing_a_timed_out_send_keeps_the_buffer_until_windows_returns_it(monkeypatch, playing):
+    dll = FakeWinmm(playing=True)
+    monkeypatch.setattr(winmm, "_winmm", lambda: dll)
+    monkeypatch.setattr(winmm, "SEND_SECONDS", 0)
+    ports = winmm.WindowsPorts("FLMCP Req", "FLMCP Res")
+    dll.midiOutClose = lambda handle: winmm._STILL_PLAYING if dll.playing else 0
+    with pytest.raises(wire.PortFailed):
+        ports.send(encode_message(TYPE_REQUEST, {"id": 1, "op": "ping", "args": []})[0])
+    memory = weakref.ref(ports._unsent[0][1])
+    dll.playing = playing
+    dll.calls.clear()
+    ports.close()
+    del ports
+    assert (memory() is not None) == playing
+    assert len(dll.named("midiOutUnprepareHeader")) == 1 and not dll.named("midiOutReset")
 
 
 def test_a_port_that_goes_away_only_costs_the_replies(windows, caplog):
