@@ -15,8 +15,8 @@ stale tracking branch.
 
 The gate runs `uv sync --locked --python 3.12`, installs the repository root editable into the
 `mcp-server` environment (the tests import `fl_re`). It rehearses publication,
-fetches the proprietary SDK, builds and tests native code, then runs `uv run pytest -q` and
-`uvx ruff check`. Native work comes before pytest so the Python/C++ differential
+fetches the proprietary SDK, builds and tests native code, then runs the checkout’s `scripts/check.sh`
+for the full pytest suite and Ruff. Native work comes first so the Python/C++ differential
 test is eligible to run. The SDK fetch, build, tests, Python tests, and Ruff are
 all required: any failure exits non-zero. Its final `PASS` or `FAIL` line records
 the gated SHA plus pytest passed and skipped counts; compare that SHA with the
@@ -27,6 +27,11 @@ suite, described in [the launch checklist](oss/launch-checklist.md).
 
 The fetched SDK and build products live only in the disposable checkout and are
 removed after the command completes.
+
+From a prepared checkout, `scripts/check.sh` runs just the Python suite and Ruff.
+It uses one pytest process by default and accepts up to ten. With enough memory, `SHARDS=4 scripts/check.sh`
+runs four interleaved parts in parallel, each with a separate Numba cache. The
+same setting applies to the gate. A failed or missing shard fails the check.
 
 ## While editing
 
