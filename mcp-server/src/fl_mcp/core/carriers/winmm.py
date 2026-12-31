@@ -88,7 +88,7 @@ def _header(size: int, data: bytes = b"") -> tuple[Header, Any]:
     return Header(data=ctypes.addressof(memory), length=size), memory
 
 
-# A failed unprepare leaves Windows free to read both the header and its data
+# A failed unprepare leaves Windows free to use both the header and its data
 # even after close fails. Keep only those buffers alive for the process lifetime.
 _unreturned: list[tuple[Header, Any]] = []
 
@@ -152,11 +152,12 @@ class WindowsPorts:
         self._unsent.pop()
 
     def close(self) -> None:
-        """Reclaim timed-out sends once, without waiting or resetting other MIDI traffic."""
+        """Reclaim every buffer once, without waiting or resetting other MIDI output."""
         if self._in:
             self._mm.midiInReset(self._in)
-            for header, _ in self._buffers:
-                self._mm.midiInUnprepareHeader(self._in, header, ctypes.sizeof(Header))
+            for buffer in self._buffers:
+                if self._mm.midiInUnprepareHeader(self._in, buffer[0], ctypes.sizeof(Header)):
+                    _unreturned.append(buffer)
             self._mm.midiInClose(self._in)
         if self._out:
             for buffer in self._unsent:

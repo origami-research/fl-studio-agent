@@ -206,6 +206,18 @@ def test_closing_a_timed_out_send_keeps_the_buffer_until_windows_returns_it(monk
     assert len(dll.named("midiOutUnprepareHeader")) == 1 and not dll.named("midiOutReset")
 
 
+@pytest.mark.parametrize("held", [True, False], ids=["still queued", "returned"])
+def test_closing_keeps_the_input_buffers_windows_can_still_fill(monkeypatch, held):
+    dll = FakeWinmm(fail="midiInUnprepareHeader" if held else None)
+    monkeypatch.setattr(winmm, "_winmm", lambda: dll)
+    monkeypatch.setattr(winmm, "_unreturned", [])
+    ports = winmm.WindowsPorts("FLMCP Req", "FLMCP Res")
+    memory = [weakref.ref(one) for _, one in ports._buffers]
+    ports.close()
+    del ports
+    assert [one() is not None for one in memory] == [held] * winmm.BUFFERS
+
+
 def test_a_port_that_goes_away_only_costs_the_replies(windows, caplog):
     dll, control = windows()
     dll.fail = "midiInAddBuffer"
