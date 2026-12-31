@@ -626,6 +626,7 @@ class ControlLink:
             # An announcing port in the middle of binding is already present.
             # Recycling would start the race over and its greeting alone is insufficient.
             if hello is not None and self._cold_ports():
+                self._held = exc if exc.category == "control_plane_busy" else None
                 raise
             if exc.category == "control_plane_busy":
                 if hello is not None:

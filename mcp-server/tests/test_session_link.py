@@ -412,6 +412,25 @@ def test_an_fl_another_session_keeps_busy_is_not_called_silent_from_its_start(mo
         ask(session.link)
 
 
+def test_a_wire_taken_between_a_new_sessions_two_questions_is_called_busy(monkeypatch):
+    """A real FL that had just opened a song, 2026-12-30: a new session's greeting was answered, another session took
+    the wire before its second question, and the user was told that FL did not answer and to start it again."""
+    session, _, control, _ = _silent_fl(monkeypatch, open_for=780)
+    control.announces_hello = True
+    control.await_hello = lambda timeout=5.0: HELLO.model_copy(update={"fl_pid": 4242})
+
+    def held(args):
+        raise errors.control_plane_busy("ctl.hello", 0.2)
+    control.handlers["ctl.hello"] = held
+    with pytest.raises(errors.ToolError, match="stayed busy") as busy:
+        session.link.request("mixer.getCurrentTempo", [], timeout=8.0)
+    assert busy.value.retryable and set(control.frames) <= {"ctl.hello"}
+
+    control.handlers["ctl.hello"] = _silence  # asked, and FL said nothing: that is not a busy wire
+    with pytest.raises(errors.ToolError, match="did not answer in time"):
+        session.link.request("mixer.getCurrentTempo", [], timeout=8.0)
+
+
 @pytest.mark.parametrize("late", [0, 3], ids=["nothing came back", "replies came too late"])
 def test_the_log_tells_an_fl_that_never_replied_from_one_whose_replies_came_late(monkeypatch, caplog, late):
     """A traced start on 2026-12-30 replied ten times and none arrived in time; the log could not say which it was."""
