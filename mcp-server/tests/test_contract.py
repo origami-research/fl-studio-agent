@@ -58,8 +58,15 @@ def test_checked_in_contract_is_current():
 
 
 def test_desktop_install_contract_matches_the_exact_shipped_controller():
-    from fl_mcp.controller_version import CONTROLLER_PROTOCOL_VERSION, controller_script_bytes
+    from fl_mcp.controller_version import (
+        CONTROLLER_BUILD,
+        CONTROLLER_PROTOCOL_VERSION,
+        computed_build,
+        controller_script_bytes,
+    )
 
+    # FL runs the script it loaded until it restarts: the same id on changed bytes hides that it is the old one.
+    assert computed_build() == CONTROLLER_BUILD, "From mcp-server, run uv run python -m fl_mcp.controller_version."
     script = controller_script_bytes()
     assert script.splitlines().count(f'SCRIPT_VER = "{CONTROLLER_PROTOCOL_VERSION}"'.encode()) == 1
     assert build_contract()["desktop"] == {
