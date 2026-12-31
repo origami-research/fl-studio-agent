@@ -524,8 +524,10 @@ def _edit(args, kwargs):
         selected = _selected_channels()
         if selected != [channel] or type(selected[0]) is not int:  # True and 1.0 are not FL naming channel 1
             return {"ran": False, "why": "FL Studio selected channels %s" % selected}
-        if name is not None and channels.getChannelName(channel, GLOBAL) != name:
-            return {"ran": False, "why": "channel %d is now %s" % (channel, channels.getChannelName(channel, GLOBAL))}
+        if name is not None:
+            now = channels.getChannelName(channel, GLOBAL) or "Channel %d" % channel  # as the engine shows one without a name
+            if now != name:
+                return {"ran": False, "why": "channel %d is now %s" % (channel, now)}
     if start is not None and arrangement.selectionStart() != start:
         return {"ran": False, "why": "the playlist selection moved"}
     try:

@@ -37,7 +37,7 @@ from session_fakes import (
 from fl_mcp import errors, flp
 from fl_mcp.contract import FLLicense
 from fl_mcp.fl_scripts import device_FLMCP as flmcp
-from fl_mcp.schemas import ControlResponse, Note, SpoolResponse, Target
+from fl_mcp.schemas import ChannelRef, ControlResponse, Note, RollCheck, SpoolResponse, Target
 from fl_mcp.session import controls
 from fl_mcp.sounds import Library
 
@@ -63,6 +63,7 @@ class OpenSong(FakeSpool):
         self.just_before = None  # what the user does before FL's next edit turn
         self.name = project.stem  # as FL tells it to the Bridge
         self.pattern_name = "Pattern 1"
+        self.channel_names = list(TEMPLATE_CHANNELS)
         self.bridge: int | None = None  # the number of the Bridge in the song
         self.heard = 0  # the saves that Bridge was told of
         self.save()
@@ -182,7 +183,7 @@ def fl(monkeypatch, tmp_path):
                 isChannelSelected=lambda channel, *_: channel == selected["channel"],
                 getGridBit=lambda channel, step, _: int(any(
                     n.start * 4 == step for n in song.live.get((selected["pattern"], channel), []))),
-                getChannelName=lambda channel, _: TEMPLATE_CHANNELS[channel]),
+                getChannelName=lambda channel, *_: song.channel_names[channel]),
             "plugins": SimpleNamespace(getName=song.get_name),
             "midi": SimpleNamespace(FPT_Save=92, PME_System=2, GT_All=16, HW_Dirty_Patterns=1024),
             "transport": SimpleNamespace(
@@ -191,7 +192,8 @@ def fl(monkeypatch, tmp_path):
         }
         for name, module in modules.items():
             monkeypatch.setattr(flmcp, name, module, raising=False)
-        monkeypatch.setitem(flmcp.ALLOWED, "patterns", modules["patterns"])
+        for name in ("patterns", "channels"):
+            monkeypatch.setitem(flmcp.ALLOWED, name, modules[name])
         song.idle()
 
         def script(op):
@@ -208,7 +210,8 @@ def fl(monkeypatch, tmp_path):
             "patterns.patternMax": lambda _: 1,
             "patterns.isPatternDefault": lambda args: not any(p == args[0] and notes for (p, _), notes in song.live.items()),
             **{op: script(op) for op in ("ctl.hold", "state.undo_probe", "state.saved", "ctl.edit", "ctl.save",
-                                       "patterns.setPatternName", "patterns.getPatternName", "patterns.getPatternLength")},
+                                       "patterns.setPatternName", "patterns.getPatternName", "patterns.getPatternLength",
+                                       "channels.getChannelName")},
         })
         # the probe's own answer, not the shared fake's quiet one
         monkeypatch.setattr(control, "_undo_state", lambda: control.handlers["state.undo_probe"]([]).ret)
@@ -310,6 +313,25 @@ def test_filling_an_empty_roll_on_the_trial_deletes_nothing_the_user_put_there(f
     assert song.keys(empty) == [MINE, 44] and song.edits == ["add_notes", "add_notes"]
 
 
+@pytest.mark.parametrize("mode", ["merge", "replace"])
+def test_notes_never_go_to_a_channel_that_has_another_name_by_then(fl, mode):
+    """Real FL, 2026-12-30: a channel renamed just before the edit got the notes meant for the one fl had read."""
+    session, song = fl()
+    song.just_before = lambda: song.channel_names.__setitem__(0, "Renamed")
+    with pytest.raises(errors.ToolError) as refused:
+        session.write_notes(TARGET, NEW, mode, RollCheck(channel=ChannelRef(0, TEMPLATE_CHANNELS[0])))
+    said = str(refused.value)
+    assert all(x in said for x in ("No notes were written", "channel 0 is now Renamed", "Stop editing and tell the user."))
+    assert song.keys() == [60] and song.edits == [] and not refused.value.retryable
+
+
+def test_a_channel_fl_never_named_takes_notes(fl):
+    session, song = fl()
+    song.channel_names[0] = ""
+    session.write_notes(TARGET, NEW, "merge", RollCheck(channel=ChannelRef(0, "Channel 0")))
+    assert song.keys() == [60, 44]
+
+
 @pytest.mark.parametrize("fl_license", [LICENSED, TRIAL])
 def test_a_pattern_of_several_rolls_is_cleared_only_where_fl_can_finish(fl, fl_license):
     session, song = fl(fl_license)
@@ -339,7 +361,8 @@ def test_the_users_unsaved_change_is_saved_before_its_roll_is_replaced(fl):
     assert song.keys(BESIDE) == in_file(song, BESIDE) == [61, MINE]
 
 
-def test_an_overwrite_whose_answer_is_lost_is_not_sent_again(fl):
+@pytest.mark.parametrize(("mode", "held", "sent"), [("replace", [44], "load_in_channel"), ("merge", [60, 44], "add_notes")])
+def test_an_edit_whose_answer_is_lost_is_not_sent_again(fl, mode, held, sent):
     session, song = fl()
     answer = session.link.control.handlers["ctl.edit"]
 
@@ -349,9 +372,11 @@ def test_an_overwrite_whose_answer_is_lost_is_not_sent_again(fl):
 
     session.link.control.handlers["ctl.edit"] = lost
     with pytest.raises(errors.ToolError) as unknown:
-        session.write_notes(TARGET, NEW, "replace")
+        session.write_notes(TARGET, NEW, mode)
+    said = str(unknown.value)
+    assert all(x in said for x in ("may have been written", "did not confirm this edit", "Stop editing and tell the user."))
     assert unknown.value.retryable is False
-    assert song.keys() == [44] and song.edits == ["load_in_channel"]
+    assert song.keys() == held and song.edits == [sent]
 
 
 @pytest.mark.parametrize("flag", [1, 2, -1, None, False, 0.0, "0"])

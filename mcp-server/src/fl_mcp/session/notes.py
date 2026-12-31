@@ -40,7 +40,7 @@ from fl_mcp.core.carriers.spool import text_hash
 from fl_mcp.errors import NotePlaneUnavailable, WriteRejected
 from fl_mcp.fl.paths import app_data_root
 from fl_mcp.fl.process import pid_alive
-from fl_mcp.schemas import EditedNote, Note, NoteWriteMode, SavedSong, SpoolOp, Target
+from fl_mcp.schemas import ChannelRef, EditedNote, Note, NoteWriteMode, SavedSong, SpoolOp, Target
 from fl_mcp.store import ProjectRevision, roll_revision
 
 from . import controls
@@ -402,11 +402,11 @@ class NoteWriter:
         return seen is not None and now is not None and not same_notes(seen, now, self.ppq())
 
     def write(
-        self, target: Target, data: Sequence[Note], mode: NoteWriteMode, *,
+        self, target: Target, data: Sequence[Note], mode: NoteWriteMode, *, channel: ChannelRef | None = None,
         seen: list[Note] | None = None, expected_revision: str | None = None,
     ) -> list[Note] | None:
-        """The target's notes afterwards, or None when a merge left its total unknown. A replacement is
-        refused when the roll does not have the notes ``seen``."""
+        """The target's notes afterwards, or None when a merge left its total unknown. Refused when the target's
+        channel is not ``channel`` any more, and a replacement when the roll does not have the notes ``seen``."""
         session = self._session
         session._require_note_path()
         notes = list(data)
@@ -419,9 +419,9 @@ class NoteWriter:
         notes = [_with_settings(before or [], n) for n in notes]
         close_piano_roll(session)
         if saved is not None:
-            edit = self._replace(target, flp.score(flp.note_records(notes, ppq), ppq, fl_version), saved)
+            edit = self._replace(target, channel, flp.score(flp.note_records(notes, ppq), ppq, fl_version), saved)
         else:
-            edit = self._run("add_notes", target, target=target, notes=notes, ppq=ppq)
+            edit = self._run("add_notes", target, channel, target=target, notes=notes, ppq=ppq)
         if edit.outcome != "applied":
             raise _not_written(session, target, edit, saved)
         # Neither host call has a getter. A fresh FL save outranks the acknowledgement.
@@ -440,21 +440,23 @@ class NoteWriter:
             return None
         return _commit(session, target, before or [], after, mode, edit.id)
 
-    def _replace(self, target: Target, score: bytes, saved: SavedAs) -> Edit:
+    def _replace(self, target: Target, channel: ChannelRef | None, score: bytes, saved: SavedAs) -> Edit:
         """Replace the roll with the score's notes. FL reads the file while the edit runs; when it is not
         known whether it did, the file stays."""
         path = app_data_root() / "scores" / f"{secrets.token_hex(8)}.fsc"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(score)
-        edit = self._run("load_in_channel", target, saved=saved, path=str(path), hash=text_hash(score))
+        edit = self._run("load_in_channel", target, channel, saved=saved, path=str(path), hash=text_hash(score))
         if edit.outcome != "unknown":
             _remove(path)
         return edit
 
-    def _run(self, op: SpoolOp, on: Target, *, saved: SavedAs | None = None, **args: Any) -> Edit:
+    def _run(
+        self, op: SpoolOp, on: Target, channel: ChannelRef | None, *, saved: SavedAs | None = None, **args: Any
+    ) -> Edit:
         return run_edit(
-            self._session, op, args, pattern=on.pattern, channel=on.channel, timeout=NOTE_TIMEOUT_SECONDS,
-            saved=saved,
+            self._session, op, args, pattern=on.pattern, channel=channel or on.channel,
+            timeout=NOTE_TIMEOUT_SECONDS, saved=saved,
         )
 
     def ppq(self) -> int:

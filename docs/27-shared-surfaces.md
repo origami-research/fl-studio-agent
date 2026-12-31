@@ -6,12 +6,12 @@ These are the stable contracts still cited by code and tests. They are not a sep
 
 ```python
 class NoteWriter:
-    def write(self, target: Target, data: Sequence[Note], mode: NoteWriteMode,
-              expected_revision: str | None = None) -> list[Note] | None: ...
+    def write(self, target: Target, data: Sequence[Note], mode: NoteWriteMode, *, channel: ChannelRef | None = None,
+              seen: list[Note] | None = None, expected_revision: str | None = None) -> list[Note] | None: ...
 ```
 
 The Bridge is the only note writer (`fl_mcp/session/notes.py`).
-`write` needs a live Bridge that passes the breaker's check, selects the target pattern and channel and confirms both, then sends one command.
+`write` needs a live Bridge that passes the breaker's check, selects the target pattern and channel, confirms both and the name the channel was read with, then sends one command.
 When the Bridge cannot take notes it raises `note_plane_unavailable` before anything reaches FL, and that error is retryable. When a command was sent and its answer never came, the edit may be in the song, so that error is not retryable. There is no second path: the song's file is never edited and FL is never closed.
 
 `write` returns the target's notes as FL confirmed them, never an echo.

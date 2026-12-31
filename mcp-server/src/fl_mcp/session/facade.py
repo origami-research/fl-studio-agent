@@ -578,7 +578,7 @@ class FLSession:
         seen = self.seen.notes(target)
         merge_ppq = self.note_writer.ppq() if mode == "merge" else None
         after = self.note_writer.write(
-            target, notes, mode, seen=seen, expected_revision=check.revision
+            target, notes, mode, channel=check.channel, seen=seen, expected_revision=check.revision
         )
         if after is not None and not changed:
             known = after if merge_ppq is None else note_ops.seen_after_merge(seen or [], notes, after, merge_ppq)

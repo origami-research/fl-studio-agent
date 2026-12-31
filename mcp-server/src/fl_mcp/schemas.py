@@ -935,7 +935,7 @@ PatternTarget = int | str | PatternInfo
 
 
 class RollCheck(NamedTuple):
-    """Observations used to choose a roll. Only its numeric Target reaches FL."""
+    """Observations used to choose a roll. FL compares the channel's name again in the turn of the edit."""
     pattern: PatternInfo | None = None
     channel: ChannelRef | None = None
     revision: str | None = None
