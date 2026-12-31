@@ -25,7 +25,12 @@ for i in "${!pids[@]}"; do
     last="$(tail -n 1 "$log")"
     echo "$i/$shards: $last"
     if [[ "$last" =~ ^[0-9]+\ .*\ in\ [0-9.]+s ]]; then
-        if [[ "$last" =~ ([0-9]+)\ passed ]]; then passed=$((passed + BASH_REMATCH[1])); fi
+        if [[ "$last" =~ ([0-9]+)\ passed ]] && (( BASH_REMATCH[1] > 0 )); then
+            passed=$((passed + BASH_REMATCH[1]))
+        else
+            echo "Shard $i/$shards reported no passing tests" >&2
+            result=1
+        fi
         if [[ "$last" =~ ([0-9]+)\ skipped ]]; then skipped=$((skipped + BASH_REMATCH[1])); fi
     else
         echo "Shard $i/$shards did not finish" >&2

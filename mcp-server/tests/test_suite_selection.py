@@ -42,7 +42,7 @@ def test_a_shard_collects_the_e2e_folder():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="The local gate runs in Bash on POSIX")
-@pytest.mark.parametrize("fault", ["none", "missing", "pytest", "ruff", "zero"])
+@pytest.mark.parametrize("fault", ["none", "missing", "empty", "pytest", "ruff", "zero"])
 def test_local_check_requires_every_shard_and_ruff(tmp_path, monkeypatch, fault):
     # Exercise the gate without starting another suite inside it.
     for name, body in {
@@ -50,6 +50,7 @@ def test_local_check_requires_every_shard_and_ruff(tmp_path, monkeypatch, fault)
         case "$*" in
             *"--shard 1/2 "*) echo "3 passed, 1 skipped, 4 deselected in 0.2s" ;;
             *"--shard 2/2 "*) [ "$FAULT" != missing ] || exit 0
+                if [ "$FAULT" = empty ]; then echo "0 passed, 4 deselected in 0.1s"; exit 0; fi
                 echo "4 passed, 4 deselected in 0.1s"
                 [ "$FAULT" != pytest ] ;;
             *) exit 10 ;;
