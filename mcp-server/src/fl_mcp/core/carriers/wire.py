@@ -79,7 +79,7 @@ class Ports(Protocol):
 
     def read(self) -> bytes | None: ...
 
-    def send(self, message: bytes) -> None: ...
+    def send(self, message: bytes, deadline: float | None = None) -> None: ...
 
     def close(self) -> None: ...
 
@@ -116,7 +116,7 @@ class VirtualPorts:
         message = self._in.get_message()
         return bytes(message[0]) if message else None
 
-    def send(self, message: bytes) -> None:
+    def send(self, message: bytes, deadline: float | None = None) -> None:
         try:
             self._out.send_message(list(message))
         except self._error as exc:
@@ -226,7 +226,9 @@ class MidiControl:
             sent = False
             try:
                 for frame in encode_message(TYPE_REQUEST, cmd.model_dump(), msg_id=cmd.id):
-                    self._ports.send(frame)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise control_outcome_unknown()
+                    self._ports.send(frame, deadline)
                 sent = True
             except PortFailed as exc:
                 raise ToolError(

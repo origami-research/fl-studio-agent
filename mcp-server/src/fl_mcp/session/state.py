@@ -435,13 +435,14 @@ def _control_plane_status(
     session: FLSession, liveness: dict[str, int | bool | None], host: profile.Host | None,
 ) -> PlaneStatus:
     try:
-        wire = session.link.wire()
+        # Keep the original count even when hello reopens the ports.
+        dropped = session.link.wire().dropped_frames
+        hello = session.link.hello(recycle_limit=DOCTOR_RECYCLE_SECONDS)
+        if hello is None and session.link.port_error:
+            raise session.link.port_error
     except errors.ToolError as exc:
-        return PlaneStatus(connected=False, fault="midi_unavailable", detail=exc.message, fix=exc.fix, **liveness)
-    # Captured BEFORE the probe: the hello probe may recycle a silent wire,
-    # and the old wire's dropped-frame count is the diagnostic.
-    dropped = wire.dropped_frames
-    hello = session.link.hello(recycle_limit=DOCTOR_RECYCLE_SECONDS)
+        fault = "controller_starting" if exc.category == "control_plane_busy" else "midi_unavailable"
+        return PlaneStatus(connected=False, fault=fault, detail=exc.message, fix=exc.fix, **liveness)
     if hello is not None:
         stale_controller = hello.script_build != CONTROLLER_BUILD
         if not stale_controller:
@@ -457,9 +458,8 @@ def _control_plane_status(
             try:
                 hello = session.link.confirm_host(recycle_limit=DOCTOR_RECYCLE_SECONDS)
             except errors.ToolError as exc:
-                return PlaneStatus(
-                    connected=False, fault="controller_starting", detail=exc.message, fix=exc.fix, **liveness
-                )
+                fault = "controller_stale" if session.link.stale_controller else "controller_starting"
+                return PlaneStatus(connected=False, fault=fault, detail=exc.message, fix=exc.fix, **liveness)
             if owner is None:
                 # The reply names its FL even with no Bridge in the song, and proves it is running.
                 liveness = {"fl_pid": hello.fl_pid, "fl_pid_alive": True}

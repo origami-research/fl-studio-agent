@@ -151,7 +151,7 @@ class ControlLink:
     else asks the link, never the raw wire."""
 
     control: ControlCarrier | None  # the open wire; None until the next use opens it
-    port_error: errors.ToolError | None  # why the last open failed
+    port_error: errors.ToolError | None  # the ports could not open, or were held before the probe
 
     def __init__(
         self,
@@ -166,7 +166,6 @@ class ControlLink:
         self.control = None
         self._prove_song = prove_song
         self.port_error = None
-        self._held: errors.ToolError | None = None  # the last look for FL never asked it: another session held the wire
         self._control_factory = factory
         self._clock = clock
         self._history: deque[dict[str, str | int]] = deque(maxlen=24)
@@ -226,8 +225,6 @@ class ControlLink:
         stopped, several open and none chosen, or one not answering yet."""
         if self.port_error is not None:
             return self.port_error
-        if self._held is not None:
-            return self._held
         if self.stopped_answering:
             return errors.fl_stopped_answering(unchanged)
         if self.controlled_pid() is None and len(known_fl_pids() or ()) > 1:
@@ -524,8 +521,13 @@ class ControlLink:
         """``confirm_host`` for an edit: once FL has had its controller script loaded for SETTLED_SECONDS."""
         hello = self.confirm_host()
         while hello.loaded_for is not None and hello.loaded_for < SETTLED_SECONDS:
+            before = hello
             self._sleep(SETTLED_SECONDS - hello.loaded_for)
             hello = self.confirm_host()
+            # Only a new load can start the clock over.
+            if (hello.controller_id == before.controller_id and hello.loaded_for is not None
+                    and hello.loaded_for <= before.loaded_for):
+                raise self._unverified_host()
         return hello
 
     def _fresh_identity(self, recycle_limit: float | None) -> HelloEvent:
@@ -609,7 +611,7 @@ class ControlLink:
         ):
             return self._hello
         hello: HelloEvent | None = None
-        self._held = None
+        self.port_error = None
         try:
             # FL may still be attaching newly created ports at 200 ms. Give
             # the original ports the same first wait as a replacement pair.
@@ -626,19 +628,18 @@ class ControlLink:
             # An announcing port in the middle of binding is already present.
             # Recycling would start the race over and its greeting alone is insufficient.
             if hello is not None and self._cold_ports():
-                self._held = exc if exc.category == "control_plane_busy" else None
+                self.port_error = exc if exc.category == "control_plane_busy" else None
                 raise
             if exc.category == "control_plane_busy":
                 if hello is not None:
-                    checked = self._check_controller_protocol(hello)
-                    self._hello = checked
-                    return checked
+                    self._hello = self._check_controller_protocol(hello)
+                    return self._hello
                 # The wire was held before this session ever heard a hello
                 # (two sessions starting at once, run 7). Live, not dead:
                 # report "not connected yet" and let the caller retry; never
                 # recycle, and never crash the server on an unbound name.
                 log.debug("control wire busy before the first hello: %s", exc.message)
-                self._held = exc
+                self.port_error = exc
                 return None
             log.debug("control hello probe failed: %s", exc.message)
         else:
@@ -704,49 +705,34 @@ class ControlLink:
         deadline = self._clock() + wait
         retry_wait = RECYCLE_HELLO_RETRY_INITIAL_SECONDS
         attempt = 0
-        last_error: errors.ToolError | None = None
-        while True:
+        detail = "no time left"
+        while (remaining := deadline - self._clock()) > 0:
             attempt += 1
-            remaining = max(0.0, deadline - self._clock())
-            log.info(
-                "awaiting FL hello after port recycle (attempt %d, %.1fs remaining)",
-                attempt,
-                remaining,
-            )
+            log.info("awaiting FL hello after port recycle (attempt %d, %.1fs remaining)", attempt, remaining)
             try:
                 hello = self._await_hello(min(retry_wait, remaining))
                 if self._cold_ports():
                     hello = self._settle_ports(hello, min(deadline, self._clock() + LIVE_ANSWER_SECONDS))
             except errors.ToolError as exc:
                 if exc.category != "control_plane_unavailable":
-                    self._held = exc if exc.category == "control_plane_busy" else None
+                    self.port_error = exc if exc.category == "control_plane_busy" else None
                     return None
-                last_error = exc
+                detail = exc.message
             else:
                 self._pid_checked_at = float("-inf")  # a new FL may have bound: record its process
-                checked = self._check_controller_protocol(hello)
-                self._hello = checked
+                self._hello = self._check_controller_protocol(hello)
                 self._answered(self._clock())
-                return checked
-            remaining = deadline - self._clock()
-            if remaining <= 0:
-                detail = last_error.message if last_error is not None else "no detail"
-                log.error(
-                    "port recycle completed but FL did not answer hello within %gs after %d attempts: %s",
-                    wait,
-                    attempt,
-                    detail,
-                )
-                return None
-            pause = min(retry_wait, remaining)
-            log.info(
-                "FL has not answered hello after port recycle (attempt %d); retrying in %.1fs: %s",
-                attempt,
-                pause,
-                last_error.message if last_error is not None else "no detail",
-            )
+                return self._hello
+            pause = min(retry_wait, deadline - self._clock())
+            if pause <= 0:
+                break
+            log.info("FL has not answered hello after port recycle (attempt %d); retrying in %.1fs: %s",
+                     attempt, pause, detail)
             self._sleep(pause)
             retry_wait = min(retry_wait * 2, RECYCLE_HELLO_RETRY_MAX_SECONDS)
+        log.error("port recycle completed but FL did not answer hello within %gs after %d attempts: %s",
+                  wait, attempt, detail)
+        return None
 
     def reconnect(self) -> None:
         """Forget the bound song, on fresh ports, and the bound FL too if it has exited. After an

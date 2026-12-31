@@ -525,6 +525,38 @@ def test_recycle_is_rate_limited_but_never_refuses_the_first(monkeypatch):
     assert factory_calls == [5.0, waited + link_mod.RECYCLE_MIN_INTERVAL_SECONDS]
 
 
+def test_an_expired_probe_cannot_turn_silence_into_a_busy_wire(monkeypatch):
+    session, _, silent, clock = _silent_fl(monkeypatch, open_for=180)
+
+    def unanswered(timeout):
+        # A direct wire refuses to dispatch with no time left, even when nobody holds it.
+        if timeout <= 0:
+            raise errors.control_plane_busy("ctl.hello", timeout)
+        clock.sleep(timeout)
+        raise errors.control_plane_unavailable("ctl.hello", timeout)
+
+    silent.await_hello = unanswered
+    began = clock()
+    assert session.link.hello(recycle_limit=6) is None
+    failure = session.link.not_answering("ctl.hello", 6, "nothing changed")
+    assert "has not answered once" in failure.message
+    assert clock() - began == pytest.approx(6)
+
+
+def test_an_edit_cannot_wait_forever_on_the_same_stale_load_age():
+    clock = FakeClock()
+    control = FakeControl(hello=HELLO.model_copy(update={"loaded_for": 1.0}))
+
+    def wait(seconds):
+        assert not clock.sleeps, "the same load did not age during the wait"
+        clock.sleep(seconds)
+
+    link = linked(control, lambda: pytest.fail("reopened"), clock=clock, sleep=wait)
+    with pytest.raises(errors.ToolError, match="could not be verified"):
+        link.settled_host()
+    assert control.frames == ["ctl.hello", "ctl.hello"]
+
+
 def test_recycle_hello_failure_is_logged(monkeypatch, caplog):
     """A hot-plug rebind that never receives hello degrades, but is never silent."""
     silent = FakeControl(hello=None)

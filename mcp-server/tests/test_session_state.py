@@ -640,6 +640,43 @@ def test_doctor_reports_a_stale_controller(tmp_path, monkeypatch):
     assert "fl-mcp-install" in errors.RESTART_FL and "restart FL Studio" in errors.RESTART_FL
 
 
+@pytest.mark.parametrize(("failure", "fault", "reason"), [
+    ("reopen", "midi_unavailable", "port is missing"),
+    ("held", "controller_starting", "stayed busy"),
+    ("stale", "controller_stale", errors.STALE_CONTROLLER),
+])
+def test_doctor_reports_the_failed_handshake_step(monkeypatch, failure, fault, reason):
+    monkeypatch.setattr(state_mod, "fl_process_running", lambda: True)
+    monkeypatch.setattr(state_mod, "fl_pids", lambda: [HELLO.fl_pid])
+    monkeypatch.setattr(link_mod, "known_fl_pids", lambda: [HELLO.fl_pid])
+    control = FakeControl()
+    session, store = make_session(control=control)
+
+    def missing():
+        raise ControlUnavailable("port is missing")
+
+    def held(timeout):
+        raise errors.control_plane_busy("ctl.hello", timeout)
+
+    if failure == "reopen":
+        session.link._control_factory = missing
+    elif failure == "held":
+        control.await_hello = held
+    else:
+        control.hello = HELLO
+        session.link.confirm_host()
+        control.hello = HELLO.model_copy(update={"script_build": None})
+    plane = state_mod._control_plane_status(session, {"fl_pid": HELLO.fl_pid, "fl_pid_alive": True}, None)
+    assert not plane.connected and plane.fault == fault
+    assert reason in plane.detail and plane.fix
+    assert set(control.frames) <= {"ctl.hello"} and not store.writes
+    if failure == "held":
+        del control.await_hello
+    control.hello = HELLO
+    session.link._control_factory = lambda: FakeControl(hello=HELLO)
+    assert session.link.confirm_host().controller_id == HELLO.controller_id
+
+
 def test_doctor_dropped_frames_without_hello_points_at_the_codec(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     session, _ = make_session(control=FakeControl(hello=None, dropped=17))
